@@ -86,3 +86,15 @@ def test_expiring_orders_are_renewed():
     assert diff_orders(oo, wanted, toks, now=1000, min_life_s=60) == ([], [])
     cancel, post = diff_orders(oo, wanted, toks, now=1050, min_life_s=60)
     assert cancel == ["a"] and len(post) == 1
+
+
+def test_never_buys_above_max_buy_price():
+    # mid 0.935: the Yes bid (0.93) is above 0.90, so only the cheap No side is bought
+    q = desired_quotes(book(0.93, 0.94), P, 0.01, 0, 0, S)
+    assert [(x.token, x.side) for x in q] == [("NO", "BUY")]
+    # mid 0.065: the No bid (0.93) is too expensive, the Yes bid is fine
+    q = desired_quotes(book(0.06, 0.07), P, 0.01, 0, 0, S)
+    assert [(x.token, x.side) for x in q] == [("YES", "BUY")]
+    # held shares are still sold whatever the price
+    q = desired_quotes(book(0.93, 0.94), P, 0.01, yes_pos=50, no_pos=0, settings=S)
+    assert ("YES", "SELL", 0.94) in [x.key() for x in q]

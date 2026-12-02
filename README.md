@@ -21,6 +21,7 @@ What the bot does every `LOOP_S` seconds, for each enabled market in `markets.js
 3. If an order gets filled, it quotes the tokens it holds on the other side (sells them at the best ask/bid) instead of buying more.
 4. **Jump guard:** if the midpoint moves more than `JUMP_THRESHOLD` (3c) within 60 s, it cancels that market's orders for 10 min.
 5. **Budget:** buy orders never exceed `MAX_MARKET_USD` per market, and total buy orders stay under `BANKROLL - RESERVE`.
+   It never buys a token priced above `MAX_BUY_PRICE` (0.90); in a backtest those fills lost the most (about 5c per share).
 6. **Stop-loss:** marked equity (cash + positions at mid, rewards excluded) is compared with the value at the first live run;
    at `-MAX_LOSS` ($10) it cancels everything, writes `stopped` to `state/state.json` and exits. It won't restart until you delete
    that file.
@@ -112,7 +113,8 @@ With `AUTO_MARKETS=true` (the default) the bot chooses its own markets instead o
 `SCAN_EVERY_MIN` minutes (20) it pulls the ~1,000 highest-paying rewarded markets, drops the ones that don't fit (pool below
 `MIN_DAILY_RATE`, a minimum-size quote costs more than `MAX_MARKET_USD`, ends within `SCAN_MIN_DAYS_TO_END` days, price near 0
 or 1, moved more than `SCAN_MAX_DAY_MOVE` in a day, weather / sports / short-term crypto / one-day event markets), reads the
-order books of the top 250, estimates our share and $/day at the minimum size, and picks the best until `MAX_MARKETS` (4) or
+order books of the top 250, skips books wider than `SCAN_MAX_SPREAD` (3c), estimates our share and $/day at the minimum size
+counting the share as at most `SCAN_MAX_SHARE` (50%), and picks the best until `MAX_MARKETS` (4) or
 `BANKROLL - RESERVE` is used up. Markets that fall out of the picks have their orders cancelled; if we hold shares there, the
 bot keeps quoting only the sell side until they are gone. Results are in `state/scanner.json` and the panel's **Scanner** tab.
 Set `AUTO_MARKETS=false` to quote the markets in `markets.json` instead.

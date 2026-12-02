@@ -75,7 +75,7 @@ class Bot:
         self.paper = PaperBroker(cfg.state_dir, cfg.bankroll) if cfg.paper else None
         self.last_step: float | None = None
         self.settings = QuoteSettings(back_ticks=cfg.back_ticks, size_mult=cfg.size_mult,
-                                      max_market_usd=cfg.max_market_usd)
+                                      max_market_usd=cfg.max_market_usd, max_buy_price=cfg.max_buy_price)
         self.guards: dict[str, JumpGuard] = {}
         self.skip_reason: dict[str, str] = {}
         self.infos: dict[str, pm.MarketInfo] = {}

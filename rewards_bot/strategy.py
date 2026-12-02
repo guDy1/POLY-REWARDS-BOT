@@ -60,6 +60,7 @@ class QuoteSettings:
     back_ticks: int = 0          # 0 = join the best bid, 1 = one tick behind (fewer fills, lower score)
     size_mult: float = 1.0       # order size = min_size * size_mult
     max_market_usd: float = 50.0  # cap on cash committed to buy orders in one market
+    max_buy_price: float = 0.90   # never buy a token priced above this
 
 
 def floor_tick(p: float, tick: float) -> float:
@@ -84,6 +85,7 @@ def desired_quotes(book: Book, params: RewardParams, tick: float, yes_pos: float
     Bid side (Yes terms): BUY Yes at the best bid, or SELL No inventory there.
     Ask side (Yes terms): BUY No at 1 - best ask, or SELL Yes inventory at the best ask.
     Held inventory is quoted on the side that reduces it, so a fill does not need more cash.
+    No buy is quoted above `settings.max_buy_price` (selling held shares is always allowed).
     """
     mid = book.mid
     if mid is None:
@@ -109,7 +111,7 @@ def desired_quotes(book: Book, params: RewardParams, tick: float, yes_pos: float
     if no_pos >= min_order:
         # SELL No at 1 - bid (equivalent to a Yes bid). Uses inventory, no cash.
         quotes.append(Quote("NO", "SELL", round(1 - bid, 6), math.floor(no_pos * 100) / 100))
-    elif 0 < bid < 1:
+    elif 0 < bid < 1 and bid <= settings.max_buy_price + EPS:
         cost = size * bid
         if cost <= budget + EPS:
             quotes.append(Quote("YES", "BUY", bid, size))
@@ -118,7 +120,7 @@ def desired_quotes(book: Book, params: RewardParams, tick: float, yes_pos: float
     # Ask side.
     if yes_pos >= min_order:
         quotes.append(Quote("YES", "SELL", ask, math.floor(yes_pos * 100) / 100))
-    elif 0 < ask < 1:
+    elif 0 < ask < 1 and 1 - ask <= settings.max_buy_price + EPS:
         no_price = round(1 - ask, 6)
         cost = size * no_price
         if cost <= budget + EPS:

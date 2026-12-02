@@ -50,6 +50,9 @@ class Config:
     scan_min_days_to_end: float = 3.0
     scan_max_day_move: float = 0.10  # skip markets whose price moved more than this in the last day
     scan_pages: int = 2             # 500 rewarded markets per page, highest pool first
+    scan_max_spread: float = 0.03   # skip books wider than this (empty books: our share estimate is guesswork)
+    scan_max_share: float = 0.50    # rank markets as if our share were at most this
+    max_buy_price: float = 0.90     # never buy a token priced above this (those fills lost the most)
 
     markets: list[dict] = field(default_factory=list)
     state_dir: Path = Path("state")
@@ -87,6 +90,9 @@ def load(markets_path: str = "markets.json") -> Config:
         scan_min_days_to_end=_f("SCAN_MIN_DAYS_TO_END", 3.0),
         scan_max_day_move=_f("SCAN_MAX_DAY_MOVE", 0.10),
         scan_pages=int(_f("SCAN_PAGES", 2)),
+        scan_max_spread=_f("SCAN_MAX_SPREAD", 0.03),
+        scan_max_share=_f("SCAN_MAX_SHARE", 0.50),
+        max_buy_price=_f("MAX_BUY_PRICE", 0.90),
         state_dir=Path(os.getenv("STATE_DIR", "state")),
     )
     c.markets = [m for m in json.loads(Path(markets_path).read_text())["markets"] if m.get("enabled", True)]
