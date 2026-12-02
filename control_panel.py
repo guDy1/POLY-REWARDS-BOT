@@ -352,7 +352,8 @@ class EventFeed:
         self.last_epoch = max(self.last_epoch, ep)
         slug = rec.get("market")
         m = self.markets.setdefault(slug, {"quote": None, "status": None, "seen": 0.0}) if slug \
-            and ev in ("quote", "skip", "pulled", "paper_fill", "paper_merge") else None
+            and ev in ("quote", "skip", "pulled", "paper_fill", "paper_merge", "dropped", "exit_only") \
+            else None
         if m is not None:
             m["seen"] = max(m["seen"], ep)
         if ev == "quote":
@@ -362,6 +363,10 @@ class EventFeed:
             m["status"] = ("skipped", rec.get("why", ""), ep)
         elif ev == "pulled":
             m["status"] = ("pulled", rec.get("why", ""), ep)
+        elif ev == "dropped":
+            m["status"] = ("dropped", "", ep)
+        elif ev == "exit_only":
+            m["exiting"] = True
         elif ev == "paper_fill":
             self.fills.append(rec)
         elif ev == "start":
@@ -376,8 +381,14 @@ def describe(rec):
     ev = rec.get("event", "?")
     skip = {"ts", "event", "market", "_epoch"}
     if ev == "start":
-        return (fmt_time(rec["_epoch"]), "Started", "", f"mode {rec.get('mode', '?')}, "
-                f"{len(rec.get('markets') or [])} markets")
+        which = "markets picked by the scanner" if rec.get("auto_markets") else \
+            f"{len(rec.get('markets') or [])} markets from markets.json"
+        return (fmt_time(rec["_epoch"]), "Started", "", f"mode {rec.get('mode', '?')}, {which}")
+    if ev == "scan":
+        picks = rec.get("picks") or []
+        return (fmt_time(rec["_epoch"]), "Market scan", "",
+                f"{rec.get('seen', 0)} markets, {rec.get('books', 0)} books read in "
+                f"{rec.get('took_s', '?')}s, picked {len(picks)}: " + "; ".join(picks))
     if ev == "paper_report":
         return (fmt_time(rec["_epoch"]), "Hourly report", "",
                 f"trading {money(rec.get('trading_pnl'), True)}, est. rewards "
@@ -395,7 +406,8 @@ def describe(rec):
              "step_error": "Error", "book_error": "Book error", "info_error": "Info error",
              "paused": "Paused", "resumed": "Resumed", "stop_requested": "Stop requested",
              "run_for_elapsed": "Run time reached", "shutdown": "Shutdown", "quote": "Quote",
-             "post_failed": "Order rejected", "rewards": "Rewards (Polymarket)"}
+             "post_failed": "Order rejected", "rewards": "Rewards (Polymarket)",
+             "exit_only": "Selling off", "dropped": "Dropped", "scan_error": "Scan error"}
     return (fmt_time(rec["_epoch"]), names.get(ev, ev), pretty_market(rec["market"])
             if rec.get("market") else "", details)
 
@@ -536,6 +548,21 @@ class Panel:
         self.fill_tree.tag_configure("SELL", foreground=self.RED)
         self.fill_empty = ttk.Label(self.fill_tree, text="No fills yet. Fills only happen when a "
                                     "real trade goes through our price.", foreground=self.GREY)
+
+        # scanner
+        scf = ttk.Frame(nb, padding=(0, 6, 0, 0))
+        nb.add(scf, text="  Scanner  ")
+        self.scan_lbl = ttk.Label(scf, text="", anchor="w")
+        self.scan_lbl.pack(fill="x", pady=(0, 4))
+        cols = [("pick", "", 26), ("market", "Market", 330), ("day", "Est. $/day", 80),
+                ("cost", "Order cost", 80), ("share", "Est. share", 75), ("pool", "Pool $/day", 80),
+                ("min", "Min shares", 75), ("mid", "Mid", 55), ("end", "Ends", 90)]
+        self.scan_tree = self.make_tree(scf, cols, right=("day", "cost", "share", "pool", "min",
+                                                          "mid"), stretch=("market",))
+        self.scan_tree.tag_configure("picked", foreground=self.GREEN)
+        self.scan_empty = ttk.Label(self.scan_tree, text="No scan yet. The bot scans when it starts "
+                                    "and then every SCAN_EVERY_MIN minutes.", foreground=self.GREY)
+        self.scan_mtime = None
 
         # events
         evf = ttk.Frame(nb, padding=(0, 6, 0, 0))
@@ -710,6 +737,7 @@ class Panel:
 
         self.render_cards()
         self.render_markets()
+        self.render_scanner()
 
         # a polite stop that is taking too long -> offer to force it
         if mode == "stopping" and self.stop_requested_at \
@@ -770,6 +798,38 @@ class Panel:
             show("stop", "-", f"limit ${max_loss:g}", signed=False, color=self.GREY)
             self.stop_bar["value"] = 100
 
+    def render_scanner(self):
+        path = os.path.join(STATE_DIR, "scanner.json")
+        mt = mtime(path)
+        if mt == self.scan_mtime:
+            return
+        self.scan_mtime = mt
+        data = read_json(path)
+        tree = self.scan_tree
+        tree.delete(*tree.get_children())
+        if not data:
+            self.scan_lbl.config(text="The bot picks its markets with a scan when it starts and then "
+                                      "every 20 minutes (AUTO_MARKETS=true).")
+            self.place_empty(tree, self.scan_empty)
+            return
+        picks = data.get("picks") or []
+        nxt = data.get("next_scan")
+        self.scan_lbl.config(text=(
+            f"Last scan {fmt_time(data.get('scanned_at'), '%H:%M')} ({data.get('took_s', '?')}s): "
+            f"{data.get('markets_seen', 0):,} rewarded markets, {data.get('books_read', 0)} "
+            f"books read, {len(picks)} picked within ${data.get('budget', 0):g}."
+            + (f"  Next scan ~{fmt_time(nxt, '%H:%M')}." if nxt else "")
+            + "  Estimates are optimistic."))
+        for r in data.get("candidates") or []:
+            picked = bool(r.get("picked"))
+            name = pretty_market(r.get("slug")) + (f"  ({r['skip']})" if r.get("skip") else "")
+            tree.insert("", "end", values=(
+                "✓" if picked else "", name, money(r.get("est_day")),
+                money(r.get("cost")), f"{r.get('share', 0):.1%}", money(r.get("pool_day")),
+                f"{r.get('min_size', 0):g}", f"{r.get('mid', 0):.3f}", r.get("end", "")),
+                tags=("picked",) if picked else ())
+        self.place_empty(tree, self.scan_empty)
+
     def render_markets(self):
         rep = read_json(REPORT_FILE)
         earned = rep.get("rewards_by_market") or {}
@@ -779,6 +839,8 @@ class Panel:
         for slug, m in self.feed.markets.items():
             q = m["quote"] or {}
             kind, why, ep = m["status"] or ("?", "", m["seen"])
+            if kind == "dropped":
+                continue                      # no longer picked by the scanner and nothing held
             label = {"quoting": "Quoting", "skipped": "Skipped: ", "pulled": "Pulled: "}.get(
                 kind, kind) + (why if kind != "quoting" else "")
             tag = kind
