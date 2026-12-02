@@ -432,6 +432,9 @@ class Panel:
             .pack(side="right", padx=(0, 8))
         self.new_btn = ttk.Button(btns, text="New test…", command=self.new_test)
         self.new_btn.pack(side="right", padx=(0, 8))
+        self.update_btn = ttk.Button(btns, text="Update…", command=self.run_update)
+        self.update_btn.pack(side="right", padx=(0, 8))
+        self.updating = False
 
         # ---- P&L cards ----
         cards = ttk.Frame(root, padding=(16, 8, 16, 0))
@@ -941,6 +944,87 @@ class Panel:
                 "this run) to state_archive\\ and resets everything to zero.\n\nContinue?"):
             if self.archive_state():
                 self.tick_now()
+
+    def run_update(self):
+        """Download the latest code from GitHub and copy it here (see updater.py)."""
+        if self.updating:
+            return
+        try:
+            import updater
+        except ImportError:
+            messagebox.showerror("Updater missing", "updater.py was not found next to this panel.")
+            return
+        import tempfile
+        self.updating = True
+        self.update_btn.config(text="Checking…")
+        self.update_btn.state(["disabled"])
+        tmp = tempfile.mkdtemp(prefix="poly-update-")
+        src = os.path.join(tmp, "repo")
+        running = self.mode in ("running", "paused", "starting", "stale", "stopping", "external")
+
+        def work():
+            try:
+                sha = updater.fetch(src, log=lambda *_: None)
+                res = (sha, updater.plan(src), None)
+            except Exception as e:                   # UpdateError or anything unexpected
+                res = (None, None, e)
+            self.root.after(0, lambda: self._finish_update(updater, tmp, src, running, *res))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_update(self, updater, tmp, src, running, sha, changes, err):
+        try:
+            if err is not None:
+                messagebox.showerror("Update failed", str(err))
+                return
+            if not changes:
+                with open(updater.VERSION_FILE, "w", encoding="utf-8") as f:
+                    f.write(sha)
+                messagebox.showinfo("Up to date", f"You already have the latest version "
+                                                  f"({sha[:7]}).")
+                return
+            listing = "\n".join(f"  {k:8} {r}" for r, k in changes[:25])
+            if len(changes) > 25:
+                listing += f"\n  ... and {len(changes) - 25} more"
+            note = ("\n\nThe bot is running: it is not stopped, and it keeps its current code "
+                    "until its next start. .bat files are left for later.") if running else ""
+            if not messagebox.askyesno("Update available",
+                                       f"Version {sha[:7]} changes these files:\n\n{listing}"
+                                       f"\n\n.env, state\\ and logs are never touched; replaced "
+                                       f"files are backed up in update_backup\\.{note}\n\n"
+                                       "Install the update?"):
+                return
+            updated, skipped = updater.apply(src, changes, running, log=lambda *_: None)
+            pip = None
+            if "requirements.txt" in updated:
+                pip = "skipped while the bot is running" if running else \
+                    updater.install_requirements(log=lambda *_: None)
+            if not skipped:
+                with open(updater.VERSION_FILE, "w", encoding="utf-8") as f:
+                    f.write(sha)
+            text = updater.summary_text({"status": "updated", "sha": sha, "updated": updated,
+                                         "skipped": skipped, "pip": pip})
+            if "control_panel.py" in updated:
+                if messagebox.askyesno("Update installed", text + "\n\nThe panel itself was "
+                                       "updated. Reopen it now? (The bot keeps running.)"):
+                    self.reopen()
+                    return
+            else:
+                messagebox.showinfo("Update installed", text)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+            self.updating = False
+            self.update_btn.config(text="Update…")
+            self.update_btn.state(["!disabled"])
+
+    def reopen(self):
+        exe = sys.executable
+        if WINDOWS:
+            w = os.path.join(os.path.dirname(exe), "pythonw.exe")
+            exe = w if os.path.exists(w) else exe
+        subprocess.Popen([exe, os.path.join(BASE_DIR, "control_panel.py")], cwd=BASE_DIR,
+                         creationflags=NO_WINDOW, close_fds=True)
+        self.root.destroy()
 
     def tick_now(self):
         self.mode = self.compute_mode()

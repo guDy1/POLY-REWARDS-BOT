@@ -232,3 +232,5 @@ data/
 # bot runtime logs and state
 state/
 state_archive/
+update_backup/
+.installed_version
