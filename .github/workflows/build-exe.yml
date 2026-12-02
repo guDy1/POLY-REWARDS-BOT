@@ -1,0 +1,54 @@
+name: Build exe
+
+# Builds PolyRewardsBot.exe (control panel + bot in one file) on every push to main and
+# publishes it as the "exe-latest" release. The panel's Update button downloads it from there.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-exe
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: python -m pip install -r requirements.txt pyinstaller
+
+      - name: Tests
+        run: python -m pytest -q
+
+      - name: Build
+        run: python build_exe.py
+
+      - name: Self-test the exe
+        shell: pwsh
+        run: |
+          Copy-Item dist\PolyRewardsBot.exe $env:RUNNER_TEMP\PolyRewardsBot.exe
+          $p = Start-Process -FilePath "$env:RUNNER_TEMP\PolyRewardsBot.exe" -ArgumentList "--selftest" -PassThru -Wait
+          $r = Get-Content "$env:RUNNER_TEMP\selftest.txt" -Raw
+          Write-Output $r
+          if ($r.Trim() -ne "ok") { exit 1 }
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete exe-latest --yes --cleanup-tag || true
+          gh release create exe-latest dist/PolyRewardsBot.exe \
+            --target "$GITHUB_SHA" \
+            --title "PolyRewardsBot.exe (latest main)" \
+            --notes "Built automatically from ${GITHUB_SHA}. Download PolyRewardsBot.exe, put it in a folder of its own and double-click it. The Update button in the panel fetches newer builds."

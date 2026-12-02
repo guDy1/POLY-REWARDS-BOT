@@ -234,3 +234,9 @@ state/
 state_archive/
 update_backup/
 .installed_version
+build/
+dist/
+*.spec
+build_version.txt
+selftest.txt
+PolyRewardsBot.exe*

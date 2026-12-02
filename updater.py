@@ -30,11 +30,15 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from datetime import datetime
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+FROZEN = bool(getattr(sys, "frozen", False))          # running as PolyRewardsBot.exe
+BASE_DIR = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))
+EXE_NAME = "PolyRewardsBot.exe"
+RELEASE_TAG = "exe-latest"                            # published by .github/workflows/build-exe.yml
 DEFAULT_REPO = "guDy1/POLY-COPY"
 BRANCH = "main"                                   # override with UPDATE_BRANCH in .env
 VERSION_FILE = os.path.join(BASE_DIR, ".installed_version")
@@ -208,7 +212,105 @@ def install_requirements(log=print):
     log("requirements.txt changed: installing packages...")
     r = subprocess.run([exe, "-m", "pip", "install", "-q", "-r", "requirements.txt"], cwd=BASE_DIR,
                        capture_output=True, text=True, timeout=900, creationflags=NO_WINDOW)
-    return "packages installed" if r.returncode == 0 else ("pip failed: " + r.stderr.strip()[-300:])
+    return "packages installed" if r.returncode == 0 else (
+        "pip failed (the live trading packages need Python 3.11-3.13; paper mode only needs "
+        "requests and python-dotenv, which the panel installs on Start): " + r.stderr.strip()[-300:])
+
+
+# ---------------------------- exe updates ------------------------------------
+def github_token():
+    """GITHUB_TOKEN from .env, else the GitHub login Git for Windows already stores
+    (`git credential fill` opens the GitHub sign-in window the first time)."""
+    tok = setting("GITHUB_TOKEN")
+    if tok or not have_git():
+        return tok
+    try:
+        r = subprocess.run(["git", "credential", "fill"], input="protocol=https\nhost=github.com\n\n",
+                           capture_output=True, text=True, timeout=300, creationflags=NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    for line in r.stdout.splitlines():
+        if line.startswith("password="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
+def running_version():
+    """The commit this exe was built from (written into the bundle by the build)."""
+    try:
+        with open(os.path.join(getattr(sys, "_MEIPASS", BASE_DIR), "build_version.txt"),
+                  encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def latest_exe_release():
+    """{"sha", "asset_url", "size", "published"} of the newest built exe on GitHub."""
+    token = github_token()
+    if not token:
+        raise UpdateError("No GitHub login found. Install Git for Windows (git-scm.com) and sign in "
+                          "when it asks, or put GITHUB_TOKEN=... in .env next to the exe.")
+    repo = setting("UPDATE_REPO", DEFAULT_REPO)
+    rel = json.loads(_get(f"https://api.github.com/repos/{repo}/releases/tags/{RELEASE_TAG}",
+                          token, "application/vnd.github+json"))
+    asset = next((a for a in rel.get("assets", []) if a.get("name") == EXE_NAME), None)
+    if asset is None:
+        raise UpdateError("The latest release has no PolyRewardsBot.exe yet (is the build still "
+                          "running? see the Actions tab on GitHub).")
+    return {"sha": (rel.get("target_commitish") or "").strip(), "asset_url": asset["url"],
+            "size": asset.get("size", 0), "published": rel.get("published_at", ""),
+            "token": token}
+
+
+class _StripAuthOnRedirect(urllib.request.HTTPRedirectHandler):
+    """GitHub redirects asset downloads to a signed storage URL that rejects our token."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urllib.parse.urlparse(newurl).netloc != \
+                urllib.parse.urlparse(req.full_url).netloc:
+            new.headers.pop("Authorization", None)
+            new.unredirected_hdrs.pop("Authorization", None)
+        return new
+
+
+def download_exe(info, log=print):
+    """Download the new exe next to the running one. Returns its path."""
+    dest = os.path.join(BASE_DIR, EXE_NAME + ".new")
+    req = urllib.request.Request(info["asset_url"], headers={
+        "Accept": "application/octet-stream", "User-Agent": "poly-copy-updater",
+        "Authorization": f"Bearer {info['token']}"})
+    opener = urllib.request.build_opener(_StripAuthOnRedirect)
+    log("Downloading the new PolyRewardsBot.exe...")
+    try:
+        with opener.open(req, timeout=300) as r, open(dest, "wb") as out:
+            shutil.copyfileobj(r, out)
+    except OSError as e:
+        raise UpdateError(f"Download failed: {e}") from None
+    if info.get("size") and os.path.getsize(dest) != info["size"]:
+        os.remove(dest)
+        raise UpdateError("The download was incomplete. Try again.")
+    return dest
+
+
+def swap_exe(new_path):
+    """Put the new exe in place of the running one. Windows can't overwrite a running exe but
+    can rename it, so the old one becomes PolyRewardsBot.exe.<time>.old (deleted next start)."""
+    exe = sys.executable if FROZEN else os.path.join(BASE_DIR, EXE_NAME)
+    if os.path.exists(exe):
+        os.replace(exe, f"{exe}.{datetime.now():%Y%m%d%H%M%S}.old")
+    os.replace(new_path, exe)
+    return exe
+
+
+def cleanup_old_exes():
+    for name in os.listdir(BASE_DIR):
+        if name.startswith(EXE_NAME + ".") and name.endswith((".old", ".new")):
+            try:
+                os.remove(os.path.join(BASE_DIR, name))
+            except OSError:
+                pass                     # still in use by a running bot: next time
 
 
 def bot_is_running():
@@ -216,7 +318,8 @@ def bot_is_running():
     try:
         if WINDOWS:
             cmd = ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                   "Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | "
+                   "Get-CimInstance Win32_Process -Filter \"Name like 'python%' or Name like "
+                   "'PolyRewardsBot%'\" | "
                    "ForEach-Object { $_.CommandLine }"]
         else:
             cmd = ["ps", "-eo", "args="]
@@ -224,7 +327,8 @@ def bot_is_running():
                              creationflags=NO_WINDOW).stdout
     except Exception:
         return True          # can't tell: be careful and treat it as running
-    return any("rewards_bot" in line and " run" in line for line in out.splitlines())
+    return any(("rewards_bot" in line and " run" in line) or "--run-bot" in line
+               for line in out.splitlines())
 
 
 def update(log=print, confirm=None, bot_running=None):
