@@ -71,7 +71,7 @@ class Bot:
         self.cfg = cfg
         self.log = Logger(cfg.state_dir)
         self.state = State(cfg.state_dir)
-        self.client = None if cfg.dry_run else pm.make_client(cfg)
+        self.client = None                         # live mode: created by live_preflight()
         self.paper = PaperBroker(cfg.state_dir, cfg.bankroll) if cfg.paper else None
         self.last_step: float | None = None
         self.settings = QuoteSettings(back_ticks=cfg.back_ticks, size_mult=cfg.size_mult,
@@ -95,6 +95,80 @@ class Bot:
         self.started_at = time.time()
         self.cycles = 0
         self.last_error = ""
+        self.last_region = 0.0
+        self.region_ok = True
+        if not cfg.dry_run:
+            self.live_preflight()
+
+    # ----- live-mode safety checks -----
+    def region_check(self) -> tuple[bool | None, str]:
+        """(True, "") if Polymarket accepts orders from here, (False, why) if it does not, and
+        (None, why) if the check itself failed. Uses Polymarket's own geoblock endpoint."""
+        self.last_region = time.time()
+        try:
+            g = pm.geoblock()
+        except Exception as e:
+            return None, f"could not reach Polymarket's location check ({type(e).__name__}: {str(e)[:120]})"
+        where = "-".join(x for x in (g.get("country"), g.get("region")) if x) or "unknown"
+        self.log.event("region_check", blocked=g["blocked"], location=where)   # no IP in the log
+        if g["blocked"]:
+            return False, (f"Polymarket does not accept orders from this location ({where}). "
+                           "Live trading is not available here.")
+        return True, ""
+
+    def refuse(self, why: str):
+        self.last_error = why
+        self.log.event("live_refused", why=why)
+        self.write_status("crashed", error=why)
+        raise SystemExit(why)
+
+    def live_preflight(self):
+        """Before the first live order: location allowed, keys work, and there is money to trade."""
+        ok, why = self.region_check()
+        if not ok:
+            self.refuse(why if ok is False else f"Not starting live: {why}")
+        if self.cfg.signature_type not in (0, 1, 2, 3):
+            self.refuse("SIGNATURE_TYPE in .env must be 0, 1, 2 or 3 (see README, Live trading).")
+        try:
+            self.client = pm.make_client(self.cfg)
+            cash = self.cash()
+        except Exception as e:
+            self.refuse(f"Polymarket did not accept the wallet settings in .env: {type(e).__name__}: "
+                        f"{str(e)[:200]}")
+        if cash < 1:
+            self.refuse(f"The Polymarket account wallet ({self.cfg.funder[:6]}…{self.cfg.funder[-4:]}) "
+                        f"has ${cash:.2f} to trade with. Deposit pUSD on polymarket.com first, and check "
+                        "that FUNDER_ADDRESS is the wallet address shown in your Polymarket profile.")
+        self.log.event("live_ready", cash=round(cash, 2), bankroll=self.cfg.bankroll,
+                       signature_type=self.cfg.signature_type,
+                       funder=f"{self.cfg.funder[:6]}…{self.cfg.funder[-4:]}")
+
+    def live_region_gate(self) -> bool:
+        """Re-check the location every REGION_CHECK_MIN minutes while live. Returns False when
+        this cycle must not quote. A blocked answer stops the bot."""
+        if self.client is None:
+            return True
+        due = self.cfg.region_check_min * 60
+        if self.region_ok and time.time() - self.last_region < due:
+            return True
+        if not self.region_ok and time.time() - self.last_region < 60:
+            return False
+        ok, why = self.region_check()
+        if ok:
+            if not self.region_ok:
+                self.log.event("region_ok", note="location check passes again; quoting resumes")
+            self.region_ok = True
+            return True
+        if self.region_ok:                         # first failure: pull every order
+            self.cancel_all()
+        self.region_ok = False
+        self.last_error = why
+        if ok is False:
+            self.log.event("live_refused", why=why)
+            self.running = False
+        else:
+            self.log.event("region_check_failed", why=why, note="orders pulled; retrying every minute")
+        return False
 
     # ----- account -----
     def cash(self) -> float:
@@ -405,6 +479,12 @@ class Bot:
                     self.log.event("run_for_elapsed", seconds=self.cfg.run_for_s)
                     break
                 self.write_status("paused" if self.paused else "running")
+                if not self.live_region_gate():
+                    if not self.running:
+                        break
+                    self.cycles += 1
+                    time.sleep(min(5.0, self.cfg.loop_s))
+                    continue
                 try:
                     self.step()
                     self.last_error = ""

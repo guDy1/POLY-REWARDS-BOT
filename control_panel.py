@@ -96,7 +96,7 @@ class BotProfile:
 
     def __init__(self, key, title, folder, settings=None, modes=None):
         self.key, self.title, self.dir = key, title, folder
-        self.main = settings is None
+        self.main = key == "100"
         self.defaults = settings or {}
         self.modes = modes or list(MODES)
         self.state_dir = os.path.join(folder, "state")
@@ -149,15 +149,21 @@ class BotProfile:
 
 
 MAIN_KEY = "100"
+PAPER_MODES = ["Paper trading (no money)", "Dry run (log only)"]
 PROFILES = [
-    BotProfile(MAIN_KEY, "$100 bot", BASE_DIR),
+    BotProfile(MAIN_KEY, "$100 bot", BASE_DIR, modes=PAPER_MODES),
     # Same software, a bigger paper test. Its folder is the paper-500 folder used before v1.4,
     # so a run started there shows up here.
     BotProfile("500", "$500 bot", os.path.join(BASE_DIR, "paper-500"),
                settings={"BANKROLL": "500", "RESERVE": "50", "MAX_MARKETS": "20",
                          "MAX_MARKET_USD": "50", "MAX_LOSS": "50"},
-               # two live bots on one wallet would cancel each other's orders
-               modes=["Paper trading (no money)", "Dry run (log only)"]),
+               modes=PAPER_MODES),
+    # The only tab with live trading: two live bots on one wallet would cancel each other's
+    # orders. Small caps for a first real test; the stop-loss is 10% like the others.
+    BotProfile("40", "$40 live", os.path.join(BASE_DIR, "live-40"),
+               settings={"BANKROLL": "40", "RESERVE": "5", "MAX_MARKETS": "2",
+                         "MAX_MARKET_USD": "20", "MAX_LOSS": "4"},
+               modes=PAPER_MODES + ["Live (REAL MONEY)"]),
 ]
 
 
