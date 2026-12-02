@@ -86,3 +86,27 @@ def test_expiring_orders_are_renewed():
     assert diff_orders(oo, wanted, toks, now=1000, min_life_s=60) == ([], [])
     cancel, post = diff_orders(oo, wanted, toks, now=1050, min_life_s=60)
     assert cancel == ["a"] and len(post) == 1
+
+
+def test_never_buys_above_max_buy_price():
+    # mid 0.935: the Yes bid (0.93) is above 0.90, so only the cheap No side is bought
+    q = desired_quotes(book(0.93, 0.94), P, 0.01, 0, 0, S)
+    assert [(x.token, x.side) for x in q] == [("NO", "BUY")]
+    # mid 0.065: the No bid (0.93) is too expensive, the Yes bid is fine
+    q = desired_quotes(book(0.06, 0.07), P, 0.01, 0, 0, S)
+    assert [(x.token, x.side) for x in q] == [("YES", "BUY")]
+    # held shares are still sold whatever the price
+    q = desired_quotes(book(0.93, 0.94), P, 0.01, yes_pos=50, no_pos=0, settings=S)
+    assert ("YES", "SELL", 0.94) in [x.key() for x in q]
+
+
+def test_held_shares_are_not_sold_below_entry_plus_1c():
+    # bought Yes at 0.50, price dipped to 0.45/0.47: offer at 0.51, not at the 0.47 ask
+    q = desired_quotes(book(), P, 0.01, yes_pos=50, no_pos=0, settings=S, yes_entry=0.50)
+    assert ("YES", "SELL", 0.51) in [x.key() for x in q]
+    # price above entry: keep the higher market ask
+    q = desired_quotes(book(), P, 0.01, yes_pos=50, no_pos=0, settings=S, yes_entry=0.40)
+    assert ("YES", "SELL", 0.47) in [x.key() for x in q]
+    # No shares bought at 0.60 (market No bid side is at 0.55): offer at 0.61
+    q = desired_quotes(book(), P, 0.01, yes_pos=0, no_pos=50, settings=S, no_entry=0.60)
+    assert ("NO", "SELL", 0.61) in [x.key() for x in q]

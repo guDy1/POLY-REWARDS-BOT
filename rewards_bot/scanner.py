@@ -7,8 +7,9 @@ Every SCAN_EVERY_MIN minutes the bot calls `scan()`. It
      price near 0 or 1, moved more than SCAN_MAX_DAY_MOVE in the last day, or a weather / sports /
      short-term crypto market, or a one-day event ("... on December 7"): research on Dec 1 found
      those swing between zero and 40%+ share within an hour and makers lost 1-10% on fills,
-  3. reads each remaining order book and estimates our share of the pool and $/day for a quote at the
-     minimum size (same formula the bot uses while quoting),
+  3. reads each remaining order book, skips books wider than SCAN_MAX_SPREAD (3c), and estimates our
+     share of the pool and $/day for a quote at the minimum size (same formula the bot uses while
+     quoting), counting the share as at most SCAN_MAX_SHARE (50%),
   4. picks the best $/day markets until MAX_MARKETS or the bankroll (BANKROLL - RESERVE) is used up.
 
 The result is written to state/scanner.json for the control panel.
@@ -95,15 +96,18 @@ def evaluate(m: dict, cfg) -> dict | None:
         book = Book.from_raw(pm.order_book(toks["YES"]))
     except Exception:
         return None
-    if book.mid is None or book.best_ask - book.best_bid > 0.10:
+    if book.mid is None or book.best_ask - book.best_bid > cfg.scan_max_spread + 1e-9:
         return None
     rate = _rate(m)
     params = RewardParams(float(m["rewards_min_size"]), float(m["rewards_max_spread"]), rate)
-    quotes = desired_quotes(book, params, 0.01, 0, 0, QuoteSettings(max_market_usd=cfg.max_market_usd))
+    quotes = desired_quotes(book, params, 0.01, 0, 0, QuoteSettings(max_market_usd=cfg.max_market_usd,
+                                                                    max_buy_price=cfg.max_buy_price))
     if not quotes:
         return None
     cost = sum(q.price * q.size for q in quotes)
-    share = estimate_share(book, params, our_q(book, quotes, params))
+    # Cap the share: a share near 100% means nobody else is near the mid, which is exactly where the
+    # estimate is least reliable and our order is the first one an informed trader hits.
+    share = min(estimate_share(book, params, our_q(book, quotes, params)), cfg.scan_max_share)
     est = share * rate
     if est <= 0:
         return None

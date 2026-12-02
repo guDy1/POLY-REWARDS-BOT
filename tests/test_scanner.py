@@ -56,3 +56,26 @@ def test_drops_one_day_event_markets():
                             market_slug="will-donald-trump-publicly-insult-someone-on-december-7-2026"),
                      cfg(), NOW)
     assert prefilter(market(question="Next Israeli government formed by December 15?"), cfg(), NOW) is None
+
+
+def _scan_cfg():
+    return config_mod.Config(min_daily_rate=10, max_market_usd=50, scan_max_spread=0.03, scan_max_share=0.5)
+
+
+def _book(bids, asks):
+    return {"bids": [{"price": str(p), "size": str(s)} for p, s in bids],
+            "asks": [{"price": str(p), "size": str(s)} for p, s in asks]}
+
+
+def test_evaluate_skips_wide_books(monkeypatch):
+    from rewards_bot import scanner
+    monkeypatch.setattr(scanner.pm, "order_book", lambda t: _book([(0.40, 500)], [(0.45, 500)]))
+    assert scanner.evaluate(market(), _scan_cfg()) is None          # 5c spread
+
+
+def test_evaluate_caps_the_share(monkeypatch):
+    from rewards_bot import scanner
+    # tight book where nobody else meets the minimum size: raw estimate would be 100% of the pool
+    monkeypatch.setattr(scanner.pm, "order_book", lambda t: _book([(0.40, 10)], [(0.42, 10)]))
+    r = scanner.evaluate(market(condition_id="0xabc"), _scan_cfg())
+    assert r is not None and r["share"] == 0.5 and r["est_day"] == 50.0
