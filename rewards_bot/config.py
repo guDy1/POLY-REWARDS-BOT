@@ -53,6 +53,7 @@ class Config:
     scan_max_spread: float = 0.03   # skip books wider than this (empty books: our share estimate is guesswork)
     scan_max_share: float = 0.50    # rank markets as if our share were at most this
     max_buy_price: float = 0.90     # never buy a token priced above this (those fills lost the most)
+    exit_edge: float = 0.01         # sell held shares at no less than their average buy price + this
 
     markets: list[dict] = field(default_factory=list)
     state_dir: Path = Path("state")
@@ -93,6 +94,7 @@ def load(markets_path: str = "markets.json") -> Config:
         scan_max_spread=_f("SCAN_MAX_SPREAD", 0.03),
         scan_max_share=_f("SCAN_MAX_SHARE", 0.50),
         max_buy_price=_f("MAX_BUY_PRICE", 0.90),
+        exit_edge=_f("EXIT_EDGE", 0.01),
         state_dir=Path(os.getenv("STATE_DIR", "state")),
     )
     c.markets = [m for m in json.loads(Path(markets_path).read_text())["markets"] if m.get("enabled", True)]

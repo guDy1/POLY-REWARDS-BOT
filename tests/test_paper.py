@@ -60,3 +60,12 @@ def test_expired_order_does_not_fill(tmp_path):
     b.post("c", "Y", "BUY", 0.45, 20, expiration=now + 360)
     b.match(INFO)
     assert b.positions() == {} and b.open_orders("c", at=now + 400) == []
+
+
+def test_entry_prices_average_the_buys_still_held(tmp_path):
+    b = broker(tmp_path, [t("Y", "SELL", 0.40, 20, h="a"), t("Y", "SELL", 0.35, 20, h="b")])
+    b.post("c", "Y", "BUY", 0.45, 10)
+    b.post("c", "Y", "BUY", 0.42, 10)
+    b.match(INFO)
+    e = b.entry_prices({"c": INFO})
+    assert abs(e["Y"] - 0.435) < 1e-9 and "N" not in e

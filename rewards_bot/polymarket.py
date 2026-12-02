@@ -71,7 +71,13 @@ def order_book(token_id: str) -> dict:
 
 def positions(wallet: str) -> dict[str, float]:
     """token_id -> shares held (open positions only)."""
+    return positions_detail(wallet)[0]
+
+
+def positions_detail(wallet: str) -> tuple[dict[str, float], dict[str, float]]:
+    """(token_id -> shares held, token_id -> average buy price)."""
     out: dict[str, float] = {}
+    avg: dict[str, float] = {}
     cursor = None
     while True:
         p = {"user": wallet, "limit": 500}
@@ -80,9 +86,11 @@ def positions(wallet: str) -> dict[str, float]:
         d = _get(f"{DATA}/v2/positions", p)
         for x in d.get("data", []):
             out[x["token_id"]] = out.get(x["token_id"], 0.0) + float(x.get("current_size") or 0)
+            if float(x.get("avg_price") or 0) > 0:
+                avg[x["token_id"]] = float(x["avg_price"])
         pg = d.get("pagination") or {}
         if not pg.get("has_more"):
-            return out
+            return out, avg
         cursor = pg.get("next_cursor")
 
 

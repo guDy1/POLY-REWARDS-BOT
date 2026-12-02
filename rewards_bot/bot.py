@@ -75,7 +75,9 @@ class Bot:
         self.paper = PaperBroker(cfg.state_dir, cfg.bankroll) if cfg.paper else None
         self.last_step: float | None = None
         self.settings = QuoteSettings(back_ticks=cfg.back_ticks, size_mult=cfg.size_mult,
-                                      max_market_usd=cfg.max_market_usd, max_buy_price=cfg.max_buy_price)
+                                      max_market_usd=cfg.max_market_usd, max_buy_price=cfg.max_buy_price,
+                                      exit_edge=cfg.exit_edge)
+        self.entry: dict[str, float] = {}         # token_id -> average buy price of shares held
         self.guards: dict[str, JumpGuard] = {}
         self.skip_reason: dict[str, str] = {}
         self.infos: dict[str, pm.MarketInfo] = {}
@@ -105,9 +107,14 @@ class Bot:
         return float(r.get("balance", 0)) / 1e6
 
     def positions(self) -> dict[str, float]:
+        """Shares held per token; also refreshes self.entry (average buy prices)."""
         if self.paper is not None:
+            self.entry = self.paper.entry_prices(self.infos)
             return self.paper.positions()
-        return {} if self.cfg.dry_run else pm.positions(self.cfg.funder)
+        if self.cfg.dry_run:
+            return {}
+        pos, self.entry = pm.positions_detail(self.cfg.funder)
+        return pos
 
     def open_orders(self, condition_id: str) -> list[dict]:
         if self.paper is not None:
@@ -313,7 +320,8 @@ class Bot:
             params = RewardParams(info.min_size, info.max_spread, info.daily_rate)
             yes_pos, no_pos = pos.get(info.yes_token, 0.0), pos.get(info.no_token, 0.0)
             self.settings.max_market_usd = max(0.0, min(self.cfg.max_market_usd, available))
-            wanted = desired_quotes(book, params, info.tick, yes_pos, no_pos, self.settings, info.min_order)
+            wanted = desired_quotes(book, params, info.tick, yes_pos, no_pos, self.settings, info.min_order,
+                                    yes_entry=self.entry.get(info.yes_token), no_entry=self.entry.get(info.no_token))
             if cid in self.exiting:
                 wanted = [q for q in wanted if q.side == "SELL"]
             available -= sum(q.price * q.size for q in wanted if q.side == "BUY")

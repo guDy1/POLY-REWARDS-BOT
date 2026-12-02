@@ -18,7 +18,9 @@ What the bot does every `LOOP_S` seconds, for each enabled market in `markets.js
    `MIN_DAILY_RATE`, it ends within `MIN_HOURS_TO_END`, or it stopped accepting orders.
 2. Reads the order book and quotes both sides at exactly the reward minimum size: a Yes bid at the best bid and a No bid at
    1 - best ask (equivalent to a Yes ask), kept inside the scoring band, post-only so it never takes liquidity.
-3. If an order gets filled, it quotes the tokens it holds on the other side (sells them at the best ask/bid) instead of buying more.
+3. If an order gets filled, it quotes the tokens it holds on the other side (sells them at the best ask/bid) instead of buying more,
+   but never below what it paid + `EXIT_EDGE` (1c). In a backtest of 4,509 real maker fills this halved the average fill
+   loss compared with selling into a dip (-0.52c vs -1.01c per share).
 4. **Jump guard:** if the midpoint moves more than `JUMP_THRESHOLD` (3c) within 60 s, it cancels that market's orders for 10 min.
 5. **Budget:** buy orders never exceed `MAX_MARKET_USD` per market, and total buy orders stay under `BANKROLL - RESERVE`.
    It never buys a token priced above `MAX_BUY_PRICE` (0.90); in a backtest those fills lost the most (about 5c per share).

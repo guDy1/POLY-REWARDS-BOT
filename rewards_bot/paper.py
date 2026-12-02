@@ -59,6 +59,27 @@ class PaperBroker:
                                  "created": time.time(), "expiration": str(expiration)}
         return oid
 
+    def entry_prices(self, infos: dict) -> dict[str, float]:
+        """token_id -> average buy price of the shares still held, replayed from the fill log."""
+        tok = {}
+        for info in infos.values():
+            tok[(info.slug, "YES")] = info.yes_token
+            tok[(info.slug, "NO")] = info.no_token
+        qty: dict[str, float] = {}
+        avg: dict[str, float] = {}
+        for f in self.s["fills"]:
+            t = tok.get((f["market"], f["token"]))
+            if t is None:
+                continue
+            q = float(f["size"])
+            if f["side"] == "BUY":
+                old = max(qty.get(t, 0.0), 0.0)
+                avg[t] = (avg.get(t, 0.0) * old + f["price"] * q) / (old + q) if old + q > EPS else f["price"]
+                qty[t] = old + q
+            else:
+                qty[t] = qty.get(t, 0.0) - q
+        return {t: p for t, p in avg.items() if self.s["positions"].get(t, 0.0) > EPS}
+
     def accrue_reward(self, condition_id: str, amount: float):
         self.s["rewards"][condition_id] = self.s["rewards"].get(condition_id, 0.0) + amount
 
