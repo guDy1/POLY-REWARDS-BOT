@@ -81,6 +81,19 @@ def order_book(token_id: str) -> dict:
     return _get(f"{CLOB}/book", {"token_id": token_id})
 
 
+def order_books(token_ids: list[str]) -> dict[str, dict]:
+    """Several order books in one request (POST /books), keyed by token id. Used by the fast check."""
+    out: dict[str, dict] = {}
+    for i in range(0, len(token_ids), 50):
+        chunk = token_ids[i:i + 50]
+        r = _session.post(f"{CLOB}/books", json=[{"token_id": t} for t in chunk], timeout=10)
+        if r.status_code != 200:
+            raise RuntimeError(f"POST /books failed: HTTP {r.status_code}: {r.text[:200]}")
+        for b in r.json() or []:
+            out[str(b.get("asset_id"))] = b
+    return out
+
+
 def positions(wallet: str) -> dict[str, float]:
     """token_id -> shares held (open positions only)."""
     return positions_detail(wallet)[0]

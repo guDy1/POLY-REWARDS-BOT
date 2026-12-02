@@ -22,6 +22,10 @@ What the bot does every `LOOP_S` seconds, for each enabled market in `markets.js
    but never below what it paid + `EXIT_EDGE` (1c). In a backtest of 4,509 real maker fills this halved the average fill
    loss compared with selling into a dip (-0.52c vs -1.01c per share).
 4. **Jump guard:** if the midpoint moves more than `JUMP_THRESHOLD` (3c) within 60 s, it cancels that market's orders for 10 min.
+   Between cycles a **fast check** re-reads the books of every market with buy quotes out every `FAST_CHECK_S` seconds (2 s,
+   one batched request for all of them), so a jump pulls our quotes within about 2 s instead of up to 20 s.
+   In paper mode a cancelled order can still be filled by a trade that happened before the cancel and showed up late in
+   the trade feed, as it would on the exchange.
 5. **Budget:** buy orders never exceed `MAX_MARKET_USD` per market, and total buy orders stay under `BANKROLL - RESERVE`.
    It never buys a token priced above `MAX_BUY_PRICE` (0.90); in a backtest those fills lost the most (about 5c per share).
 6. **Stop-loss:** marked equity (cash + positions at mid, rewards excluded) is compared with the value at the first live run;
