@@ -39,17 +39,7 @@ from tkinter import messagebox, ttk
 FROZEN = bool(getattr(sys, "frozen", False))
 BASE_DIR = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))
 BUNDLE_DIR = getattr(sys, "_MEIPASS", BASE_DIR)
-STATE_DIR = os.path.join(BASE_DIR, "state")
-EVENTS_FILE = os.path.join(STATE_DIR, "events.jsonl")
-EQUITY_FILE = os.path.join(STATE_DIR, "equity.csv")
-REPORT_FILE = os.path.join(STATE_DIR, "paper_report.json")
-STATE_FILE = os.path.join(STATE_DIR, "state.json")
-STATUS_FILE = os.path.join(STATE_DIR, "bot_status.json")
-PAUSE_FILE = os.path.join(STATE_DIR, "bot.pause")
-STOP_FILE = os.path.join(STATE_DIR, "bot.stop")
-LOG_FILE = os.path.join(BASE_DIR, "state_console.log")
 ENV_FILE = os.path.join(BASE_DIR, ".env")
-ARCHIVE_DIR = os.path.join(BASE_DIR, "state_archive")
 
 WINDOWS = os.name == "nt"
 NO_WINDOW = 0x08000000 if WINDOWS else 0          # CREATE_NO_WINDOW
@@ -95,6 +85,113 @@ def env_float(name, default):
         return float(v) if v not in (None, "") else default
     except ValueError:
         return default
+
+
+class BotProfile:
+    """One bot the panel runs: its own folder for state/, logs and archives, and its settings.
+
+    The main bot uses state/ next to the exe and the settings in .env, exactly as before. Extra
+    bots (the $500 one) keep everything in a subfolder and get their settings on top of .env;
+    any of them can be changed in .env with a BOT<key>_ prefix, e.g. BOT500_MAX_MARKETS=15."""
+
+    def __init__(self, key, title, folder, settings=None, modes=None):
+        self.key, self.title, self.dir = key, title, folder
+        self.main = settings is None
+        self.defaults = settings or {}
+        self.modes = modes or list(MODES)
+        self.state_dir = os.path.join(folder, "state")
+        self.events = os.path.join(self.state_dir, "events.jsonl")
+        self.equity = os.path.join(self.state_dir, "equity.csv")
+        self.report = os.path.join(self.state_dir, "paper_report.json")
+        self.state_file = os.path.join(self.state_dir, "state.json")
+        self.status_file = os.path.join(self.state_dir, "bot_status.json")
+        self.pause_file = os.path.join(self.state_dir, "bot.pause")
+        self.stop_file = os.path.join(self.state_dir, "bot.stop")
+        self.scanner = os.path.join(self.state_dir, "scanner.json")
+        self.log = os.path.join(folder, "state_console.log")
+        self.archive = os.path.join(folder, "state_archive")
+
+    def settings(self):
+        """Environment the bot gets on top of .env (empty for the main bot)."""
+        if self.main:
+            return {}
+        out = dict(self.defaults)
+        prefix = f"BOT{self.key}_"
+        for src in (read_env(), os.environ):
+            for k, v in src.items():
+                if k.startswith(prefix) and v not in (None, ""):
+                    out[k[len(prefix):]] = v
+        out["STATE_DIR"] = self.state_dir
+        return out
+
+    def setting(self, name, default):
+        v = self.settings().get(name)
+        if v is None:
+            return env_float(name, default)
+        try:
+            return float(v)
+        except ValueError:
+            return default
+
+    def summary(self):
+        f = self.setting
+        return (f"${f('BANKROLL', 100):g} bankroll, ${f('RESERVE', 15):g} kept in reserve, up to "
+                f"{f('MAX_MARKETS', 4):g} markets at ${f('MAX_MARKET_USD', 50):g} each, "
+                f"stop-loss at -${f('MAX_LOSS', 10):g}")
+
+    def bot_args(self):
+        """Extra command-line words that tell this bot's process apart from the others."""
+        return [] if self.main else ["--bot", self.key]
+
+    def owns(self, args):
+        """Does a running bot's command line belong to this profile in this folder?"""
+        return bot_key(args) == self.key and in_this_folder(args)
+
+
+MAIN_KEY = "100"
+PROFILES = [
+    BotProfile(MAIN_KEY, "$100 bot", BASE_DIR),
+    # Same software, a bigger paper test. Its folder is the paper-500 folder used before v1.4,
+    # so a run started there shows up here.
+    BotProfile("500", "$500 bot", os.path.join(BASE_DIR, "paper-500"),
+               settings={"BANKROLL": "500", "RESERVE": "50", "MAX_MARKETS": "20",
+                         "MAX_MARKET_USD": "50", "MAX_LOSS": "50"},
+               # two live bots on one wallet would cancel each other's orders
+               modes=["Paper trading (no money)", "Dry run (log only)"]),
+]
+
+
+def profile_by_key(key):
+    return next((p for p in PROFILES if p.key == key), PROFILES[0])
+
+
+def bot_key(args):
+    """Which bot a command line runs: the word after --bot, or the main bot."""
+    words = args.split()
+    if "--bot" in words:
+        i = words.index("--bot")
+        return words[i + 1] if i + 1 < len(words) else ""
+    return MAIN_KEY
+
+
+def first_word(args):
+    a = args.strip()
+    if a.startswith('"') and '"' in a[1:]:
+        return a[1:a.index('"', 1)]
+    return a.split()[0] if a.split() else ""
+
+
+def in_this_folder(args):
+    """True if a bot process was started from this folder: the exe next to this panel, or the
+    .venv here. Bots from other folders (an older copy of the exe, the POLY COPY test) are not
+    ours to show or stop. A bare `python -m rewards_bot.bot run` (start_paper.bat) counts for
+    the source version, which has no way to tell."""
+    exe = first_word(args)
+    if not os.path.isabs(exe):
+        return not FROZEN and "--run-bot" not in args
+    norm = os.path.normcase(os.path.abspath(exe))
+    base = os.path.normcase(BASE_DIR)
+    return os.path.dirname(norm) == base or norm.startswith(os.path.join(base, ".venv") + os.sep)
 
 
 def bot_python():
@@ -420,38 +517,26 @@ class Panel:
               "setup": "#1a73e8"}
     GREEN, RED, GREY = "#1e8e3e", "#c5221f", "#5f6368"
 
-    def __init__(self, root):
-        self.root = root
+    def __init__(self, app, parent, profile):
+        self.app = app
+        self.root = app.root
+        self.p = profile
         self.status = {}
         self.external = []            # bots started outside the panel (start_paper.bat, PowerShell)
         self.external_checked = 0.0
         self.external_busy = False
         self.stop_requested_at = None
-        self.feed = EventFeed(EVENTS_FILE)
+        self.feed = EventFeed(self.p.events)
         self.records = deque(maxlen=MAX_ROWS * 4)
         self.mode = "stopped"
         self.fills_shown = 0
         self.setting_up = False
-
-        ver = ""
-        if FROZEN:
-            try:
-                import updater
-                ver = updater.running_version()
-            except Exception:
-                pass
-        root.title("Polymarket Rewards Bot - Control Panel" + (f"  v{ver}" if ver else ""))
-        root.geometry("1200x760")
-        root.minsize(900, 560)
-        root.protocol("WM_DELETE_WINDOW", self.on_close)
-
-        style = ttk.Style()
-        self.font = ("Segoe UI" if WINDOWS else "TkDefaultFont")
-        style.configure("Big.TButton", font=(self.font, 12, "bold"), padding=(18, 10))
-        style.configure("Treeview", rowheight=24)
+        self.proc = None
+        self.font = app.font
+        root = parent
 
         # ---- status header (same layout as the scanner panel) ----
-        top = ttk.Frame(root, padding=(16, 14, 16, 6))
+        top = ttk.Frame(root, padding=(16, 10, 16, 6))
         top.pack(fill="x")
         self.state_lbl = tk.Label(top, text="...", font=(self.font, 20, "bold"), anchor="w")
         self.state_lbl.pack(fill="x")
@@ -472,24 +557,21 @@ class Panel:
         opts = ttk.Frame(btns)
         opts.pack(side="left", padx=(12, 0))
         ttk.Label(opts, text="Mode:").grid(row=0, column=0, sticky="e", padx=(0, 4))
-        self.mode_var = tk.StringVar(value="Paper trading (no money)")
+        self.mode_var = tk.StringVar(value=profile.modes[0])
         self.mode_box = ttk.Combobox(opts, textvariable=self.mode_var, state="readonly",
-                                     values=list(MODES), width=24)
+                                     values=profile.modes, width=24)
         self.mode_box.grid(row=0, column=1, pady=(0, 4))
         ttk.Label(opts, text="Run for:").grid(row=1, column=0, sticky="e", padx=(0, 4))
         self.duration = tk.StringVar(value="Until I press Stop")
         self.duration_box = ttk.Combobox(opts, textvariable=self.duration, state="readonly",
                                          values=list(DURATIONS), width=24)
         self.duration_box.grid(row=1, column=1)
-        ttk.Button(btns, text="Open log", command=lambda: self.open_file(LOG_FILE)) \
+        ttk.Button(btns, text="Open log", command=lambda: self.open_file(self.p.log)) \
             .pack(side="right")
-        ttk.Button(btns, text="Open folder", command=lambda: open_path(BASE_DIR)) \
+        ttk.Button(btns, text="Open folder", command=self.open_folder) \
             .pack(side="right", padx=(0, 8))
         self.new_btn = ttk.Button(btns, text="New test…", command=self.new_test)
         self.new_btn.pack(side="right", padx=(0, 8))
-        self.update_btn = ttk.Button(btns, text="Update…", command=self.run_update)
-        self.update_btn.pack(side="right", padx=(0, 8))
-        self.updating = False
 
         # ---- P&L cards ----
         cards = ttk.Frame(root, padding=(16, 8, 16, 0))
@@ -516,7 +598,7 @@ class Panel:
         self.stop_bar.pack(fill="x", pady=(4, 0))
 
         # ---- tabs ----
-        nb = ttk.Notebook(root, padding=(16, 10, 16, 16))
+        nb = ttk.Notebook(root, padding=(16, 10, 16, 12))
         nb.pack(fill="both", expand=True)
         self.nb = nb
 
@@ -604,7 +686,7 @@ class Panel:
         return st.get("state") in LIVE_STATES and pid_alive(st.get("pid"))
 
     def compute_mode(self):
-        self.status = read_json(STATUS_FILE)
+        self.status = read_json(self.p.status_file)
         if self.setting_up:
             return "setup"
         if self.managed_alive():
@@ -617,7 +699,7 @@ class Panel:
         if self.external:
             return "stopping" if self.stop_requested_at else "external"
         self.stop_requested_at = None
-        if read_json(STATE_FILE).get("stopped"):
+        if read_json(self.p.state_file).get("stopped"):
             return "stop_loss"
         return "crashed" if self.status.get("state") == "crashed" else "stopped"
 
@@ -630,7 +712,7 @@ class Panel:
         def work():
             procs = find_bot_processes()
             own = self.status.get("pid") if self.managed_alive() else None
-            result = [(p, c) for p, c in procs if p != own]
+            result = [(p, c) for p, c in procs if p != own and self.p.owns(c)]
             self.root.after(0, lambda: self._set_external(result))
 
         threading.Thread(target=work, daemon=True).start()
@@ -678,8 +760,9 @@ class Panel:
             "stop_loss": "✖  STOPPED BY THE STOP-LOSS",
         }
         self.state_lbl.config(text=titles[mode], fg=self.COLORS[mode])
+        self.app.show_tab_state(self, mode)
 
-        last_act = self.feed.last_epoch or mtime(EVENTS_FILE)
+        last_act = self.feed.last_epoch or mtime(self.p.events)
         if mode in ("running", "paused", "stopping", "stale") and st.get("started"):
             up = time.time() - float(st.get("started", time.time()))
             parts = [f"Running for {human_duration(up)}", f"{st.get('cycles', 0):,} cycles",
@@ -706,21 +789,20 @@ class Panel:
             detail = (f"A bot started outside this panel is running (PID {pids}), {act}. "
                       "The numbers below are live; Stop will end it.")
         elif mode == "stop_loss":
-            s = read_json(STATE_FILE)
+            s = read_json(self.p.state_file)
             detail = (f"Stopped at {s.get('stopped_at', '?')} with equity "
                       f"{money(s.get('stop_equity'))} (start {money(s.get('start_equity'))}). "
                       "Press 'New test…' to archive this run and start fresh.")
         elif mode == "crashed":
             detail = f"Error: {st.get('error', '?')}  (see Open log). Press Start to try again."
         else:
-            detail = ("Press Start to begin. Paper trading uses no money; Live trades real money "
-                      "with the keys in .env.")
+            detail = f"Press Start to begin. Settings: {self.p.summary()}."
         self.detail_lbl.config(text=detail)
         if self.records:
             t, what, mkt, det = describe(self.records[-1])
             line = f"Last event: {t}  {what}  {mkt}  {det}"
         else:
-            last = tail_lines(LOG_FILE)
+            last = tail_lines(self.p.log)
             line = "Last log line: " + (last[0] if last else "")
         self.log_lbl.config(text=line[:220])
 
@@ -754,8 +836,8 @@ class Panel:
                 self.refresh_external(force=True)
 
     def render_cards(self):
-        rep = read_json(REPORT_FILE)
-        eq_line = tail_lines(EQUITY_FILE)
+        rep = read_json(self.p.report)
+        eq_line = tail_lines(self.p.equity)
         cash = equity = pnl = None
         if eq_line and not eq_line[0].startswith("ts"):
             try:
@@ -763,7 +845,7 @@ class Panel:
                 cash, equity, pnl = float(cash), float(equity), float(pnl)
             except ValueError:
                 cash = equity = pnl = None
-        max_loss = env_float("MAX_LOSS", 10.0)
+        max_loss = self.p.setting("MAX_LOSS", 10.0)
         paper = bool(rep) and self.bot_mode_name() in ("PAPER", "")
 
         def show(key, value, sub="", signed=True, color=None):
@@ -799,7 +881,7 @@ class Panel:
             self.stop_bar["value"] = 100
 
     def render_scanner(self):
-        path = os.path.join(STATE_DIR, "scanner.json")
+        path = os.path.join(self.p.state_dir, "scanner.json")
         mt = mtime(path)
         if mt == self.scan_mtime:
             return
@@ -831,7 +913,7 @@ class Panel:
         self.place_empty(tree, self.scan_empty)
 
     def render_markets(self):
-        rep = read_json(REPORT_FILE)
+        rep = read_json(self.p.report)
         earned = rep.get("rewards_by_market") or {}
         tree = self.mk_tree
         now = time.time()
@@ -878,7 +960,7 @@ class Panel:
 
     # ---- events / fills ------------------------------------------------------
     def load_events(self):
-        if self.feed.offset and not os.path.exists(EVENTS_FILE):
+        if self.feed.offset and not os.path.exists(self.p.events):
             self.feed.reset()
         before = self.feed.offset
         recs = self.feed.read_new()
@@ -938,7 +1020,7 @@ class Panel:
             return
         mode_env, dry, short = MODES[self.mode_var.get()]
         last = (self.feed.last_start or {}).get("mode")
-        if last and last != short and os.path.exists(STATE_FILE):
+        if last and last != short and os.path.exists(self.p.state_file):
             if not messagebox.askyesno(
                     "Different mode than the last run",
                     f"The last run was in {MODE_NAMES.get(last, last)} mode and its numbers "
@@ -950,13 +1032,14 @@ class Panel:
         if short == "live":
             if not messagebox.askyesno(
                     "Trade with real money?",
-                    "LIVE mode places real orders on Polymarket with the wallet in .env.\n\n"
-                    f"Bankroll ${env_float('BANKROLL', 100):g}, stop-loss at "
-                    f"-${env_float('MAX_LOSS', 10):g}.\n\nStart live trading?", icon="warning"):
+                    f"LIVE mode: the {self.p.title} places real orders on Polymarket with the "
+                    "wallet in .env.\n\n"
+                    f"Bankroll ${self.p.setting('BANKROLL', 100):g}, stop-loss at "
+                    f"-${self.p.setting('MAX_LOSS', 10):g}.\n\nStart live trading?", icon="warning"):
                 return
-        os.makedirs(STATE_DIR, exist_ok=True)
-        remove(PAUSE_FILE)
-        remove(STOP_FILE)
+        os.makedirs(self.p.state_dir, exist_ok=True)
+        remove(self.p.pause_file)
+        remove(self.p.stop_file)
         self.setting_up = True
         self.tick_now()
 
@@ -972,7 +1055,7 @@ class Panel:
                                "python.exe" if WINDOWS else "python")
         mods = "import requests, dotenv" + (", py_clob_client_v2" if live else "")
         try:
-            with open(LOG_FILE, "a", encoding="utf-8") as log:
+            with open(self.p.log, "a", encoding="utf-8") as log:
                 def run(args, timeout):
                     return subprocess.run(args, cwd=BASE_DIR, stdout=log, stderr=subprocess.STDOUT,
                                           stdin=subprocess.DEVNULL, timeout=timeout,
@@ -1014,22 +1097,23 @@ class Panel:
 
     def launch(self, mode_env, dry, short):
         try:
-            if os.path.getsize(LOG_FILE) > LOG_ROTATE_BYTES:
-                os.replace(LOG_FILE, LOG_FILE.replace(".log", ".previous.log"))
+            if os.path.getsize(self.p.log) > LOG_ROTATE_BYTES:
+                os.replace(self.p.log, self.p.log.replace(".log", ".previous.log"))
         except OSError:
             pass
         secs = DURATIONS.get(self.duration.get(), 0)
-        env = dict(os.environ, MODE=mode_env, DRY_RUN=dry, RUN_FOR_S=str(secs),
-                   PYTHONUNBUFFERED="1")
+        env = dict(os.environ, **self.p.settings())
+        env.update(MODE=mode_env, DRY_RUN=dry, RUN_FOR_S=str(secs), PYTHONUNBUFFERED="1")
         if FROZEN:
             ensure_markets_file()
-            args = [sys.executable, "--run-bot"]
+            args = [sys.executable, "--run-bot"] + self.p.bot_args()
         else:
-            args = [bot_python(), "-u", "-m", "rewards_bot.bot", "run"]
+            args = [bot_python(), "-u", "-m", "rewards_bot.bot", "run"] + self.p.bot_args()
         try:
-            log = open(LOG_FILE, "a", encoding="utf-8")
-            log.write(f"\n===== started from control panel {datetime.now():%Y-%m-%d %H:%M:%S}"
-                      f" ({self.mode_var.get()}, {self.duration.get()}) =====\n")
+            log = open(self.p.log, "a", encoding="utf-8")
+            log.write(f"\n===== {self.p.title} started from control panel "
+                      f"{datetime.now():%Y-%m-%d %H:%M:%S} ({self.mode_var.get()}, "
+                      f"{self.duration.get()}; {self.p.summary()}) =====\n")
             log.flush()
             out = subprocess.DEVNULL if FROZEN else log     # the exe opens the log itself
             proc = subprocess.Popen(args, cwd=BASE_DIR, env=env, stdout=out,
@@ -1040,7 +1124,7 @@ class Panel:
             messagebox.showerror("Could not start the bot", repr(e))
             return
         # show "starting" right away; the bot overwrites this on its first cycle
-        with open(STATUS_FILE, "w", encoding="utf-8") as f:
+        with open(self.p.status_file, "w", encoding="utf-8") as f:
             json.dump({"state": "starting", "pid": proc.pid, "mode": short, "started": time.time(),
                        "updated": time.time(), "duration": secs}, f)
         self.proc = proc
@@ -1050,13 +1134,13 @@ class Panel:
 
     def check_early_exit(self):
         """The bot exits right away on a bad .env or an active stop-loss: say why."""
-        proc = getattr(self, "proc", None)
+        proc = self.proc
         if proc is None or proc.poll() is None:
             return
-        st = read_json(STATUS_FILE)
+        st = read_json(self.p.status_file)
         if st.get("state") == "starting":
-            tail = "\n".join(tail_lines(LOG_FILE, 6))
-            with open(STATUS_FILE, "w", encoding="utf-8") as f:
+            tail = "\n".join(tail_lines(self.p.log, 6))
+            with open(self.p.status_file, "w", encoding="utf-8") as f:
                 json.dump({"state": "crashed", "error": (tail.splitlines() or ["?"])[-1][:200],
                            "updated": time.time()}, f)
             messagebox.showerror("The bot stopped right away", tail or "See Open log.")
@@ -1064,9 +1148,9 @@ class Panel:
 
     def toggle_pause(self):
         if self.mode == "paused":
-            remove(PAUSE_FILE)
+            remove(self.p.pause_file)
         elif self.mode == "running":
-            touch(PAUSE_FILE)
+            touch(self.p.pause_file)
         self.tick_now()
 
     def stop(self):
@@ -1078,12 +1162,12 @@ class Panel:
                     "understand the request can be force-stopped after 30 seconds.\n\n"
                     "Stop it now?"):
                 return
-            touch(STOP_FILE)
-            remove(PAUSE_FILE)
+            touch(self.p.stop_file)
+            remove(self.p.pause_file)
             self.stop_requested_at = time.time()
         elif self.mode in ("running", "paused", "starting", "stale"):
-            touch(STOP_FILE)
-            remove(PAUSE_FILE)
+            touch(self.p.stop_file)
+            remove(self.p.pause_file)
             self.stop_requested_at = time.time()
             if self.mode == "starting":
                 force_kill(int(self.status.get("pid", 0)))
@@ -1091,12 +1175,12 @@ class Panel:
 
     def archive_state(self):
         """Move state/ to state_archive/<time>/ so the next run starts from scratch."""
-        if not os.path.isdir(STATE_DIR):
+        if not os.path.isdir(self.p.state_dir):
             return True
-        dest = os.path.join(ARCHIVE_DIR, datetime.now().strftime("%Y-%m-%d_%H%M%S"))
+        dest = os.path.join(self.p.archive, datetime.now().strftime("%Y-%m-%d_%H%M%S"))
         try:
-            os.makedirs(ARCHIVE_DIR, exist_ok=True)
-            shutil.move(STATE_DIR, dest)
+            os.makedirs(self.p.archive, exist_ok=True)
+            shutil.move(self.p.state_dir, dest)
         except OSError as e:
             messagebox.showerror("Could not archive the state folder", repr(e))
             return False
@@ -1117,6 +1201,78 @@ class Panel:
             if self.archive_state():
                 self.tick_now()
 
+    def tick_now(self):
+        self.mode = self.compute_mode()
+        self.render()
+
+    def open_folder(self):
+        os.makedirs(self.p.dir, exist_ok=True)
+        open_path(self.p.dir)
+
+    def is_running(self):
+        return self.mode in ("running", "paused", "starting", "stale", "stopping", "external")
+
+    def open_file(self, path):
+        if os.path.exists(path):
+            open_path(path)
+        else:
+            messagebox.showinfo("Nothing yet", f"{os.path.basename(path)} does not exist yet.")
+
+class App:
+    """The window: one big tab per bot (PROFILES), each a full Panel, plus Update."""
+    DOTS = {"running": "●", "paused": "❚❚", "starting": "●", "setup": "●", "stopping": "■",
+            "external": "●", "stale": "?", "crashed": "✖", "stop_loss": "✖", "stopped": ""}
+
+    def __init__(self, root):
+        self.root = root
+        self.updating = False
+        ver = ""
+        if FROZEN:
+            try:
+                import updater
+                ver = updater.running_version()
+            except Exception:
+                pass
+        root.title("Polymarket Rewards Bot - Control Panel" + (f"  v{ver}" if ver else ""))
+        root.geometry("1200x800")
+        root.minsize(900, 600)
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        style = ttk.Style()
+        self.font = ("Segoe UI" if WINDOWS else "TkDefaultFont")
+        style.configure("Big.TButton", font=(self.font, 12, "bold"), padding=(18, 10))
+        style.configure("Bot.TNotebook.Tab", font=(self.font, 12, "bold"), padding=(22, 8))
+        style.configure("Treeview", rowheight=24)
+
+        bar = ttk.Frame(root, padding=(16, 10, 16, 0))
+        bar.pack(fill="x")
+        ttk.Label(bar, text="Each tab is a separate bot with its own money, state and log. "
+                            "They run side by side.", foreground=Panel.GREY).pack(side="left")
+        self.update_btn = ttk.Button(bar, text="Update…", command=self.run_update)
+        self.update_btn.pack(side="right")
+
+        self.tabs = ttk.Notebook(root, style="Bot.TNotebook", padding=(8, 6, 8, 0))
+        self.tabs.pack(fill="both", expand=True)
+        self.panels = []
+        for prof in PROFILES:
+            frame = ttk.Frame(self.tabs)
+            self.tabs.add(frame, text=f"  {prof.title}  ")
+            self.panels.append(Panel(self, frame, prof))
+
+    def show_tab_state(self, panel, mode):
+        dot = self.DOTS.get(mode, "")
+        word = {"external": "running", "stop_loss": "stop-loss", "setup": "setting up"}.get(mode, mode)
+        text = f"  {panel.p.title}   {dot} {word}  " if dot else f"  {panel.p.title}   stopped  "
+        try:
+            idx = self.panels.index(panel)
+        except ValueError:
+            return                                  # still being built
+        if self.tabs.tab(idx, "text") != text:
+            self.tabs.tab(idx, text=text)
+
+    def any_running(self):
+        return any(p.is_running() for p in self.panels)
+
     def run_update(self):
         """Download the latest code from GitHub and copy it here (see updater.py)."""
         if self.updating:
@@ -1135,7 +1291,7 @@ class Panel:
             return
         tmp = tempfile.mkdtemp(prefix="poly-update-")
         src = os.path.join(tmp, "repo")
-        running = self.mode in ("running", "paused", "starting", "stale", "stopping", "external")
+        running = self.any_running()
 
         def work():
             try:
@@ -1194,7 +1350,7 @@ class Panel:
 
     def run_exe_update(self, updater):
         """Exe version: download the newest PolyRewardsBot.exe built on GitHub and swap it in."""
-        running = self.mode in ("running", "paused", "starting", "stale", "stopping", "external")
+        running = self.any_running()
 
         def done():
             self.updating = False
@@ -1306,28 +1462,22 @@ class Panel:
                          creationflags=NO_WINDOW, close_fds=True)
         self.root.destroy()
 
-    def tick_now(self):
-        self.mode = self.compute_mode()
-        self.render()
-
-    def open_file(self, path):
-        if os.path.exists(path):
-            open_path(path)
-        else:
-            messagebox.showinfo("Nothing yet", f"{os.path.basename(path)} does not exist yet.")
-
     def on_close(self):
-        if self.mode in ("running", "paused", "starting", "stale", "stopping"):
+        running = [p for p in self.panels
+                   if p.mode in ("running", "paused", "starting", "stale", "stopping")]
+        if running:
+            names = " and ".join(p.p.title for p in running)
             ans = messagebox.askyesnocancel(
-                "Keep the bot running?",
-                "The bot is still running.\n\n"
-                "Yes  = close this window, keep the bot running in the background\n"
-                "No   = stop the bot and close\n"
+                "Keep the bots running?",
+                f"Still running: {names}.\n\n"
+                "Yes  = close this window, keep the bots running in the background\n"
+                "No   = stop them and close\n"
                 "Cancel = go back")
             if ans is None:
                 return
             if ans is False:
-                self.stop()
+                for p in running:
+                    p.stop()
         self.root.destroy()
 
 
@@ -1340,10 +1490,13 @@ def ensure_markets_file():
 
 
 def run_bot():
-    """`PolyRewardsBot.exe --run-bot`: run the bot itself, logging to state_console.log."""
+    """`PolyRewardsBot.exe --run-bot [--bot KEY]`: run one bot, logging to its state_console.log."""
+    prof = profile_by_key(bot_key(" ".join(sys.argv[1:])))
     os.chdir(BASE_DIR)
     ensure_markets_file()
-    log = open(LOG_FILE, "a", encoding="utf-8", buffering=1)
+    os.environ.update(prof.settings())
+    os.makedirs(prof.state_dir, exist_ok=True)
+    log = open(prof.log, "a", encoding="utf-8", buffering=1)
     sys.stdout = sys.stderr = log
     from rewards_bot import bot as bot_mod
     bot_mod.main(["run"])
@@ -1387,7 +1540,7 @@ def main():
         except Exception:
             pass
     root = tk.Tk()
-    Panel(root)
+    App(root)
     root.mainloop()
 
 
