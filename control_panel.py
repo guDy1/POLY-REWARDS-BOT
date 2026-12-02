@@ -194,6 +194,18 @@ def in_this_folder(args):
     return os.path.dirname(norm) == base or norm.startswith(os.path.join(base, ".venv") + os.sep)
 
 
+def own_process_env(base=None):
+    """Environment for starting this exe again as a separate program (the bot, or the panel after
+    an update). Without PYINSTALLER_RESET_ENVIRONMENT the new process reuses this process's
+    unpacked files in %TEMP%\\_MEI..., which are deleted when this process exits: the panel
+    reopened after an update then fails with "DLL load failed while importing _tkinter", and a
+    bot outlives the panel with half its files gone."""
+    env = dict(os.environ if base is None else base)
+    if FROZEN:
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
 def bot_python():
     """The venv's python.exe if there is one, else the python running this panel."""
     for p in (os.path.join(BASE_DIR, ".venv", "Scripts", "python.exe"),
@@ -1102,7 +1114,8 @@ class Panel:
         except OSError:
             pass
         secs = DURATIONS.get(self.duration.get(), 0)
-        env = dict(os.environ, **self.p.settings())
+        env = own_process_env()
+        env.update(self.p.settings())
         env.update(MODE=mode_env, DRY_RUN=dry, RUN_FOR_S=str(secs), PYTHONUNBUFFERED="1")
         if FROZEN:
             ensure_markets_file()
@@ -1401,7 +1414,7 @@ class App:
             if err is not None:
                 messagebox.showerror("Update failed", str(err))
                 return done()
-            subprocess.Popen([exe], cwd=BASE_DIR, close_fds=True)
+            subprocess.Popen([exe], cwd=BASE_DIR, env=own_process_env(), close_fds=True)
             self.root.destroy()
 
         threading.Thread(target=check, daemon=True).start()
