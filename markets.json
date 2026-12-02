@@ -7,7 +7,7 @@
      "condition_id": "0x0194e8eb014d3c9115f5db8e838afb7324000000000000000000000000000000"},
     {"name": "Binance delists WLFI by Mar 31 2027 (min 20, ~$18) - pool fell to $5/day, auto-skipped for now", "enabled": true,
      "condition_id": "0x016a8734bda73757cfd17847c04e39eaf5000000000000000000000000000000"},
-    {"name": "Ilhan Omar federally charged by Jun 30 2027 (min 20, ~$18, $200/day pool, wide book)", "enabled": false,
+    {"name": "Ilhan Omar federally charged by Jun 30 2027 (min 20, ~$18, $200/day pool, wide book)", "enabled": true,
      "condition_id": "0x2d44ca3a117b23f6c5557b20aca45acdfbb289944e39a79b865f71bbcba42b57"}
   ]
 }

@@ -5,6 +5,7 @@ Usage:
   python -m rewards_bot.bot scan         # rank live rewarded markets for our order size
   python -m rewards_bot.bot status       # balance, positions, open orders, rewards earned
   python -m rewards_bot.bot cancel-all   # kill switch: cancel every open order
+  python -m rewards_bot.bot report       # paper-trading P&L so far (MODE=paper)
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ from pathlib import Path
 
 from . import config as config_mod
 from . import polymarket as pm
+from .paper import PaperBroker
 from .strategy import (Book, JumpGuard, QuoteSettings, RewardParams, desired_quotes, diff_orders,
                        estimate_share, our_q)
 
@@ -68,6 +70,8 @@ class Bot:
         self.log = Logger(cfg.state_dir)
         self.state = State(cfg.state_dir)
         self.client = None if cfg.dry_run else pm.make_client(cfg)
+        self.paper = PaperBroker(cfg.state_dir, cfg.bankroll) if cfg.paper else None
+        self.last_step: float | None = None
         self.settings = QuoteSettings(back_ticks=cfg.back_ticks, size_mult=cfg.size_mult,
                                       max_market_usd=cfg.max_market_usd)
         self.guards: dict[str, JumpGuard] = {}
@@ -79,6 +83,8 @@ class Bot:
 
     # ----- account -----
     def cash(self) -> float:
+        if self.paper is not None:
+            return self.paper.cash()
         if self.client is None:
             return self.cfg.bankroll
         from py_clob_client_v2 import AssetType, BalanceAllowanceParams
@@ -86,17 +92,29 @@ class Bot:
         return float(r.get("balance", 0)) / 1e6
 
     def positions(self) -> dict[str, float]:
+        if self.paper is not None:
+            return self.paper.positions()
         return {} if self.cfg.dry_run else pm.positions(self.cfg.funder)
 
     def open_orders(self, condition_id: str) -> list[dict]:
+        if self.paper is not None:
+            return self.paper.open_orders(condition_id)
         if self.client is None:
             return []
         from py_clob_client_v2 import OpenOrderParams
         return self.client.get_open_orders(OpenOrderParams(market=condition_id))
 
     def cancel(self, ids: list[str]):
-        if ids and self.client is not None:
+        if self.paper is not None:
+            self.paper.cancel(ids)
+        elif ids and self.client is not None:
             self.client.cancel_orders(ids)
+
+    def cancel_all(self):
+        if self.paper is not None:
+            self.paper.cancel_all()
+        elif self.client is not None:
+            self.client.cancel_all()
 
     def cancel_market(self, info: pm.MarketInfo, why: str):
         ids = [o["id"] for o in self.open_orders(info.condition_id)]
@@ -106,6 +124,8 @@ class Bot:
 
     def post(self, info: pm.MarketInfo, q) -> str | None:
         token_id = info.yes_token if q.token == "YES" else info.no_token
+        if self.paper is not None:
+            return self.paper.post(info.condition_id, token_id, q.side, q.price, q.size)
         if self.client is None:
             return None
         from py_clob_client_v2 import OrderArgs, OrderType
@@ -150,6 +170,15 @@ class Bot:
 
     def step(self):
         self.refresh_infos()
+        now = time.time()
+        elapsed = min(now - self.last_step, 120.0) if self.last_step else 0.0
+        self.last_step = now
+        if self.paper is not None:
+            for info in self.infos.values():
+                try:
+                    self.paper.match(info, self.log)
+                except Exception as e:
+                    self.log.event("paper_match_error", market=info.slug, error=str(e))
         cash = self.cash()
         pos = self.positions()
         available = min(cash, self.cfg.bankroll) - self.cfg.reserve
@@ -165,7 +194,7 @@ class Bot:
 
         # Stop-loss on marked equity (rewards are tracked separately and not counted here).
         eq = self.equity(cash, pos, mids)
-        if not self.cfg.dry_run:
+        if not self.cfg.dry_run or self.paper is not None:
             if "start_equity" not in self.state.data:
                 self.state.data.update(start_equity=eq, started=now_iso())
                 self.state.save()
@@ -174,7 +203,7 @@ class Bot:
             self.log.row("equity.csv", {"ts": now_iso(), "cash": round(cash, 4), "equity": round(eq, 4),
                                         "pnl": round(drawdown, 4)})
             if drawdown <= -self.cfg.max_loss:
-                self.client.cancel_all()
+                self.cancel_all()
                 self.state.data.update(stopped=True, stopped_at=now_iso(), stop_equity=eq)
                 self.state.save()
                 self.log.event("STOP_LOSS", equity=round(eq, 4), pnl=round(drawdown, 4))
@@ -210,14 +239,23 @@ class Bot:
             posted = [self.post(info, q) for q in post]
             q_ours = our_q(book, wanted, params)
             share = estimate_share(book, params, q_ours)
+            if self.paper is not None and elapsed:
+                self.paper.accrue_reward(cid, share * info.daily_rate * elapsed / 86400)
             self.log.event("quote", market=info.slug, mid=round(book.mid, 4), pos_yes=yes_pos, pos_no=no_pos,
                            quotes=[f"{q.side} {q.token} {q.size:g}@{q.price:g}" for q in wanted],
                            cancelled=len(cancel), posted=len(post), ok=sum(1 for p in posted if p),
                            est_share=round(share, 3), est_reward_day=round(share * info.daily_rate, 2),
-                           dry_run=self.cfg.dry_run)
+                           mode="paper" if self.paper else ("dry" if self.cfg.dry_run else "live"))
 
         if self.client is not None and time.time() - self.last_rewards > 3600:
             self.log_rewards()
+        if self.paper is not None:
+            self.paper.save()
+            rep_ = self.paper.report(self.infos, mids)
+            (self.cfg.state_dir / "paper_report.json").write_text(json.dumps(rep_, indent=2))
+            if time.time() - self.last_rewards > 3600:
+                self.log.event("paper_report", **rep_)
+                self.last_rewards = time.time()
 
     def log_rewards(self):
         for day in (dt.date.today() - dt.timedelta(days=1), dt.date.today()):
@@ -231,7 +269,7 @@ class Bot:
     def run(self):
         if self.state.stopped:
             raise SystemExit("Bot is stopped by the stop-loss. Delete state/state.json to start a new test.")
-        self.log.event("start", dry_run=self.cfg.dry_run, markets=[m.get("name", m["condition_id"])
+        self.log.event("start", mode="paper" if self.paper else ("dry" if self.cfg.dry_run else "live"), markets=[m.get("name", m["condition_id"])
                                                                  for m in self.cfg.markets])
 
         def _stop(*_):
@@ -250,6 +288,8 @@ class Bot:
             if self.client is not None:
                 self.client.cancel_all()
                 self.log.event("shutdown", note="cancelled all open orders")
+            if self.paper is not None:
+                self.paper.save()
 
 
 def scan(cfg: config_mod.Config, top: int = 25, budget: float = 50.0):
@@ -302,6 +342,9 @@ def main(argv=None):
         Bot(cfg).run()
     elif cmd == "scan":
         scan(cfg)
+    elif cmd == "report":
+        path = cfg.state_dir / "paper_report.json"
+        print(path.read_text() if path.exists() else "No paper report yet. Run with MODE=paper first.")
     elif cmd == "status":
         status(cfg)
     elif cmd == "cancel-all":

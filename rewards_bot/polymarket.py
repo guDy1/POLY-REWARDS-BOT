@@ -113,3 +113,20 @@ def make_client(cfg):
     if creds is None:
         client.set_api_creds(client.create_or_derive_api_key())
     return client
+
+
+def recent_trades(condition_id: str, since: float, max_pages: int = 10) -> list[dict]:
+    """Taker trades in a market with timestamp >= since (newest first from the API)."""
+    out, cur = [], None
+    for _ in range(max_pages):
+        p = {"condition": condition_id, "limit": 500}
+        if cur:
+            p["cursor"] = cur
+        d = _get(f"{DATA}/v2/trades", p)
+        rows = d.get("data", [])
+        out += [t for t in rows if t["timestamp"] >= since]
+        pg = d.get("pagination") or {}
+        if not rows or rows[-1]["timestamp"] < since or not pg.get("has_more"):
+            break
+        cur = pg.get("next_cursor")
+    return out

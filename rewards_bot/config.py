@@ -20,6 +20,7 @@ def _f(name: str, default: float) -> float:
 @dataclass
 class Config:
     dry_run: bool = True
+    paper: bool = False             # MODE=paper: virtual orders filled against the real trade tape
     private_key: str = ""
     funder: str = ""                # Polymarket proxy wallet address (shown in your profile)
     signature_type: int = 1         # 0 = EOA, 1 = email/Magic proxy, 2 = browser-wallet proxy
@@ -48,7 +49,8 @@ def load(markets_path: str = "markets.json") -> Config:
     if load_dotenv:
         load_dotenv()
     c = Config(
-        dry_run=os.getenv("DRY_RUN", "true").lower() != "false",
+        dry_run=os.getenv("DRY_RUN", "true").lower() != "false" or os.getenv("MODE", "").lower() == "paper",
+        paper=os.getenv("MODE", "").lower() == "paper",
         private_key=os.getenv("PRIVATE_KEY", ""),
         funder=os.getenv("FUNDER_ADDRESS", ""),
         signature_type=int(os.getenv("SIGNATURE_TYPE", "1")),

@@ -37,6 +37,12 @@ python -m pytest -q                                      # unit tests for the qu
 python -m rewards_bot.bot run                            # dry run: reads live books, logs the orders it would place
 ```
 
+Paper trading (no wallet needed): set `MODE=paper` in `.env` and run `python -m rewards_bot.bot run`. The bot keeps
+virtual orders, fills them only when a real trade goes *through* our price (so we never assume queue priority), merges
+Yes+No pairs back to $1, and accrues the rewards our estimated share would earn each cycle. The $10 stop-loss applies.
+`python -m rewards_bot.bot report` prints the P&L so far (also written to `state/paper_report.json`). Reward estimates are
+optimistic (see below), so the report also shows P&L with rewards cut to 25%.
+
 Going live (7-day test, $100 bankroll):
 
 1. Fund your Polymarket account with about $100 (pUSD on Polygon) and make one small manual trade on the website so token
