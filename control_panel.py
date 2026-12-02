@@ -491,6 +491,61 @@ class EventFeed:
             self.stop_loss = rec
 
 
+class RunClock:
+    """Total time the bot has been running in this test, from the equity.csv rows it writes
+    every cycle (paper and live). Gaps longer than GAP_S (bot stopped, PC asleep) are not
+    counted, so restarts add up like the arbitrage panel's "Total run time". Works with every
+    bot version, including ones already running. Read incrementally."""
+    GAP_S = 180.0
+
+    def __init__(self, path):
+        self.path = path
+        self.reset()
+
+    def reset(self):
+        self.offset = 0
+        self.partial = b""
+        self.last = None
+        self.secs = 0.0
+        self.runs = 0
+        self.run_start = None
+
+    def update(self):
+        try:
+            size = os.path.getsize(self.path)
+        except OSError:
+            if self.offset:
+                self.reset()
+            return
+        if size < self.offset:
+            self.reset()
+        if size == self.offset:
+            return
+        with open(self.path, "rb") as f:
+            f.seek(self.offset)
+            data = self.partial + f.read()
+            self.offset = f.tell()
+        lines = data.split(b"\n")
+        self.partial = lines.pop()
+        for raw in lines:
+            ts = raw.split(b",", 1)[0].decode("ascii", "replace").strip()
+            if not ts or ts == "ts":
+                continue
+            ep = to_epoch(ts)
+            if not ep:
+                continue
+            if self.last is not None and 0 <= ep - self.last <= self.GAP_S:
+                self.secs += ep - self.last
+            else:
+                self.runs += 1
+                self.run_start = ep
+            self.last = ep
+
+    def current_run(self):
+        """Seconds of the latest run (up to its last row)."""
+        return (self.last - self.run_start) if self.last and self.run_start else 0.0
+
+
 def describe(rec):
     """One event -> (time, event, market, details) for the event log."""
     ev = rec.get("event", "?")
@@ -545,6 +600,7 @@ class Panel:
         self.external_busy = False
         self.stop_requested_at = None
         self.feed = EventFeed(self.p.events)
+        self.clock = RunClock(self.p.equity)
         self.records = deque(maxlen=MAX_ROWS * 4)
         self.mode = "stopped"
         self.fills_shown = 0
@@ -600,16 +656,20 @@ class Panel:
                                           ("rewards", "Est. rewards"),
                                           ("total", "Total P&L"),
                                           ("total25", "Total if rewards are 25%"),
+                                          ("hourly", "Per hour · ROI"),
+                                          ("runtime", "Total run time"),
                                           ("stop", "Stop-loss room left")]):
             box = tk.Frame(cards, highlightthickness=1, highlightbackground="#dadce0",
-                           padx=12, pady=8)
-            box.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 8, 0))
-            cards.columnconfigure(i, weight=1, uniform="cards")
+                           padx=12, pady=5)
+            row, col = divmod(i, 4)                 # two rows of four
+            box.grid(row=row, column=col, sticky="nsew", padx=(0 if col == 0 else 8, 0),
+                     pady=(0 if row == 0 else 6, 0))
+            cards.columnconfigure(col, weight=1, uniform="cards")
             tk.Label(box, text=title, fg=self.GREY, font=(self.font, 9), anchor="w").pack(fill="x")
-            val = tk.Label(box, text="-", font=(self.font, 16, "bold"), anchor="w")
+            val = tk.Label(box, text="-", font=(self.font, 15, "bold"), anchor="w")
             val.pack(fill="x")
             sub = tk.Label(box, text="", fg=self.GREY, font=(self.font, 9), anchor="w",
-                           justify="left", wraplength=160)
+                           justify="left", wraplength=250)
             sub.pack(fill="x")
             self.cards[key] = (val, sub)
         self.stop_bar = ttk.Progressbar(self.cards["stop"][0].master, maximum=100, value=100)
@@ -886,6 +946,7 @@ class Panel:
             for k in ("rewards", "total", "total25"):
                 show(k, "-", "paper mode only", signed=False,
                      color=self.GREY)
+        self.render_rate(rep if paper else None, pnl, equity, show)
         if pnl is not None:
             room = max(0.0, max_loss + pnl)
             pct = 100 * room / max_loss if max_loss else 0
@@ -897,6 +958,34 @@ class Panel:
         else:
             show("stop", "-", f"limit ${max_loss:g}", signed=False, color=self.GREY)
             self.stop_bar["value"] = 100
+
+    def render_rate(self, rep, pnl, equity, show):
+        """Total run time, and P&L per hour and ROI over that time."""
+        self.clock.update()
+        secs, runs = self.clock.secs, self.clock.runs
+        live = self.mode in ("running", "paused", "stale", "stopping", "external")
+        if runs:
+            this = f"this run {human_duration(self.clock.current_run())}" if live else "not running now"
+            show("runtime", human_duration(secs), f"{runs} run{'s' * (runs != 1)} · {this}",
+                 signed=False, color=self.GREEN if live else "black")
+        else:
+            show("runtime", "-", "starts counting with the first cycle", signed=False,
+                 color=self.GREY)
+        total = rep.get("total_pnl") if rep else pnl
+        hours = secs / 3600
+        if not isinstance(total, (int, float)) or hours < 0.05:
+            show("hourly", "-", "after a few minutes of running", signed=False, color=self.GREY)
+            return
+        base = (equity - pnl) if isinstance(equity, (int, float)) and isinstance(pnl, (int, float)) \
+            and equity - pnl > 0 else self.p.setting("BANKROLL", 100)
+        per_h = total / hours
+        roi = 100 * total / base if base else 0.0
+        what = "incl. est. rewards" if rep else "trading only"
+        sign = "+" if roi > 0 else ""
+        color = self.GREEN if per_h > 0.0005 else self.RED if per_h < -0.0005 else "black"
+        show("hourly", f"{money(per_h, True)}/h",
+             f"ROI {sign}{roi:.2f}% ({sign}{roi / hours * 24:.2f}%/day) on ${base:,.0f}, {what}",
+             signed=False, color=color)
 
     def render_scanner(self):
         path = os.path.join(self.p.state_dir, "scanner.json")
