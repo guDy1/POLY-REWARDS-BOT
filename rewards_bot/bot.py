@@ -12,6 +12,7 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import json
+import os
 import signal
 import sys
 import time
@@ -80,6 +81,14 @@ class Bot:
         self.last_info = 0.0
         self.last_rewards = 0.0
         self.running = True
+        # Control files used by control_panel.py (they live in the state dir).
+        self.pause_file = cfg.state_dir / "bot.pause"
+        self.stop_file = cfg.state_dir / "bot.stop"
+        self.status_file = cfg.state_dir / "bot_status.json"
+        self.paused = False
+        self.started_at = time.time()
+        self.cycles = 0
+        self.last_error = ""
 
     # ----- account -----
     def cash(self) -> float:
@@ -214,6 +223,17 @@ class Bot:
                 self.running = False
                 return
 
+        if self.pause_file.exists():
+            if not self.paused:
+                self.cancel_all()
+                self.paused = True
+                self.log.event("paused", note="all orders cancelled; positions kept and still marked")
+            self._save_paper(mids)
+            return
+        if self.paused:
+            self.paused = False
+            self.log.event("resumed")
+
         for cid, info in self.infos.items():
             why = self.tradable(info)
             book = books.get(cid)
@@ -254,6 +274,9 @@ class Bot:
 
         if self.client is not None and time.time() - self.last_rewards > 3600:
             self.log_rewards()
+        self._save_paper(mids)
+
+    def _save_paper(self, mids: dict[str, float]):
         if self.paper is not None:
             self.paper.save()
             rep_ = self.paper.report(self.infos, mids)
@@ -271,9 +294,30 @@ class Bot:
                 self.log.event("rewards_error", error=str(e))
         self.last_rewards = time.time()
 
+    @property
+    def mode(self) -> str:
+        return "paper" if self.paper else ("dry" if self.cfg.dry_run else "live")
+
+    def write_status(self, state: str, **extra):
+        """state/bot_status.json, read by control_panel.py. Rewritten every loop."""
+        data = {"state": state, "pid": os.getpid(), "mode": self.mode, "started": self.started_at,
+                "updated": time.time(), "duration": self.cfg.run_for_s, "loop_s": self.cfg.loop_s,
+                "cycles": self.cycles, "markets": len(self.infos), "error": self.last_error, **extra}
+        try:
+            tmp = self.status_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data))
+            tmp.replace(self.status_file)
+        except OSError:
+            pass
+
     def run(self):
         if self.state.stopped:
+            self.write_status("stop_loss")
             raise SystemExit("Bot is stopped by the stop-loss. Delete state/state.json to start a new test.")
+        try:
+            self.stop_file.unlink()
+        except FileNotFoundError:
+            pass
         self.log.event("start", mode="paper" if self.paper else ("dry" if self.cfg.dry_run else "live"), markets=[m.get("name", m["condition_id"])
                                                                  for m in self.cfg.markets])
 
@@ -284,12 +328,33 @@ class Bot:
         try:
             while self.running:
                 t0 = time.time()
+                if self.stop_file.exists():
+                    self.log.event("stop_requested", note="stop file found")
+                    break
+                if self.cfg.run_for_s and t0 - self.started_at >= self.cfg.run_for_s:
+                    self.log.event("run_for_elapsed", seconds=self.cfg.run_for_s)
+                    break
+                self.write_status("paused" if self.paused else "running")
                 try:
                     self.step()
+                    self.last_error = ""
                 except Exception as e:
+                    self.last_error = repr(e)
                     self.log.event("step_error", error=repr(e))
-                time.sleep(max(1.0, self.cfg.loop_s - (time.time() - t0)))
+                self.cycles += 1
+                self.write_status("paused" if self.paused else "running")
+                # sleep in short slices so Stop / Pause from the panel act within a second
+                end = t0 + max(1.0, self.cfg.loop_s)
+                while self.running and time.time() < end:
+                    if self.stop_file.exists() or self.pause_file.exists() != self.paused:
+                        break
+                    time.sleep(min(1.0, max(0.0, end - time.time())))
         finally:
+            self.write_status("stop_loss" if self.state.stopped else "stopped")
+            try:
+                self.stop_file.unlink()
+            except FileNotFoundError:
+                pass
             if self.client is not None:
                 self.client.cancel_all()
                 self.log.event("shutdown", note="cancelled all open orders")

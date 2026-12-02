@@ -1,0 +1,983 @@
+#!/usr/bin/env python3
+"""
+Rewards Bot Control Panel -- a window with Start / Pause / Stop buttons and a live view of the
+liquidity-rewards bot (rewards_bot/), in the same style as the arbitrage scanner's panel.
+
+Double-click "Bot Control Panel.bat" (Windows) or run:  python control_panel.py
+
+* Start   launches `python -m rewards_bot.bot run` in the background (no console window) in the
+          chosen mode: paper trading, dry run, or live.
+* Pause   cancels every open order and stops quoting, but keeps the bot running and the
+          stop-loss watching the positions. Resume starts quoting again on the next cycle.
+* Stop    asks the bot to shut down cleanly (in live mode it cancels all orders on the way out).
+
+Closing this window does not have to stop the bot: it asks. Re-open the panel any time and it
+finds the running bot again, including one started with start_paper.bat.
+
+What it shows, refreshed every second from the files the bot writes in state/:
+  - P&L cards: equity, trading P&L, estimated rewards, total, and how much stop-loss room is left
+  - Markets: what the bot is doing in each market (quoting / skipped / paused), mid, position,
+    our orders, estimated reward share and $/day
+  - Fills, and an event log
+
+Uses only the Python standard library (tkinter).
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from collections import deque
+from datetime import datetime, timezone
+from tkinter import messagebox, ttk
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATE_DIR = os.path.join(BASE_DIR, "state")
+EVENTS_FILE = os.path.join(STATE_DIR, "events.jsonl")
+EQUITY_FILE = os.path.join(STATE_DIR, "equity.csv")
+REPORT_FILE = os.path.join(STATE_DIR, "paper_report.json")
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+STATUS_FILE = os.path.join(STATE_DIR, "bot_status.json")
+PAUSE_FILE = os.path.join(STATE_DIR, "bot.pause")
+STOP_FILE = os.path.join(STATE_DIR, "bot.stop")
+LOG_FILE = os.path.join(BASE_DIR, "state_console.log")
+ENV_FILE = os.path.join(BASE_DIR, ".env")
+ARCHIVE_DIR = os.path.join(BASE_DIR, "state_archive")
+
+WINDOWS = os.name == "nt"
+NO_WINDOW = 0x08000000 if WINDOWS else 0          # CREATE_NO_WINDOW
+LIVE_STATES = ("starting", "running", "paused")
+MAX_ROWS = 500
+LOG_ROTATE_BYTES = 5 * 1024 * 1024
+DURATIONS = {                                    # label -> seconds (0 = until Stop)
+    "Until I press Stop": 0,
+    "1 hour": 3600,
+    "6 hours": 6 * 3600,
+    "24 hours": 24 * 3600,
+    "3 days": 3 * 86400,
+    "7 days": 7 * 86400,
+}
+MODES = {                                        # label -> (MODE, DRY_RUN, short name)
+    "Paper trading (no money)": ("paper", "true", "paper"),
+    "Dry run (log only)": ("", "true", "dry"),
+    "Live (REAL MONEY)": ("", "false", "live"),
+}
+MODE_NAMES = {"paper": "PAPER", "dry": "DRY RUN", "live": "LIVE"}
+QUIET_EVENTS = ("quote",)                        # hidden from the event log unless asked for
+
+
+# ---------------------------- small helpers ----------------------------------
+def read_env():
+    """KEY=value pairs from .env (just enough to know MAX_LOSS etc.)."""
+    env = {}
+    try:
+        with open(ENV_FILE, encoding="utf-8") as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    env[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return env
+
+
+def env_float(name, default):
+    v = os.environ.get(name) or read_env().get(name)
+    try:
+        return float(v) if v not in (None, "") else default
+    except ValueError:
+        return default
+
+
+def bot_python():
+    """The venv's python.exe if there is one, else the python running this panel."""
+    for p in (os.path.join(BASE_DIR, ".venv", "Scripts", "python.exe"),
+              os.path.join(BASE_DIR, ".venv", "bin", "python")):
+        if os.path.exists(p):
+            return p
+    exe = sys.executable
+    if WINDOWS and os.path.basename(exe).lower() == "pythonw.exe":
+        cand = os.path.join(os.path.dirname(exe), "python.exe")
+        if os.path.exists(cand):
+            return cand
+    return exe
+
+
+def pid_alive(pid):
+    if not pid:
+        return False
+    if WINDOWS:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, int(pid))   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return k32.GetLastError() == 5             # access denied -> it exists
+        try:
+            code = ctypes.c_ulong()
+            if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return False
+            return code.value == 259                    # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def find_bot_processes():
+    """[(pid, command line)] of every python process running `rewards_bot.bot run`."""
+    try:
+        if WINDOWS:
+            cmd = ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                   "Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | "
+                   "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"]
+        else:
+            cmd = ["ps", "-eo", "pid=,args="]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=20,
+                             creationflags=NO_WINDOW).stdout
+    except Exception:
+        return []
+    found = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        pid, _, args = line.partition("\t" if WINDOWS else " ")
+        if "rewards_bot" in args and " run" in args and "control_panel" not in args \
+                and pid.strip().isdigit() and int(pid) != os.getpid():
+            found.append((int(pid), args.strip()))
+    return found
+
+
+def force_kill(pid):
+    """Kill pid, but only after checking it really is a rewards bot process."""
+    if pid not in {p for p, _ in find_bot_processes()}:
+        return False
+    if WINDOWS:
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
+                       creationflags=NO_WINDOW)
+    else:
+        import signal
+        os.kill(pid, signal.SIGTERM)
+    return True
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def touch(path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(datetime.now().isoformat())
+
+
+def remove(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def open_path(path):
+    if WINDOWS:
+        os.startfile(path)
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", path])
+    else:
+        subprocess.Popen(["xdg-open", path])
+
+
+def human_duration(secs):
+    secs = max(0, int(secs))
+    d, rem = divmod(secs, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    if d:
+        return f"{d}d {h}h {m}m"
+    if h:
+        return f"{h}h {m}m"
+    if m:
+        return f"{m}m {s}s"
+    return f"{s}s"
+
+
+def tail_lines(path, n=1, nbytes=8192):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - nbytes))
+            lines = f.read().decode("utf-8", "replace").strip().splitlines()
+            return lines[-n:]
+    except OSError:
+        return []
+
+
+def mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
+def to_epoch(ts):
+    """Event timestamps are ISO strings ("2026-12-02T07:55:48Z") or unix seconds (fills)."""
+    if isinstance(ts, (int, float)):
+        return float(ts)
+    try:
+        return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def fmt_time(epoch, fmt="%d %b %H:%M:%S"):
+    if not epoch:
+        return "?"
+    try:
+        return datetime.fromtimestamp(epoch).strftime(fmt)
+    except (OverflowError, OSError, ValueError):
+        return "?"
+
+
+def money(v, sign=False):
+    if not isinstance(v, (int, float)):
+        return "-"
+    s = f"${abs(v):,.2f}"
+    if v < 0:
+        return "-" + s
+    return ("+" + s) if sign and v > 0 else s
+
+
+def pretty_market(slug):
+    s = str(slug or "?").replace("-", " ")
+    return s[:1].upper() + s[1:]
+
+
+# ---------------------------- events file ------------------------------------
+class EventFeed:
+    """Reads state/events.jsonl incrementally and keeps what the panel needs."""
+
+    def __init__(self, path):
+        self.path = path
+        self.reset()
+
+    def reset(self):
+        self.offset = 0
+        self.partial = b""
+        self.markets = {}          # slug -> {"quote": rec, "status": (kind, why, epoch), "seen": epoch}
+        self.fills = []
+        self.last_start = None
+        self.last_epoch = 0.0
+        self.stop_loss = None
+
+    def read_new(self):
+        try:
+            size = os.path.getsize(self.path)
+        except OSError:
+            if self.offset:
+                self.reset()
+            return []
+        if size < self.offset:            # file was replaced/truncated: start over
+            self.reset()
+        if size == self.offset:
+            return []
+        with open(self.path, "rb") as f:
+            f.seek(self.offset)
+            data = self.partial + f.read()
+            self.offset = f.tell()
+        lines = data.split(b"\n")
+        self.partial = lines.pop()        # last piece may be half-written
+        recs = []
+        for raw in lines:
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            rec["_epoch"] = to_epoch(rec.get("ts"))
+            self.absorb(rec)
+            recs.append(rec)
+        return recs
+
+    def absorb(self, rec):
+        ev, ep = rec.get("event"), rec["_epoch"]
+        self.last_epoch = max(self.last_epoch, ep)
+        slug = rec.get("market")
+        m = self.markets.setdefault(slug, {"quote": None, "status": None, "seen": 0.0}) if slug \
+            and ev in ("quote", "skip", "pulled", "paper_fill", "paper_merge") else None
+        if m is not None:
+            m["seen"] = max(m["seen"], ep)
+        if ev == "quote":
+            m["quote"] = rec
+            m["status"] = ("quoting", "", ep)
+        elif ev == "skip":
+            m["status"] = ("skipped", rec.get("why", ""), ep)
+        elif ev == "pulled":
+            m["status"] = ("pulled", rec.get("why", ""), ep)
+        elif ev == "paper_fill":
+            self.fills.append(rec)
+        elif ev == "start":
+            self.last_start = rec
+            self.stop_loss = None
+        elif ev == "STOP_LOSS":
+            self.stop_loss = rec
+
+
+def describe(rec):
+    """One event -> (time, event, market, details) for the event log."""
+    ev = rec.get("event", "?")
+    skip = {"ts", "event", "market", "_epoch"}
+    if ev == "start":
+        return (fmt_time(rec["_epoch"]), "Started", "", f"mode {rec.get('mode', '?')}, "
+                f"{len(rec.get('markets') or [])} markets")
+    if ev == "paper_report":
+        return (fmt_time(rec["_epoch"]), "Hourly report", "",
+                f"trading {money(rec.get('trading_pnl'), True)}, est. rewards "
+                f"{money(rec.get('est_rewards'))}, total {money(rec.get('total_pnl'), True)}, "
+                f"{rec.get('fills', 0)} fills")
+    if ev == "quote":
+        details = ", ".join(rec.get("quotes") or []) or "no quotes"
+        details += f"   (mid {rec.get('mid')}, est. ${rec.get('est_reward_day', 0)}/day)"
+    elif ev == "paper_fill":
+        details = (f"{rec.get('side')} {rec.get('size')} {rec.get('token')} @ {rec.get('price')}")
+    else:
+        details = ", ".join(f"{k}={v}" for k, v in rec.items() if k not in skip)
+    names = {"skip": "Skipped", "pulled": "Orders pulled", "paper_fill": "Fill (paper)",
+             "paper_merge": "Merged Yes+No", "STOP_LOSS": "STOP-LOSS", "baseline": "Baseline set",
+             "step_error": "Error", "book_error": "Book error", "info_error": "Info error",
+             "paused": "Paused", "resumed": "Resumed", "stop_requested": "Stop requested",
+             "run_for_elapsed": "Run time reached", "shutdown": "Shutdown", "quote": "Quote",
+             "post_failed": "Order rejected", "rewards": "Rewards (Polymarket)"}
+    return (fmt_time(rec["_epoch"]), names.get(ev, ev), pretty_market(rec["market"])
+            if rec.get("market") else "", details)
+
+
+# ---------------------------- the window -------------------------------------
+class Panel:
+    COLORS = {"running": "#1e8e3e", "paused": "#d97706", "starting": "#1a73e8",
+              "stopping": "#1a73e8", "stopped": "#5f6368", "crashed": "#c5221f",
+              "external": "#1e8e3e", "stale": "#c5221f", "stop_loss": "#c5221f"}
+    GREEN, RED, GREY = "#1e8e3e", "#c5221f", "#5f6368"
+
+    def __init__(self, root):
+        self.root = root
+        self.status = {}
+        self.external = []            # bots started outside the panel (start_paper.bat, PowerShell)
+        self.external_checked = 0.0
+        self.external_busy = False
+        self.stop_requested_at = None
+        self.feed = EventFeed(EVENTS_FILE)
+        self.records = deque(maxlen=MAX_ROWS * 4)
+        self.mode = "stopped"
+        self.fills_shown = 0
+
+        root.title("Polymarket Rewards Bot - Control Panel")
+        root.geometry("1200x760")
+        root.minsize(900, 560)
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        style = ttk.Style()
+        self.font = ("Segoe UI" if WINDOWS else "TkDefaultFont")
+        style.configure("Big.TButton", font=(self.font, 12, "bold"), padding=(18, 10))
+        style.configure("Treeview", rowheight=24)
+
+        # ---- status header (same layout as the scanner panel) ----
+        top = ttk.Frame(root, padding=(16, 14, 16, 6))
+        top.pack(fill="x")
+        self.state_lbl = tk.Label(top, text="...", font=(self.font, 20, "bold"), anchor="w")
+        self.state_lbl.pack(fill="x")
+        self.detail_lbl = ttk.Label(top, text="", font=(self.font, 10), anchor="w")
+        self.detail_lbl.pack(fill="x", pady=(2, 0))
+        self.log_lbl = ttk.Label(top, text="", foreground=self.GREY, anchor="w")
+        self.log_lbl.pack(fill="x", pady=(2, 0))
+
+        # ---- buttons ----
+        btns = ttk.Frame(root, padding=(16, 6))
+        btns.pack(fill="x")
+        self.start_btn = ttk.Button(btns, text="▶  Start", style="Big.TButton", command=self.start)
+        self.pause_btn = ttk.Button(btns, text="❚❚  Pause", style="Big.TButton",
+                                    command=self.toggle_pause)
+        self.stop_btn = ttk.Button(btns, text="■  Stop", style="Big.TButton", command=self.stop)
+        for b in (self.start_btn, self.pause_btn, self.stop_btn):
+            b.pack(side="left", padx=(0, 10))
+        opts = ttk.Frame(btns)
+        opts.pack(side="left", padx=(12, 0))
+        ttk.Label(opts, text="Mode:").grid(row=0, column=0, sticky="e", padx=(0, 4))
+        self.mode_var = tk.StringVar(value="Paper trading (no money)")
+        self.mode_box = ttk.Combobox(opts, textvariable=self.mode_var, state="readonly",
+                                     values=list(MODES), width=24)
+        self.mode_box.grid(row=0, column=1, pady=(0, 4))
+        ttk.Label(opts, text="Run for:").grid(row=1, column=0, sticky="e", padx=(0, 4))
+        self.duration = tk.StringVar(value="Until I press Stop")
+        self.duration_box = ttk.Combobox(opts, textvariable=self.duration, state="readonly",
+                                         values=list(DURATIONS), width=24)
+        self.duration_box.grid(row=1, column=1)
+        ttk.Button(btns, text="Open log", command=lambda: self.open_file(LOG_FILE)) \
+            .pack(side="right")
+        ttk.Button(btns, text="Open folder", command=lambda: open_path(BASE_DIR)) \
+            .pack(side="right", padx=(0, 8))
+        self.new_btn = ttk.Button(btns, text="New test…", command=self.new_test)
+        self.new_btn.pack(side="right", padx=(0, 8))
+
+        # ---- P&L cards ----
+        cards = ttk.Frame(root, padding=(16, 8, 16, 0))
+        cards.pack(fill="x")
+        self.cards = {}
+        for i, (key, title) in enumerate([("equity", "Equity (cash + positions)"),
+                                          ("trading", "Trading P&L"),
+                                          ("rewards", "Est. rewards"),
+                                          ("total", "Total P&L"),
+                                          ("total25", "Total if rewards are 25%"),
+                                          ("stop", "Stop-loss room left")]):
+            box = tk.Frame(cards, highlightthickness=1, highlightbackground="#dadce0",
+                           padx=12, pady=8)
+            box.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 8, 0))
+            cards.columnconfigure(i, weight=1, uniform="cards")
+            tk.Label(box, text=title, fg=self.GREY, font=(self.font, 9), anchor="w").pack(fill="x")
+            val = tk.Label(box, text="-", font=(self.font, 16, "bold"), anchor="w")
+            val.pack(fill="x")
+            sub = tk.Label(box, text="", fg=self.GREY, font=(self.font, 9), anchor="w",
+                           justify="left", wraplength=160)
+            sub.pack(fill="x")
+            self.cards[key] = (val, sub)
+        self.stop_bar = ttk.Progressbar(self.cards["stop"][0].master, maximum=100, value=100)
+        self.stop_bar.pack(fill="x", pady=(4, 0))
+
+        # ---- tabs ----
+        nb = ttk.Notebook(root, padding=(16, 10, 16, 16))
+        nb.pack(fill="both", expand=True)
+        self.nb = nb
+
+        # markets
+        mk = ttk.Frame(nb, padding=(0, 6, 0, 0))
+        nb.add(mk, text="  Markets  ")
+        cols = [("market", "Market", 280), ("status", "Status", 180), ("mid", "Mid", 50),
+                ("yes", "Yes held", 62), ("no", "No held", 62), ("orders", "Our orders", 200),
+                ("share", "Est. share", 72), ("day", "Est. $/day", 72),
+                ("earned", "Rewards", 72), ("updated", "Updated", 70)]
+        self.mk_tree = self.make_tree(mk, cols, right=("mid", "yes", "no", "share", "day",
+                                                       "earned"), stretch=("market", "orders"))
+        self.mk_tree.tag_configure("quoting", foreground=self.GREEN)
+        self.mk_tree.tag_configure("skipped", foreground=self.GREY)
+        self.mk_tree.tag_configure("pulled", foreground="#d97706")
+        self.mk_tree.tag_configure("old", foreground="#9aa0a6")
+        self.mk_empty = ttk.Label(self.mk_tree, text="No market activity yet. Press Start.",
+                                  foreground=self.GREY)
+
+        # fills
+        fl = ttk.Frame(nb, padding=(0, 6, 0, 0))
+        nb.add(fl, text="  Fills  ")
+        cols = [("time", "Time", 130), ("market", "Market", 380), ("token", "Token", 60),
+                ("side", "Side", 60), ("price", "Price", 70), ("size", "Shares", 80),
+                ("value", "Value", 90)]
+        self.fill_tree = self.make_tree(fl, cols, right=("price", "size", "value"),
+                                        stretch=("market",))
+        self.fill_tree.tag_configure("BUY", foreground=self.GREEN)
+        self.fill_tree.tag_configure("SELL", foreground=self.RED)
+        self.fill_empty = ttk.Label(self.fill_tree, text="No fills yet. Fills only happen when a "
+                                    "real trade goes through our price.", foreground=self.GREY)
+
+        # events
+        evf = ttk.Frame(nb, padding=(0, 6, 0, 0))
+        nb.add(evf, text="  Event log  ")
+        bar = ttk.Frame(evf)
+        bar.pack(fill="x", pady=(0, 4))
+        ttk.Label(bar, text="Newest first", font=(self.font, 10, "bold")).pack(side="left")
+        self.show_quotes = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text="Show every quote cycle", variable=self.show_quotes,
+                        command=self.rebuild_events).pack(side="right")
+        cols = [("time", "Time", 130), ("event", "Event", 130), ("market", "Market", 300),
+                ("details", "Details", 520)]
+        self.ev_tree = self.make_tree(evf, cols, right=(), stretch=("details",))
+        self.ev_tree.tag_configure("bad", foreground=self.RED)
+        self.ev_tree.tag_configure("good", foreground=self.GREEN)
+        self.ev_tree.tag_configure("quiet", foreground="#9aa0a6")
+
+        self.load_events()
+        self.refresh_external(force=True)
+        self.tick()
+
+    def make_tree(self, parent, cols, right, stretch):
+        frame = ttk.Frame(parent)
+        frame.pack(fill="both", expand=True)
+        tree = ttk.Treeview(frame, columns=[c[0] for c in cols], show="headings")
+        for key, title, width in cols:
+            tree.heading(key, text=title)
+            tree.column(key, width=width, anchor="e" if key in right else "w",
+                        stretch=(key in stretch))
+        sb = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        return tree
+
+    # ---- state ---------------------------------------------------------------
+    def managed_alive(self):
+        st = self.status
+        return st.get("state") in LIVE_STATES and pid_alive(st.get("pid"))
+
+    def compute_mode(self):
+        self.status = read_json(STATUS_FILE)
+        if self.managed_alive():
+            if self.stop_requested_at:
+                return "stopping"
+            age = time.time() - float(self.status.get("updated", 0))
+            if age > max(90.0, 3 * float(self.status.get("loop_s") or 20)):
+                return "stale"
+            return self.status["state"]
+        if self.external:
+            return "stopping" if self.stop_requested_at else "external"
+        self.stop_requested_at = None
+        if read_json(STATE_FILE).get("stopped"):
+            return "stop_loss"
+        return "crashed" if self.status.get("state") == "crashed" else "stopped"
+
+    def refresh_external(self, force=False):
+        """Look for bots started outside the panel (slow, so threaded)."""
+        if self.external_busy or (not force and time.time() - self.external_checked < 10):
+            return
+        self.external_busy = True
+
+        def work():
+            procs = find_bot_processes()
+            own = self.status.get("pid") if self.managed_alive() else None
+            result = [(p, c) for p, c in procs if p != own]
+            self.root.after(0, lambda: self._set_external(result))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _set_external(self, procs):
+        self.external = procs
+        self.external_checked = time.time()
+        self.external_busy = False
+
+    # ---- periodic refresh ----------------------------------------------------
+    def tick(self):
+        try:
+            self.mode = self.compute_mode()
+            if self.mode in ("stopped", "crashed", "external", "stop_loss", "stopping"):
+                self.refresh_external()
+            self.load_events()
+            self.render()
+        except Exception as e:                    # keep the window alive no matter what
+            self.detail_lbl.config(text=f"(display error: {e!r})")
+        self.root.after(1000, self.tick)
+
+    def bot_mode_name(self):
+        m = self.status.get("mode") if self.managed_alive() else None
+        if not m and self.feed.last_start:
+            m = self.feed.last_start.get("mode")
+        return MODE_NAMES.get(m, "")
+
+    def render(self):
+        st, mode = self.status, self.mode
+        mname = self.bot_mode_name()
+        tag = f" ({mname})" if mname else ""
+        nquoting = sum(1 for m in self.feed.markets.values()
+                       if m["status"] and m["status"][0] == "quoting"
+                       and time.time() - m["status"][2] < 300)
+        titles = {
+            "running": f"●  RUNNING{tag} - quoting {nquoting} market{'s' * (nquoting != 1)}",
+            "paused": f"❚❚  PAUSED{tag} - orders pulled, positions still watched",
+            "starting": f"●  STARTING{tag} - loading markets...",
+            "stopping": "■  STOPPING...",
+            "stopped": "■  STOPPED",
+            "crashed": "✖  STOPPED WITH AN ERROR",
+            "external": f"●  RUNNING{tag} (started outside the panel)",
+            "stale": "?  NOT RESPONDING",
+            "stop_loss": "✖  STOPPED BY THE STOP-LOSS",
+        }
+        self.state_lbl.config(text=titles[mode], fg=self.COLORS[mode])
+
+        last_act = self.feed.last_epoch or mtime(EVENTS_FILE)
+        if mode in ("running", "paused", "stopping", "stale") and st.get("started"):
+            up = time.time() - float(st.get("started", time.time()))
+            parts = [f"Running for {human_duration(up)}", f"{st.get('cycles', 0):,} cycles",
+                     f"{st.get('markets', 0)} markets loaded",
+                     f"every {st.get('loop_s', 20):g}s"]
+            dur = st.get("duration") or 0
+            if dur:
+                parts.append(f"stops by itself in {human_duration(dur - up)}")
+            if st.get("error"):
+                parts.append(f"last error: {st['error'][:80]}")
+            if mode == "stale":
+                parts.append(f"no update for {human_duration(time.time() - st['updated'])}"
+                             " (was the PC asleep?)")
+            detail = "   ·   ".join(parts)
+        elif mode == "starting":
+            detail = "Fetching the reward markets from Polymarket..."
+        elif mode == "external":
+            pids = ", ".join(str(p) for p, _ in self.external)
+            act = f"last activity {human_duration(time.time() - last_act)} ago" if last_act \
+                else "no activity logged yet"
+            detail = (f"A bot started outside this panel is running (PID {pids}), {act}. "
+                      "The numbers below are live; Stop will end it.")
+        elif mode == "stop_loss":
+            s = read_json(STATE_FILE)
+            detail = (f"Stopped at {s.get('stopped_at', '?')} with equity "
+                      f"{money(s.get('stop_equity'))} (start {money(s.get('start_equity'))}). "
+                      "Press 'New test…' to archive this run and start fresh.")
+        elif mode == "crashed":
+            detail = f"Error: {st.get('error', '?')}  (see Open log). Press Start to try again."
+        else:
+            detail = ("Press Start to begin. Paper trading uses no money; Live trades real money "
+                      "with the keys in .env.")
+        self.detail_lbl.config(text=detail)
+        if self.records:
+            t, what, mkt, det = describe(self.records[-1])
+            line = f"Last event: {t}  {what}  {mkt}  {det}"
+        else:
+            last = tail_lines(LOG_FILE)
+            line = "Last log line: " + (last[0] if last else "")
+        self.log_lbl.config(text=line[:220])
+
+        live = mode in ("running", "paused", "starting", "stale")
+        idle = mode in ("stopped", "crashed")
+        self.start_btn.state(["!disabled"] if idle else ["disabled"])
+        for box in (self.mode_box, self.duration_box):
+            box.state(["!disabled", "readonly"] if idle else ["disabled"])
+        self.pause_btn.config(text="▶  Resume" if mode == "paused" else "❚❚  Pause")
+        self.pause_btn.state(["!disabled"] if mode in ("running", "paused") else ["disabled"])
+        self.stop_btn.state(["!disabled"] if (live or mode == "external") else ["disabled"])
+        self.new_btn.state(["!disabled"] if mode in ("stopped", "crashed", "stop_loss")
+                           else ["disabled"])
+
+        self.render_cards()
+        self.render_markets()
+
+        # a polite stop that is taking too long -> offer to force it
+        if mode == "stopping" and self.stop_requested_at \
+                and time.time() - self.stop_requested_at > 30:
+            self.stop_requested_at = time.time()
+            pids = [int(st.get("pid", 0))] if self.managed_alive() else \
+                [p for p, _ in self.external]
+            if messagebox.askyesno("Bot not stopping",
+                                   "The bot has not stopped after 30 seconds.\n\n"
+                                   "Force it to stop now? (Orders are not cancelled by a force-"
+                                   "stop; they expire by themselves within about 6 minutes.)"):
+                for pid in pids:
+                    force_kill(pid)
+                self.refresh_external(force=True)
+
+    def render_cards(self):
+        rep = read_json(REPORT_FILE)
+        eq_line = tail_lines(EQUITY_FILE)
+        cash = equity = pnl = None
+        if eq_line and not eq_line[0].startswith("ts"):
+            try:
+                _, cash, equity, pnl = eq_line[0].split(",")[:4]
+                cash, equity, pnl = float(cash), float(equity), float(pnl)
+            except ValueError:
+                cash = equity = pnl = None
+        max_loss = env_float("MAX_LOSS", 10.0)
+        paper = bool(rep) and self.bot_mode_name() in ("PAPER", "")
+
+        def show(key, value, sub="", signed=True, color=None):
+            val, sublbl = self.cards[key]
+            if color is None and signed and isinstance(value, (int, float)):
+                color = self.GREEN if value > 0.004 else self.RED if value < -0.004 else "black"
+            val.config(text=money(value, signed) if not isinstance(value, str) else value,
+                       fg=color or "black")
+            sublbl.config(text=sub)
+
+        show("equity", equity, f"cash {money(cash)}" if cash is not None else "no data yet",
+             signed=False)
+        show("trading", pnl, "positions at mid, no rewards")
+        if paper:
+            show("rewards", rep.get("est_rewards"), f"{rep.get('days', 0):g} days, likely on the high side", signed=False, color=self.GREEN)
+            nf = rep.get("fills", 0)
+            show("total", rep.get("total_pnl"), f"{nf} fill{'s' * (nf != 1)}")
+            show("total25", rep.get("total_pnl_if_rewards_25pct"), "go / no-go yardstick")
+        else:
+            for k in ("rewards", "total", "total25"):
+                show(k, "-", "paper mode only", signed=False,
+                     color=self.GREY)
+        if pnl is not None:
+            room = max(0.0, max_loss + pnl)
+            pct = 100 * room / max_loss if max_loss else 0
+            color = self.GREEN if pct > 50 else "#d97706" if pct > 20 else self.RED
+            show("stop", f"${room:,.2f}", f"of ${max_loss:g}, stops at "
+                 f"{money((equity - pnl) - max_loss) if equity is not None else '?'}",
+                 signed=False, color=color)
+            self.stop_bar["value"] = pct
+        else:
+            show("stop", "-", f"limit ${max_loss:g}", signed=False, color=self.GREY)
+            self.stop_bar["value"] = 100
+
+    def render_markets(self):
+        rep = read_json(REPORT_FILE)
+        earned = rep.get("rewards_by_market") or {}
+        tree = self.mk_tree
+        now = time.time()
+        want = []
+        for slug, m in self.feed.markets.items():
+            q = m["quote"] or {}
+            kind, why, ep = m["status"] or ("?", "", m["seen"])
+            label = {"quoting": "Quoting", "skipped": "Skipped: ", "pulled": "Pulled: "}.get(
+                kind, kind) + (why if kind != "quoting" else "")
+            tag = kind
+            if self.mode in ("stopped", "crashed", "stop_loss"):
+                tag = "old"
+            elif self.mode == "paused" and kind == "quoting":
+                label, tag = "Paused (orders pulled)", "pulled"
+            elif kind == "quoting" and now - ep > 300:
+                label, tag = f"No quote for {human_duration(now - ep)}", "old"
+            quotes = q.get("quotes") or []
+            row = (pretty_market(slug), label,
+                   f"{q['mid']:.3f}" if isinstance(q.get("mid"), (int, float)) else "-",
+                   f"{q.get('pos_yes', 0):g}" if q else "-",
+                   f"{q.get('pos_no', 0):g}" if q else "-",
+                   ",  ".join(quotes) if (quotes and kind == "quoting") else "-",
+                   f"{q['est_share']:.1%}" if isinstance(q.get("est_share"), (int, float))
+                   and kind == "quoting" else "-",
+                   money(q.get("est_reward_day")) if kind == "quoting" else "-",
+                   money(earned.get(slug)) if slug in earned else "-",
+                   fmt_time(max(ep, m["seen"]), "%H:%M:%S"))
+            want.append((slug, row, tag))
+        want.sort(key=lambda x: (x[2] != "quoting", x[0]))
+        existing = set(tree.get_children())
+        for i, (slug, row, tag) in enumerate(want):
+            iid = "m:" + slug
+            if iid in existing:
+                tree.item(iid, values=row, tags=(tag,))
+                tree.move(iid, "", i)
+                existing.discard(iid)
+            else:
+                tree.insert("", i, iid=iid, values=row, tags=(tag,))
+        if existing:
+            tree.delete(*existing)
+        self.place_empty(tree, self.mk_empty)
+
+    # ---- events / fills ------------------------------------------------------
+    def load_events(self):
+        if self.feed.offset and not os.path.exists(EVENTS_FILE):
+            self.feed.reset()
+        before = self.feed.offset
+        recs = self.feed.read_new()
+        if self.feed.offset < before or (before == 0 and self.records):   # reset/new test
+            self.records.clear()
+            self.ev_tree.delete(*self.ev_tree.get_children())
+            self.fill_tree.delete(*self.fill_tree.get_children())
+            self.fills_shown = 0
+        self.records.extend(recs)
+        for rec in recs:
+            self.add_event_row(rec)
+        kids = self.ev_tree.get_children()
+        if len(kids) > MAX_ROWS:
+            self.ev_tree.delete(*kids[MAX_ROWS:])
+        for f in self.feed.fills[self.fills_shown:]:
+            p, s = f.get("price"), f.get("size")
+            val = p * s if isinstance(p, (int, float)) and isinstance(s, (int, float)) else None
+            self.fill_tree.insert("", 0, values=(fmt_time(f["_epoch"]), pretty_market(
+                f.get("market")), f.get("token", ""), f.get("side", ""), f"{p:g}" if p else "",
+                f"{s:g}" if s else "", money(val)), tags=(f.get("side", ""),))
+        self.fills_shown = len(self.feed.fills)
+        self.place_empty(self.fill_tree, self.fill_empty)
+        self.nb.tab(1, text=f"  Fills ({len(self.feed.fills)})  ")
+
+    def add_event_row(self, rec):
+        ev = rec.get("event")
+        if ev in QUIET_EVENTS and not self.show_quotes.get():
+            return
+        tag = "bad" if ev in ("STOP_LOSS", "step_error", "post_failed", "book_error",
+                              "info_error") else "good" if ev in ("paper_fill", "start",
+                                                                  "resumed") \
+            else "quiet" if ev in QUIET_EVENTS else ""
+        self.ev_tree.insert("", 0, values=describe(rec), tags=(tag,))
+
+    def rebuild_events(self):
+        self.ev_tree.delete(*self.ev_tree.get_children())
+        for rec in self.records:
+            self.add_event_row(rec)
+        kids = self.ev_tree.get_children()
+        if len(kids) > MAX_ROWS:
+            self.ev_tree.delete(*kids[MAX_ROWS:])
+
+    @staticmethod
+    def place_empty(tree, label):
+        if tree.get_children():
+            label.place_forget()
+        else:
+            label.place(relx=0.5, rely=0.4, anchor="center")
+
+    # ---- buttons -------------------------------------------------------------
+    def start(self):
+        if self.mode not in ("stopped", "crashed"):
+            return
+        if not os.path.exists(os.path.join(BASE_DIR, "rewards_bot", "bot.py")):
+            messagebox.showerror("rewards_bot not found",
+                                 f"Expected rewards_bot\\bot.py next to this panel in:\n{BASE_DIR}")
+            return
+        mode_env, dry, short = MODES[self.mode_var.get()]
+        last = (self.feed.last_start or {}).get("mode")
+        if last and last != short and os.path.exists(STATE_FILE):
+            if not messagebox.askyesno(
+                    "Different mode than the last run",
+                    f"The last run was in {MODE_NAMES.get(last, last)} mode and its numbers "
+                    f"(stop-loss baseline, P&L) are still in the state folder.\n\n"
+                    f"Archive them and start a fresh {MODE_NAMES[short]} test?"):
+                return
+            if not self.archive_state():
+                return
+        if short == "live":
+            if not messagebox.askyesno(
+                    "Trade with real money?",
+                    "LIVE mode places real orders on Polymarket with the wallet in .env.\n\n"
+                    f"Bankroll ${env_float('BANKROLL', 100):g}, stop-loss at "
+                    f"-${env_float('MAX_LOSS', 10):g}.\n\nStart live trading?", icon="warning"):
+                return
+        os.makedirs(STATE_DIR, exist_ok=True)
+        remove(PAUSE_FILE)
+        remove(STOP_FILE)
+        try:
+            if os.path.getsize(LOG_FILE) > LOG_ROTATE_BYTES:
+                os.replace(LOG_FILE, LOG_FILE.replace(".log", ".previous.log"))
+        except OSError:
+            pass
+        secs = DURATIONS.get(self.duration.get(), 0)
+        env = dict(os.environ, MODE=mode_env, DRY_RUN=dry, RUN_FOR_S=str(secs),
+                   PYTHONUNBUFFERED="1")
+        args = [bot_python(), "-u", "-m", "rewards_bot.bot", "run"]
+        try:
+            log = open(LOG_FILE, "a", encoding="utf-8")
+            log.write(f"\n===== started from control panel {datetime.now():%Y-%m-%d %H:%M:%S}"
+                      f" ({self.mode_var.get()}, {self.duration.get()}) =====\n")
+            log.flush()
+            proc = subprocess.Popen(args, cwd=BASE_DIR, env=env, stdout=log,
+                                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                    creationflags=NO_WINDOW, close_fds=True)
+            log.close()
+        except OSError as e:
+            messagebox.showerror("Could not start the bot", repr(e))
+            return
+        # show "starting" right away; the bot overwrites this on its first cycle
+        with open(STATUS_FILE, "w", encoding="utf-8") as f:
+            json.dump({"state": "starting", "pid": proc.pid, "mode": short, "started": time.time(),
+                       "updated": time.time(), "duration": secs}, f)
+        self.proc = proc
+        self.stop_requested_at = None
+        self.root.after(4000, self.check_early_exit)
+        self.tick_now()
+
+    def check_early_exit(self):
+        """The bot exits right away on a bad .env or an active stop-loss: say why."""
+        proc = getattr(self, "proc", None)
+        if proc is None or proc.poll() is None:
+            return
+        st = read_json(STATUS_FILE)
+        if st.get("state") == "starting":
+            tail = "\n".join(tail_lines(LOG_FILE, 6))
+            with open(STATUS_FILE, "w", encoding="utf-8") as f:
+                json.dump({"state": "crashed", "error": (tail.splitlines() or ["?"])[-1][:200],
+                           "updated": time.time()}, f)
+            messagebox.showerror("The bot stopped right away", tail or "See Open log.")
+        self.tick_now()
+
+    def toggle_pause(self):
+        if self.mode == "paused":
+            remove(PAUSE_FILE)
+        elif self.mode == "running":
+            touch(PAUSE_FILE)
+        self.tick_now()
+
+    def stop(self):
+        if self.mode == "external":
+            if not messagebox.askyesno(
+                    "Stop the bot?",
+                    "This bot was started outside the panel (for example with start_paper.bat).\n"
+                    "The panel will ask it to stop; an older version of the bot that does not "
+                    "understand the request can be force-stopped after 30 seconds.\n\n"
+                    "Stop it now?"):
+                return
+            touch(STOP_FILE)
+            remove(PAUSE_FILE)
+            self.stop_requested_at = time.time()
+        elif self.mode in ("running", "paused", "starting", "stale"):
+            touch(STOP_FILE)
+            remove(PAUSE_FILE)
+            self.stop_requested_at = time.time()
+            if self.mode == "starting":
+                force_kill(int(self.status.get("pid", 0)))
+        self.tick_now()
+
+    def archive_state(self):
+        """Move state/ to state_archive/<time>/ so the next run starts from scratch."""
+        if not os.path.isdir(STATE_DIR):
+            return True
+        dest = os.path.join(ARCHIVE_DIR, datetime.now().strftime("%Y-%m-%d_%H%M%S"))
+        try:
+            os.makedirs(ARCHIVE_DIR, exist_ok=True)
+            shutil.move(STATE_DIR, dest)
+        except OSError as e:
+            messagebox.showerror("Could not archive the state folder", repr(e))
+            return False
+        self.feed.reset()
+        self.records.clear()
+        for t in (self.ev_tree, self.fill_tree, self.mk_tree):
+            t.delete(*t.get_children())
+        self.fills_shown = 0
+        return True
+
+    def new_test(self):
+        if self.mode not in ("stopped", "crashed", "stop_loss"):
+            return
+        if messagebox.askyesno(
+                "Start a new test?",
+                "This moves the current state folder (P&L, fills, stop-loss baseline, logs of "
+                "this run) to state_archive\\ and resets everything to zero.\n\nContinue?"):
+            if self.archive_state():
+                self.tick_now()
+
+    def tick_now(self):
+        self.mode = self.compute_mode()
+        self.render()
+
+    def open_file(self, path):
+        if os.path.exists(path):
+            open_path(path)
+        else:
+            messagebox.showinfo("Nothing yet", f"{os.path.basename(path)} does not exist yet.")
+
+    def on_close(self):
+        if self.mode in ("running", "paused", "starting", "stale", "stopping"):
+            ans = messagebox.askyesnocancel(
+                "Keep the bot running?",
+                "The bot is still running.\n\n"
+                "Yes  = close this window, keep the bot running in the background\n"
+                "No   = stop the bot and close\n"
+                "Cancel = go back")
+            if ans is None:
+                return
+            if ans is False:
+                self.stop()
+        self.root.destroy()
+
+
+def main():
+    if WINDOWS:
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)   # crisp text on HiDPI screens
+        except Exception:
+            pass
+    root = tk.Tk()
+    Panel(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

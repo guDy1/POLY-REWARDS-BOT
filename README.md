@@ -30,6 +30,29 @@ What the bot does every `LOOP_S` seconds, for each enabled market in `markets.js
 8. Cancels all orders on exit (Ctrl+C). Logs every cycle to `state/events.jsonl`, equity to `state/equity.csv`, and daily
    reward earnings once an hour.
 
+### Control panel (easiest)
+
+Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's panel). A window opens with:
+
+- **Start**: runs the bot in the background (no console window). Pick the **Mode** first (paper trading, dry run, or live
+  with the keys in `.env`; live asks for confirmation) and how long to **Run for** (until Stop, 1 h, 6 h, 24 h, 3 or 7 days).
+- **Pause / Resume**: pausing cancels every open order and stops quoting, but the bot keeps running and the stop-loss keeps
+  watching any positions. Resume quotes again within a second.
+- **Stop**: shuts the bot down cleanly (in live mode it cancels all orders on the way out).
+- P&L cards: equity, trading P&L, estimated rewards, total P&L, total with rewards cut to 25% (the go / no-go yardstick),
+  and how much room is left before the `MAX_LOSS` stop-loss.
+- Tabs for **Markets** (quoting / skipped / pulled and why, mid, position, our orders, estimated share and $/day, rewards so
+  far), **Fills**, and an **Event log**. Everything refreshes every second from the files in `state/`.
+- **New test…** (when stopped) moves `state/` to `state_archive/<date>/` so the next run starts from zero, e.g. after the
+  stop-loss fired or when switching from paper to live.
+
+Closing the window asks whether to keep the bot running. Re-open the panel any time and it picks the bot back up, including
+one started with `start_paper.bat` (shown as "started outside the panel"; its numbers are live and Stop ends it).
+
+Under the hood: the bot rewrites `state/bot_status.json` every cycle, pauses while `state/bot.pause` exists and stops when
+`state/bot.stop` appears. `RUN_FOR_S` makes it stop by itself after that many seconds. Console output goes to
+`state_console.log`.
+
 ### Setup
 
 ```bash

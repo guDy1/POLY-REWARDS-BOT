@@ -231,3 +231,4 @@ data/
 
 # bot runtime logs and state
 state/
+state_archive/
