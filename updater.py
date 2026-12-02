@@ -14,9 +14,9 @@ What it does:
      Each file it replaces is first backed up to update_backup/<date>/.
   3. Never touches your settings and data: .env, state/, state_archive/, update_backup/, .venv/
      and log files.
-  4. While a bot is running it leaves .bat files alone (Windows reads a running .bat from disk
+  4. While a bot is running it leaves existing .bat files alone (Windows reads a running .bat from disk
      line by line, so changing it can break the running window) and does not reinstall packages.
-     Python files are safe to replace: a running bot keeps using the code it started with, and
+     New .bat files are still added. Python files are safe to replace: a running bot keeps using the code it started with, and
      the new code is used from its next start.
 
 Uses only the Python standard library.
@@ -180,7 +180,7 @@ def apply(src, changes, bot_running, log=print):
     stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
     updated, skipped = [], []
     for rel, kind in changes:
-        if (bot_running and rel.lower().endswith((".bat", ".cmd"))) or \
+        if (bot_running and kind == "changed" and rel.lower().endswith((".bat", ".cmd"))) or \
                 (os.environ.get("UPDATER_FROM_BAT") and rel.lower() == "update.bat"):
             skipped.append(rel)
             continue
@@ -194,7 +194,6 @@ def apply(src, changes, bot_running, log=print):
         shutil.copyfile(os.path.join(src, rel), tmp)
         os.replace(tmp, here)
         updated.append(rel)
-        log(f"  {kind:8} {rel}")
     return updated, skipped
 
 
@@ -213,11 +212,19 @@ def install_requirements(log=print):
 
 
 def bot_is_running():
+    """True if any python process is running `rewards_bot.bot run`."""
     try:
-        from control_panel import find_bot_processes
-        return bool(find_bot_processes())
+        if WINDOWS:
+            cmd = ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                   "Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | "
+                   "ForEach-Object { $_.CommandLine }"]
+        else:
+            cmd = ["ps", "-eo", "args="]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=20,
+                             creationflags=NO_WINDOW).stdout
     except Exception:
-        return False
+        return True          # can't tell: be careful and treat it as running
+    return any("rewards_bot" in line and " run" in line for line in out.splitlines())
 
 
 def update(log=print, confirm=None, bot_running=None):

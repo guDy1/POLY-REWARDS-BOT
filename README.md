@@ -53,6 +53,17 @@ Under the hood: the bot rewrites `state/bot_status.json` every cycle, pauses whi
 `state/bot.stop` appears. `RUN_FOR_S` makes it stop by itself after that many seconds. Console output goes to
 `state_console.log`.
 
+### Updating
+
+Double-click **`Update.bat`** or press **Update…** in the control panel. It downloads the latest `main` from GitHub, shows
+which files changed, and copies them in after you confirm. `.env`, `state/`, `state_archive/`, logs and `.venv` are never
+touched, and every replaced file is backed up to `update_backup/<date>/`. It is safe while the bot is running: the bot is
+not stopped and keeps its current code until its next start, and existing `.bat` files are left for the next update.
+
+The repo is private, so the updater needs GitHub access: with [Git for Windows](https://git-scm.com) installed it signs in
+through the browser the first time; without git, put a GitHub token with read access to the repo in `.env` as
+`GITHUB_TOKEN=...`.
+
 ### Setup
 
 ```bash
