@@ -79,6 +79,8 @@ class Bot:
                                       exit_edge=cfg.exit_edge)
         self.entry: dict[str, float] = {}         # token_id -> average buy price of shares held
         self.guards: dict[str, JumpGuard] = {}
+        self.quoting: set[str] = set()            # markets with buy quotes out after the last cycle
+        self.last_fast = 0.0
         self.skip_reason: dict[str, str] = {}
         self.infos: dict[str, pm.MarketInfo] = {}
         self.last_info = 0.0
@@ -321,6 +323,40 @@ class Bot:
             val += pos.get(info.yes_token, 0) * mid + pos.get(info.no_token, 0) * (1 - mid)
         return val
 
+    def fast_check(self):
+        """Between cycles: read the books of the markets we have buy quotes in (one batched request) and
+        pull a market's quotes as soon as its mid jumps by more than JUMP_THRESHOLD, instead of waiting up
+        to LOOP_S seconds for the next cycle. Uses the same jump guard, so the cooldown is the same."""
+        self.last_fast = time.time()
+        live = [cid for cid in self.quoting if cid in self.infos]
+        if not live or self.paused:
+            return
+        try:
+            raw = pm.order_books([self.infos[cid].yes_token for cid in live])
+        except Exception as e:
+            self.log.event("fast_check_error", error=str(e))
+            return
+        now = time.time()
+        for cid in live:
+            info = self.infos[cid]
+            b = raw.get(info.yes_token)
+            if not b:
+                continue
+            book = Book.from_raw(b)
+            if book.mid is None:
+                continue
+            guard = self.guards.setdefault(cid, JumpGuard(self.cfg.jump_threshold, self.cfg.jump_window_s,
+                                                          self.cfg.jump_cooldown_s))
+            if not guard.update(now, book.mid):
+                why = (f"price jump, paused until "
+                       f"{dt.datetime.fromtimestamp(guard.paused_until, dt.timezone.utc):%H:%M}Z")
+                self.log.event("skip", market=info.slug, why=why, source="fast check", mid=round(book.mid, 4))
+                self.skip_reason[cid] = "price jump"
+                self.cancel_market(info, "price jump (fast check)")
+                self.quoting.discard(cid)
+                if self.paper is not None:
+                    self.paper.save()
+
     def step(self):
         self.refresh_infos()
         now = time.time()
@@ -384,6 +420,7 @@ class Bot:
             if why is None and not guard.update(time.time(), book.mid):
                 why = f"price jump, paused until {dt.datetime.fromtimestamp(guard.paused_until, dt.timezone.utc):%H:%M}Z"
             if why:
+                self.quoting.discard(cid)
                 if self.skip_reason.get(cid) != why.split(",")[0]:
                     self.log.event("skip", market=info.slug, why=why)
                     self.skip_reason[cid] = why.split(",")[0]
@@ -405,6 +442,10 @@ class Bot:
                                        min_life_s=self.cfg.order_ttl_s / 2 + 60)
             self.cancel(cancel)
             posted = [self.post(info, q) for q in post]
+            if any(q.side == "BUY" for q in wanted):
+                self.quoting.add(cid)
+            else:
+                self.quoting.discard(cid)
             q_ours = our_q(book, wanted, params)
             share = estimate_share(book, params, q_ours)
             if self.paper is not None and elapsed:
@@ -495,10 +536,17 @@ class Bot:
                 self.write_status("paused" if self.paused else "running")
                 # sleep in short slices so Stop / Pause from the panel act within a second
                 end = t0 + max(1.0, self.cfg.loop_s)
+                self.last_fast = time.time()
                 while self.running and time.time() < end:
                     if self.stop_file.exists() or self.pause_file.exists() != self.paused:
                         break
-                    time.sleep(min(1.0, max(0.0, end - time.time())))
+                    if self.cfg.fast_check_s > 0 and time.time() - self.last_fast >= self.cfg.fast_check_s \
+                            and end - time.time() > 0.5:
+                        try:
+                            self.fast_check()
+                        except Exception as e:
+                            self.log.event("fast_check_error", error=repr(e))
+                    time.sleep(min(0.5, max(0.0, end - time.time())))
         finally:
             self.write_status("stop_loss" if self.state.stopped else "stopped")
             try:

@@ -40,6 +40,7 @@ class Config:
     jump_window_s: float = 60.0
     jump_cooldown_s: float = 600.0
     loop_s: float = 20.0
+    fast_check_s: float = 2.0       # between cycles, re-check prices this often and pull quotes on a jump (0 = off)
     order_ttl_s: float = 300.0      # GTD orders expire on their own this long after posting (0 = GTC)
     run_for_s: float = 0.0          # stop by itself after this many seconds (0 = run until stopped)
 
@@ -84,6 +85,7 @@ def load(markets_path: str = "markets.json") -> Config:
         jump_window_s=_f("JUMP_WINDOW_S", 60.0),
         jump_cooldown_s=_f("JUMP_COOLDOWN_S", 600.0),
         loop_s=_f("LOOP_S", 20.0),
+        fast_check_s=_f("FAST_CHECK_S", 2.0),
         order_ttl_s=_f("ORDER_TTL_S", 300.0),
         run_for_s=_f("RUN_FOR_S", 0.0),
         auto_markets=os.getenv("AUTO_MARKETS", "true").lower() != "false",

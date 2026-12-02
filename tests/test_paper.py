@@ -69,3 +69,23 @@ def test_entry_prices_average_the_buys_still_held(tmp_path):
     b.match(INFO)
     e = b.entry_prices({"c": INFO})
     assert abs(e["Y"] - 0.435) < 1e-9 and "N" not in e
+
+
+def test_trade_before_cancel_still_fills_when_reported_late(tmp_path):
+    # the trade feed lags: a trade at ts-10 is only seen after we cancelled at ts
+    now = int(time.time())
+    b = broker(tmp_path, [t("Y", "SELL", 0.40, 30, ts=now - 10)])
+    oid = b.post("c", "Y", "BUY", 0.45, 20)
+    b.s["orders"][oid]["created"] = now - 60
+    b.cancel([oid])
+    assert b.open_orders("c") == []                       # gone for the bot
+    b.match(INFO)
+    assert b.positions()["Y"] == 20                       # but the earlier trade filled it
+
+
+def test_trade_after_cancel_does_not_fill(tmp_path):
+    b = broker(tmp_path, [t("Y", "SELL", 0.40, 30, ts=int(time.time()) + 30)])
+    oid = b.post("c", "Y", "BUY", 0.45, 20)
+    b.cancel([oid])
+    b.match(INFO)
+    assert b.positions().get("Y", 0) == 0

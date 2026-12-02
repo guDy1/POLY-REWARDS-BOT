@@ -15,6 +15,7 @@ from pathlib import Path
 from . import polymarket as pm
 
 EPS = 1e-9
+CANCEL_GRACE_S = 600   # keep cancelled orders this long so late-reported trades can still fill them
 
 
 class PaperBroker:
@@ -39,17 +40,27 @@ class PaperBroker:
         return dict(self.s["positions"])
 
     def open_orders(self, condition_id: str, at: float | None = None) -> list[dict]:
-        at = time.time() if at is None else at
-        for oid in [i for i, o in self.s["orders"].items() if 0 < float(o.get("expiration") or 0) <= at]:
+        """Orders live at time `at` (default now). A cancelled order stays on file for a while, so a trade
+        that happened before the cancel but shows up in the trade feed later still fills it, as it would
+        have on the real exchange."""
+        now = time.time()
+        at = now if at is None else at
+        for oid in [i for i, o in self.s["orders"].items()
+                    if 0 < float(o.get("expiration") or 0) <= at
+                    or now - float(o.get("cancelled_at") or now) > CANCEL_GRACE_S]:
             self.s["orders"].pop(oid)
-        return [o for o in self.s["orders"].values() if o["market"] == condition_id]
+        return [o for o in self.s["orders"].values() if o["market"] == condition_id
+                and not 0 < float(o.get("cancelled_at") or 0) <= at]
 
     def cancel(self, ids: list[str]):
+        now = time.time()
         for i in ids:
-            self.s["orders"].pop(i, None)
+            o = self.s["orders"].get(i)
+            if o is not None and not o.get("cancelled_at"):
+                o["cancelled_at"] = now
 
     def cancel_all(self):
-        self.s["orders"] = {}
+        self.cancel(list(self.s["orders"]))
 
     def post(self, condition_id: str, token_id: str, side: str, price: float, size: float,
              expiration: int = 0) -> str:
