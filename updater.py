@@ -54,6 +54,30 @@ class UpdateError(Exception):
     pass
 
 
+class AuthError(UpdateError):
+    """GitHub didn't accept (or we have no) login for the private repo."""
+
+
+TOKEN_PAGE = ("https://github.com/settings/personal-access-tokens/new"
+              "?name=PolyRewardsBot+updater&description=Lets+PolyRewardsBot.exe+download+its+updates"
+              "&expires_in=365&contents=read")
+
+
+def save_token(token):
+    """Write GITHUB_TOKEN=... into .env next to the exe (replacing an old one)."""
+    path = os.path.join(BASE_DIR, ".env")
+    lines = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = [ln for ln in f.read().splitlines() if not ln.strip().startswith("GITHUB_TOKEN=")]
+    except OSError:
+        pass
+    lines.append(f"GITHUB_TOKEN={token.strip()}")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os.environ["GITHUB_TOKEN"] = token.strip()
+
+
 def read_env():
     env = {}
     try:
@@ -122,7 +146,7 @@ def _get(url, token, accept):
             return r.read()
     except urllib.error.HTTPError as e:
         if e.code in (401, 403, 404):
-            raise UpdateError(
+            raise AuthError(
                 f"GitHub refused the download (HTTP {e.code}). The repo is private: install Git for "
                 "Windows (git-scm.com) and sign in when it asks, or put a GitHub token with read "
                 "access to the repo in .env as GITHUB_TOKEN=...") from None
@@ -256,7 +280,7 @@ def latest_exe_release():
     """{"version", "sha", "asset_url", "size", "published"} of the newest exe release on GitHub."""
     token = github_token()
     if not token:
-        raise UpdateError("No GitHub login found. Install Git for Windows (git-scm.com) and sign in "
+        raise AuthError("No GitHub login found. Install Git for Windows (git-scm.com) and sign in "
                           "when it asks, or put GITHUB_TOKEN=... in .env next to the exe.")
     repo = setting("UPDATE_REPO", DEFAULT_REPO)
     rel = json.loads(_get(f"https://api.github.com/repos/{repo}/releases/latest",
