@@ -34,7 +34,11 @@ from collections import deque
 from datetime import datetime, timezone
 from tkinter import messagebox, ttk
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# Packaged as one PolyRewardsBot.exe (PyInstaller): the same exe is the panel, and with
+# --run-bot it is the bot. Its data files live next to the exe.
+FROZEN = bool(getattr(sys, "frozen", False))
+BASE_DIR = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))
+BUNDLE_DIR = getattr(sys, "_MEIPASS", BASE_DIR)
 STATE_DIR = os.path.join(BASE_DIR, "state")
 EVENTS_FILE = os.path.join(STATE_DIR, "events.jsonl")
 EQUITY_FILE = os.path.join(STATE_DIR, "equity.csv")
@@ -154,29 +158,37 @@ def pid_alive(pid):
     return True
 
 
+def is_bot_cmdline(args):
+    return ("rewards_bot" in args and " run" in args and "control_panel" not in args) \
+        or "--run-bot" in args
+
+
 def find_bot_processes():
-    """[(pid, command line)] of every python process running `rewards_bot.bot run`."""
+    """[(pid, command line)] of every running bot: `python -m rewards_bot.bot run` or
+    `PolyRewardsBot.exe --run-bot`. A one-file exe runs as a launcher plus a child with the
+    same command line; only the outermost process of each pair is listed."""
     try:
         if WINDOWS:
             cmd = ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                   "Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | "
-                   "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"]
+                   "Get-CimInstance Win32_Process -Filter \"Name like 'python%' or Name like "
+                   "'PolyRewardsBot%'\" | ForEach-Object { "
+                   "\"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.CommandLine)\" }"]
         else:
-            cmd = ["ps", "-eo", "pid=,args="]
+            cmd = ["ps", "-eo", "pid=,ppid=,args="]
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=20,
                              creationflags=NO_WINDOW).stdout
     except Exception:
         return []
-    found = []
+    rows = []
     for line in out.splitlines():
-        line = line.strip()
-        if not line:
+        parts = line.split("\t", 2) if WINDOWS else line.split(None, 2)
+        if len(parts) < 3 or not parts[0].strip().isdigit() or not parts[1].strip().isdigit():
             continue
-        pid, _, args = line.partition("\t" if WINDOWS else " ")
-        if "rewards_bot" in args and " run" in args and "control_panel" not in args \
-                and pid.strip().isdigit() and int(pid) != os.getpid():
-            found.append((int(pid), args.strip()))
-    return found
+        pid, ppid, args = int(parts[0]), int(parts[1]), parts[2].strip()
+        if is_bot_cmdline(args) and pid != os.getpid():
+            rows.append((pid, ppid, args))
+    pids = {r[0] for r in rows}
+    return [(pid, args) for pid, ppid, args in rows if ppid not in pids]
 
 
 def force_kill(pid):
@@ -851,7 +863,7 @@ class Panel:
     def start(self):
         if self.mode not in ("stopped", "crashed"):
             return
-        if not os.path.exists(os.path.join(BASE_DIR, "rewards_bot", "bot.py")):
+        if not FROZEN and not os.path.exists(os.path.join(BASE_DIR, "rewards_bot", "bot.py")):
             messagebox.showerror("rewards_bot not found",
                                  f"Expected rewards_bot\\bot.py next to this panel in:\n{BASE_DIR}")
             return
@@ -880,7 +892,7 @@ class Panel:
         self.tick_now()
 
         def work():
-            err = self.ensure_packages(short == "live")
+            err = None if FROZEN else self.ensure_packages(short == "live")
             self.root.after(0, lambda: self._after_setup(err, mode_env, dry, short))
 
         threading.Thread(target=work, daemon=True).start()
@@ -940,13 +952,18 @@ class Panel:
         secs = DURATIONS.get(self.duration.get(), 0)
         env = dict(os.environ, MODE=mode_env, DRY_RUN=dry, RUN_FOR_S=str(secs),
                    PYTHONUNBUFFERED="1")
-        args = [bot_python(), "-u", "-m", "rewards_bot.bot", "run"]
+        if FROZEN:
+            ensure_markets_file()
+            args = [sys.executable, "--run-bot"]
+        else:
+            args = [bot_python(), "-u", "-m", "rewards_bot.bot", "run"]
         try:
             log = open(LOG_FILE, "a", encoding="utf-8")
             log.write(f"\n===== started from control panel {datetime.now():%Y-%m-%d %H:%M:%S}"
                       f" ({self.mode_var.get()}, {self.duration.get()}) =====\n")
             log.flush()
-            proc = subprocess.Popen(args, cwd=BASE_DIR, env=env, stdout=log,
+            out = subprocess.DEVNULL if FROZEN else log     # the exe opens the log itself
+            proc = subprocess.Popen(args, cwd=BASE_DIR, env=env, stdout=out,
                                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                     creationflags=NO_WINDOW, close_fds=True)
             log.close()
@@ -1044,6 +1061,9 @@ class Panel:
         self.updating = True
         self.update_btn.config(text="Checking…")
         self.update_btn.state(["disabled"])
+        if FROZEN:
+            self.run_exe_update(updater)
+            return
         tmp = tempfile.mkdtemp(prefix="poly-update-")
         src = os.path.join(tmp, "repo")
         running = self.mode in ("running", "paused", "starting", "stale", "stopping", "external")
@@ -1103,6 +1123,60 @@ class Panel:
             self.update_btn.config(text="Update…")
             self.update_btn.state(["!disabled"])
 
+    def run_exe_update(self, updater):
+        """Exe version: download the newest PolyRewardsBot.exe built on GitHub and swap it in."""
+        running = self.mode in ("running", "paused", "starting", "stale", "stopping", "external")
+
+        def done():
+            self.updating = False
+            self.update_btn.config(text="Update…")
+            self.update_btn.state(["!disabled"])
+
+        def check():
+            try:
+                res = (updater.latest_exe_release(), None)
+            except Exception as e:
+                res = (None, e)
+            self.root.after(0, lambda: ask(*res))
+
+        def ask(info, err):
+            if err is not None:
+                messagebox.showerror("Update failed", str(err))
+                return done()
+            mine = updater.running_version()
+            if info["sha"] and info["sha"] == mine:
+                messagebox.showinfo("Up to date", f"You already have the latest version "
+                                                  f"({mine[:7]}).")
+                return done()
+            note = ("\n\nThe bot is running and keeps running on the current version until its "
+                    "next start.") if running else ""
+            if not messagebox.askyesno(
+                    "Update available",
+                    f"A new version is available ({info['sha'][:7] or '?'}, you have "
+                    f"{mine[:7] or 'an older build'}).\n\nDownload it and reopen the panel? "
+                    f".env, state\\ and logs are not touched.{note}"):
+                return done()
+            self.update_btn.config(text="Downloading…")
+            threading.Thread(target=lambda: fetch(info), daemon=True).start()
+
+        def fetch(info):
+            try:
+                path = updater.download_exe(info, log=lambda *_: None)
+                exe = updater.swap_exe(path)
+                res = (exe, None)
+            except Exception as e:
+                res = (None, e)
+            self.root.after(0, lambda: finish(*res))
+
+        def finish(exe, err):
+            if err is not None:
+                messagebox.showerror("Update failed", str(err))
+                return done()
+            subprocess.Popen([exe], cwd=BASE_DIR, close_fds=True)
+            self.root.destroy()
+
+        threading.Thread(target=check, daemon=True).start()
+
     def reopen(self):
         exe = sys.executable
         if WINDOWS:
@@ -1137,7 +1211,55 @@ class Panel:
         self.root.destroy()
 
 
+def ensure_markets_file():
+    """The exe carries a default markets.json; put it next to the exe if there is none yet."""
+    dest = os.path.join(BASE_DIR, "markets.json")
+    src = os.path.join(BUNDLE_DIR, "markets.json")
+    if not os.path.exists(dest) and os.path.exists(src):
+        shutil.copyfile(src, dest)
+
+
+def run_bot():
+    """`PolyRewardsBot.exe --run-bot`: run the bot itself, logging to state_console.log."""
+    os.chdir(BASE_DIR)
+    ensure_markets_file()
+    log = open(LOG_FILE, "a", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr = log
+    from rewards_bot import bot as bot_mod
+    bot_mod.main(["run"])
+
+
+def selftest():
+    """`--selftest`: check the exe can import everything the bot loads lazily (used by the build)."""
+    import importlib
+    import traceback
+    out = os.path.join(BASE_DIR, "selftest.txt")
+    try:
+        for mod in ("requests", "dotenv", "rewards_bot.bot", "rewards_bot.paper", "updater",
+                    "py_clob_client_v2"):
+            importlib.import_module(mod)
+        from py_clob_client_v2 import (ApiCreds, AssetType, BalanceAllowanceParams,  # noqa
+                                       ClobClient, OpenOrderParams, OrderArgs, OrderType)
+        result = "ok"
+    except Exception:
+        result = traceback.format_exc()
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(result)
+
+
 def main():
+    if "--run-bot" in sys.argv[1:]:
+        run_bot()
+        return
+    if "--selftest" in sys.argv[1:]:
+        selftest()
+        return
+    if FROZEN:
+        try:
+            import updater
+            updater.cleanup_old_exes()
+        except Exception:
+            pass
     if WINDOWS:
         try:
             import ctypes

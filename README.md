@@ -30,7 +30,19 @@ What the bot does every `LOOP_S` seconds, for each enabled market in `markets.js
 8. Cancels all orders on exit (Ctrl+C). Logs every cycle to `state/events.jsonl`, equity to `state/equity.csv`, and daily
    reward earnings once an hour.
 
-### Control panel (easiest)
+### One-file app: PolyRewardsBot.exe (easiest)
+
+Every push to `main` builds **`PolyRewardsBot.exe`** (the control panel and the bot in one file, no Python needed) and publishes it
+as the [`exe-latest` release](../../releases/tag/exe-latest). Put it in a folder of its own and double-click it. It keeps
+`state\`, `state_console.log`, `markets.json` (created on first start) and an optional `.env` next to the exe.
+
+**Update…** in the panel downloads the newest build and reopens the panel; a running bot keeps going on the old version
+until its next start. Because the repo is private it uses the GitHub login that Git for Windows stores (it asks you to
+sign in once), or `GITHUB_TOKEN=...` in `.env`.
+
+To build it yourself: `pip install -r requirements.txt pyinstaller` then `python build_exe.py` (Python 3.11-3.13).
+
+### Control panel (from source)
 
 Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's panel). A window opens with:
 

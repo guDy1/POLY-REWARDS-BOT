@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""Build PolyRewardsBot.exe (the control panel + the bot in one file) with PyInstaller.
+
+    pip install -r requirements.txt pyinstaller
+    python build_exe.py
+
+The GitHub workflow .github/workflows/build-exe.yml runs this on every push to main and publishes
+the exe as the "exe-latest" release, which the panel's Update button downloads.
+"""
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def main():
+    os.chdir(HERE)
+    sha = os.environ.get("GITHUB_SHA") or subprocess.run(
+        ["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    with open("build_version.txt", "w", encoding="utf-8") as f:
+        f.write(sha)
+    sep = os.pathsep
+    args = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile",
+            "--windowed", "--name", "PolyRewardsBot",
+            "--add-data", f"markets.json{sep}.",
+            "--add-data", f"build_version.txt{sep}.",
+            "--hidden-import", "updater",
+            "--collect-submodules", "rewards_bot",
+            "--collect-submodules", "py_clob_client_v2",
+            "--collect-all", "eth_account",
+            "control_panel.py"]
+    subprocess.run(args, check=True)
+    print("built", os.path.join("dist", "PolyRewardsBot.exe" if os.name == "nt" else "PolyRewardsBot"))
+
+
+if __name__ == "__main__":
+    main()
