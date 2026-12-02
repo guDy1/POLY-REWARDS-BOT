@@ -43,6 +43,14 @@ class Config:
     order_ttl_s: float = 300.0      # GTD orders expire on their own this long after posting (0 = GTC)
     run_for_s: float = 0.0          # stop by itself after this many seconds (0 = run until stopped)
 
+    # Market scanner (AUTO_MARKETS=true): pick the markets to quote instead of using markets.json.
+    auto_markets: bool = True
+    scan_every_min: float = 20.0    # rescan this often
+    max_markets: int = 4            # quote at most this many markets at once
+    scan_min_days_to_end: float = 3.0
+    scan_max_day_move: float = 0.10  # skip markets whose price moved more than this in the last day
+    scan_pages: int = 2             # 500 rewarded markets per page, highest pool first
+
     markets: list[dict] = field(default_factory=list)
     state_dir: Path = Path("state")
 
@@ -73,6 +81,12 @@ def load(markets_path: str = "markets.json") -> Config:
         loop_s=_f("LOOP_S", 20.0),
         order_ttl_s=_f("ORDER_TTL_S", 300.0),
         run_for_s=_f("RUN_FOR_S", 0.0),
+        auto_markets=os.getenv("AUTO_MARKETS", "true").lower() != "false",
+        scan_every_min=_f("SCAN_EVERY_MIN", 20.0),
+        max_markets=int(_f("MAX_MARKETS", 4)),
+        scan_min_days_to_end=_f("SCAN_MIN_DAYS_TO_END", 3.0),
+        scan_max_day_move=_f("SCAN_MAX_DAY_MOVE", 0.10),
+        scan_pages=int(_f("SCAN_PAGES", 2)),
         state_dir=Path(os.getenv("STATE_DIR", "state")),
     )
     c.markets = [m for m in json.loads(Path(markets_path).read_text())["markets"] if m.get("enabled", True)]

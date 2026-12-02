@@ -1,0 +1,58 @@
+import datetime as dt
+
+from rewards_bot import config as config_mod
+from rewards_bot.scanner import prefilter
+
+NOW = dt.datetime(2026, 12, 2, tzinfo=dt.timezone.utc)
+
+
+def cfg():
+    return config_mod.Config(min_daily_rate=10, max_market_usd=50, scan_min_days_to_end=3,
+                             scan_max_day_move=0.10)
+
+
+def market(**kw):
+    m = {"question": "Will the Senate pass the bill by March 31?", "market_slug": "senate-bill",
+         "event_slug": "senate", "rewards_config": [{"rate_per_day": 100}], "rewards_min_size": 50,
+         "rewards_max_spread": 3, "one_day_price_change": 0.01, "end_date": "2027-03-31 00:00:00+00",
+         "tokens": [{"token_id": "1", "outcome": "Yes", "price": 0.4},
+                    {"token_id": "2", "outcome": "No", "price": 0.6}]}
+    m.update(kw)
+    return m
+
+
+def test_keeps_a_normal_market():
+    assert prefilter(market(), cfg(), NOW) is None
+
+
+def test_drops_small_pool():
+    assert prefilter(market(rewards_config=[{"rate_per_day": 5}]), cfg(), NOW) == "pool too small"
+
+
+def test_drops_weather_and_sports():
+    assert prefilter(market(question="Highest temperature in Paris on December 3?"), cfg(), NOW)
+    assert prefilter(market(question="Lakers vs. Celtics"), cfg(), NOW)
+    assert prefilter(market(market_slug="bitcoin-up-or-down-december-2"), cfg(), NOW)
+
+
+def test_drops_too_big_minimum_and_extreme_prices():
+    assert prefilter(market(rewards_min_size=200), cfg(), NOW) == "minimum size too big for our budget"
+    tokens = [{"token_id": "1", "outcome": "Yes", "price": 0.98},
+              {"token_id": "2", "outcome": "No", "price": 0.02}]
+    assert prefilter(market(tokens=tokens), cfg(), NOW) == "price near 0 or 1"
+
+
+def test_drops_ending_soon_and_volatile():
+    assert prefilter(market(end_date="2026-12-03 12:00:00+00"), cfg(), NOW) == "ends too soon"
+    assert prefilter(market(one_day_price_change=-0.2), cfg(), NOW) == "moved too much in the last day"
+
+
+def test_stale_end_date_is_not_a_reason_to_drop():
+    assert prefilter(market(end_date="2026-10-28 03:59:00+00"), cfg(), NOW) is None
+
+
+def test_drops_one_day_event_markets():
+    assert prefilter(market(question="Will Donald Trump publicly insult someone on December 7, 2026?",
+                            market_slug="will-donald-trump-publicly-insult-someone-on-december-7-2026"),
+                     cfg(), NOW)
+    assert prefilter(market(question="Next Israeli government formed by December 15?"), cfg(), NOW) is None

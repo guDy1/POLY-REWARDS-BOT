@@ -106,6 +106,17 @@ Going live (7-day test, $100 bankroll):
 
 Other commands: `python -m rewards_bot.bot scan` ranks live rewarded markets by estimated $/day for a ~$50 two-sided quote.
 
+### Market scanner (picks the markets)
+
+With `AUTO_MARKETS=true` (the default) the bot chooses its own markets instead of `markets.json`. When it starts and every
+`SCAN_EVERY_MIN` minutes (20) it pulls the ~1,000 highest-paying rewarded markets, drops the ones that don't fit (pool below
+`MIN_DAILY_RATE`, a minimum-size quote costs more than `MAX_MARKET_USD`, ends within `SCAN_MIN_DAYS_TO_END` days, price near 0
+or 1, moved more than `SCAN_MAX_DAY_MOVE` in a day, weather / sports / short-term crypto / one-day event markets), reads the
+order books of the top 250, estimates our share and $/day at the minimum size, and picks the best until `MAX_MARKETS` (4) or
+`BANKROLL - RESERVE` is used up. Markets that fall out of the picks have their orders cancelled; if we hold shares there, the
+bot keeps quoting only the sell side until they are gone. Results are in `state/scanner.json` and the panel's **Scanner** tab.
+Set `AUTO_MARKETS=false` to quote the markets in `markets.json` instead.
+
 ### Go / no-go after 7 days
 Scale up only if rewards earned minus fill losses is positive and real rewards are at least 25% of the bot's `est_reward_day`.
 The share estimate is rough: it only sees aggregated price levels, so it likely overstates our share.

@@ -20,6 +20,7 @@ from pathlib import Path
 
 from . import config as config_mod
 from . import polymarket as pm
+from . import scanner
 from .paper import PaperBroker
 from .strategy import (Book, JumpGuard, QuoteSettings, RewardParams, desired_quotes, diff_orders,
                        estimate_share, our_q)
@@ -79,6 +80,9 @@ class Bot:
         self.skip_reason: dict[str, str] = {}
         self.infos: dict[str, pm.MarketInfo] = {}
         self.last_info = 0.0
+        self.last_scan = 0.0
+        self.picks: list[str] = []
+        self.exiting: set[str] = set()
         self.last_rewards = 0.0
         self.running = True
         # Control files used by control_panel.py (they live in the state dir).
@@ -150,15 +154,70 @@ class Bot:
         return resp.get("orderID") or resp.get("orderId")
 
     # ----- main loop -----
+    def run_scan(self):
+        """Pick the markets to quote (AUTO_MARKETS). Keeps the previous picks if the scan fails."""
+        self.last_scan = time.time()
+        try:
+            result = scanner.scan(self.cfg, self.log)
+        except Exception as e:
+            self.log.event("scan_error", error=repr(e))
+            return
+        result["next_scan"] = self.last_scan + self.cfg.scan_every_min * 60
+        scanner.save(self.cfg.state_dir, result)
+        self.picks = list(result["picks"])
+        self.last_info = 0.0                      # load the new picks' details now
+
+    def active_ids(self) -> list[str]:
+        if not self.cfg.auto_markets:
+            return [m["condition_id"] for m in self.cfg.markets]
+        return list(self.picks)
+
     def refresh_infos(self):
+        if self.cfg.auto_markets and time.time() - self.last_scan >= self.cfg.scan_every_min * 60:
+            self.run_scan()
         if time.time() - self.last_info < 300 and self.infos:
             return
-        for m in self.cfg.markets:
+        wanted = self.active_ids()
+        infos: dict[str, pm.MarketInfo] = {}
+        for cid in wanted:                        # in rank order: the best pick gets funded first
             try:
-                self.infos[m["condition_id"]] = pm.market_info(m["condition_id"])
+                infos[cid] = pm.market_info(cid)
             except Exception as e:  # keep the old info on a blip
-                self.log.event("info_error", condition_id=m["condition_id"], error=str(e))
+                self.log.event("info_error", condition_id=cid, error=str(e))
+                if cid in self.infos:
+                    infos[cid] = self.infos[cid]
+        # Markets that left the list: cancel their orders; keep the ones we still hold shares in
+        # (quoted sell-only until the position is gone).
+        pos = self.positions()
+        # Also look at markets from before a restart (saved in state.json) so shares bought there
+        # are still marked for the stop-loss and sold off.
+        previous = dict(self.infos)
+        for cid in self.state.data.get("markets", []):
+            if cid not in previous and cid not in infos:
+                try:
+                    previous[cid] = pm.market_info(cid)
+                except Exception as e:
+                    self.log.event("info_error", condition_id=cid, error=str(e))
+        for cid, info in previous.items():
+            if cid in infos:
+                continue
+            self.cancel_market(info, "no longer picked")
+            if pos.get(info.yes_token, 0) > 0.01 or pos.get(info.no_token, 0) > 0.01:
+                infos[cid] = info
+                if cid not in self.exiting:
+                    self.exiting.add(cid)
+                    self.log.event("exit_only", market=info.slug,
+                                   note="dropped by the scanner; only selling the shares we hold")
+            else:
+                self.exiting.discard(cid)
+                self.log.event("dropped", market=info.slug, note="no longer picked by the scanner")
+        for cid in wanted:
+            self.exiting.discard(cid)
+        self.infos = infos
         self.last_info = time.time()
+        if self.state.data.get("markets") != list(infos):
+            self.state.data["markets"] = list(infos)
+            self.state.save()
 
     def tradable(self, info: pm.MarketInfo) -> str | None:
         if not info.accepting_orders:
@@ -255,6 +314,8 @@ class Bot:
             yes_pos, no_pos = pos.get(info.yes_token, 0.0), pos.get(info.no_token, 0.0)
             self.settings.max_market_usd = max(0.0, min(self.cfg.max_market_usd, available))
             wanted = desired_quotes(book, params, info.tick, yes_pos, no_pos, self.settings, info.min_order)
+            if cid in self.exiting:
+                wanted = [q for q in wanted if q.side == "SELL"]
             available -= sum(q.price * q.size for q in wanted if q.side == "BUY")
 
             tokens = {"YES": info.yes_token, "NO": info.no_token}
@@ -318,8 +379,9 @@ class Bot:
             self.stop_file.unlink()
         except FileNotFoundError:
             pass
-        self.log.event("start", mode="paper" if self.paper else ("dry" if self.cfg.dry_run else "live"), markets=[m.get("name", m["condition_id"])
-                                                                 for m in self.cfg.markets])
+        self.log.event("start", mode="paper" if self.paper else ("dry" if self.cfg.dry_run else "live"), auto_markets=self.cfg.auto_markets,
+                       markets=[] if self.cfg.auto_markets else
+                       [m.get("name", m["condition_id"]) for m in self.cfg.markets])
 
         def _stop(*_):
             self.running = False
