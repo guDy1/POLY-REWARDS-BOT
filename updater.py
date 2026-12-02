@@ -208,7 +208,9 @@ def install_requirements(log=print):
     log("requirements.txt changed: installing packages...")
     r = subprocess.run([exe, "-m", "pip", "install", "-q", "-r", "requirements.txt"], cwd=BASE_DIR,
                        capture_output=True, text=True, timeout=900, creationflags=NO_WINDOW)
-    return "packages installed" if r.returncode == 0 else ("pip failed: " + r.stderr.strip()[-300:])
+    return "packages installed" if r.returncode == 0 else (
+        "pip failed (the live trading packages need Python 3.11-3.13; paper mode only needs "
+        "requests and python-dotenv, which the panel installs on Start): " + r.stderr.strip()[-300:])
 
 
 def bot_is_running():

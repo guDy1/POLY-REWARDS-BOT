@@ -107,6 +107,28 @@ def bot_python():
     return exe
 
 
+CORE_PACKAGES = ("requests>=2.31", "python-dotenv>=1.0")
+
+
+def venv_base_python():
+    """Python used to create .venv: prefer 3.13/3.12/3.11 via the Windows py launcher, since the
+    live trading client's dependencies have no prebuilt packages for brand-new versions yet."""
+    if WINDOWS and shutil.which("py"):
+        for v in ("3.13", "3.12", "3.11"):
+            try:
+                r = subprocess.run(["py", f"-{v}", "-c", "pass"], capture_output=True, timeout=30,
+                                   creationflags=NO_WINDOW)
+            except (OSError, subprocess.SubprocessError):
+                break
+            if r.returncode == 0:
+                return ["py", f"-{v}"]
+    base = sys.executable
+    if WINDOWS and os.path.basename(base).lower() == "pythonw.exe":
+        cand = os.path.join(os.path.dirname(base), "python.exe")
+        base = cand if os.path.exists(cand) else base
+    return [base]
+
+
 def pid_alive(pid):
     if not pid:
         return False
@@ -875,20 +897,25 @@ class Panel:
                                           stdin=subprocess.DEVNULL, timeout=timeout,
                                           creationflags=NO_WINDOW).returncode
                 if not os.path.exists(venv_py):
-                    base = sys.executable
-                    if WINDOWS and os.path.basename(base).lower() == "pythonw.exe":
-                        cand = os.path.join(os.path.dirname(base), "python.exe")
-                        base = cand if os.path.exists(cand) else base
-                    log.write(f"\n===== creating .venv with {base} =====\n")
+                    base = venv_base_python()
+                    log.write(f"\n===== creating .venv with {' '.join(base)} =====\n")
                     log.flush()
-                    if run([base, "-m", "venv", os.path.join(BASE_DIR, ".venv")], 300) != 0 \
+                    if run(base + ["-m", "venv", os.path.join(BASE_DIR, ".venv")], 300) != 0 \
                             or not os.path.exists(venv_py):
                         return "Could not create the .venv folder (see Open log)."
                 if run([venv_py, "-c", mods], 60) == 0:
                     return None
-                log.write("\n===== installing packages from requirements.txt =====\n")
+                # Paper and dry runs only need requests + dotenv. The live trading client
+                # (py-clob-client-v2) pulls in packages that may not build on very new Pythons.
+                pkgs = ["-r", "requirements.txt"] if live else list(CORE_PACKAGES)
+                log.write(f"\n===== installing {' '.join(pkgs)} =====\n")
                 log.flush()
-                if run([venv_py, "-m", "pip", "install", "-r", "requirements.txt"], 1200) != 0:
+                if run([venv_py, "-m", "pip", "install"] + pkgs, 1200) != 0:
+                    if live:
+                        return ("Installing the live trading packages failed (see Open log). They "
+                                "need Python 3.11-3.13: install Python 3.13 from python.org, delete "
+                                "the .venv folder here, and press Start again. Paper mode works "
+                                "without them.")
                     return "Installing the packages failed (see Open log)."
                 if run([venv_py, "-c", mods], 60) != 0:
                     return "Packages installed, but the bot still can't import them (see Open log)."
