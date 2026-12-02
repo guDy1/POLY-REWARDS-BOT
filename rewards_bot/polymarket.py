@@ -1,0 +1,132 @@
+"""Thin wrappers around Polymarket's public HTTP APIs and the CLOB v2 client."""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+
+import requests
+
+CLOB = "https://clob.polymarket.com"
+DATA = "https://data-api.polymarket.com"
+CHAIN_ID = 137
+
+_session = requests.Session()
+_session.headers["User-Agent"] = "poly-rewards-bot/0.1"
+
+
+def _get(url: str, params: dict | None = None, tries: int = 4):
+    last = None
+    for i in range(tries):
+        try:
+            r = _session.get(url, params=params, timeout=15)
+            if r.status_code == 200:
+                return r.json()
+            last = f"HTTP {r.status_code}: {r.text[:200]}"
+        except requests.RequestException as e:  # network blip
+            last = str(e)
+        time.sleep(1 + i)
+    raise RuntimeError(f"GET {url} failed: {last}")
+
+
+@dataclass
+class MarketInfo:
+    condition_id: str
+    slug: str
+    question: str
+    yes_token: str
+    no_token: str
+    tick: float
+    min_order: float
+    min_size: float          # rewards min size
+    max_spread: float        # rewards max spread, cents
+    daily_rate: float        # rewards $/day
+    accepting_orders: bool
+    end_date_iso: str | None
+
+
+def market_info(condition_id: str) -> MarketInfo:
+    m = _get(f"{CLOB}/markets/{condition_id}")
+    toks = {t["outcome"].upper(): t["token_id"] for t in m["tokens"]}
+    rw = m.get("rewards") or {}
+    rate = sum(float(r.get("rewards_daily_rate") or 0) for r in rw.get("rates") or [])
+    return MarketInfo(
+        condition_id=condition_id,
+        slug=m.get("market_slug", ""),
+        question=m.get("question", ""),
+        yes_token=toks["YES"],
+        no_token=toks["NO"],
+        tick=float(m.get("minimum_tick_size") or 0.01),
+        min_order=float(m.get("minimum_order_size") or 5),
+        min_size=float(rw.get("min_size") or 0),
+        max_spread=float(rw.get("max_spread") or 0),
+        daily_rate=rate,
+        accepting_orders=bool(m.get("accepting_orders")) and not m.get("closed"),
+        end_date_iso=m.get("end_date_iso"),
+    )
+
+
+def order_book(token_id: str) -> dict:
+    return _get(f"{CLOB}/book", {"token_id": token_id})
+
+
+def positions(wallet: str) -> dict[str, float]:
+    """token_id -> shares held (open positions only)."""
+    out: dict[str, float] = {}
+    cursor = None
+    while True:
+        p = {"user": wallet, "limit": 500}
+        if cursor:
+            p["cursor"] = cursor
+        d = _get(f"{DATA}/v2/positions", p)
+        for x in d.get("data", []):
+            out[x["token_id"]] = out.get(x["token_id"], 0.0) + float(x.get("current_size") or 0)
+        pg = d.get("pagination") or {}
+        if not pg.get("has_more"):
+            return out
+        cursor = pg.get("next_cursor")
+
+
+def rewards_markets(pages: int = 4) -> list[dict]:
+    """Rewarded markets, highest daily rate first."""
+    out, cur = [], None
+    for _ in range(pages):
+        p = {"page_size": 500, "order_by": "rate_per_day", "position": "DESC"}
+        if cur:
+            p["next_cursor"] = cur
+        d = _get(f"{CLOB}/rewards/markets/multi", p)
+        out += d.get("data", [])
+        cur = d.get("next_cursor")
+        if not cur or cur == "LTE=" or not d.get("data"):
+            break
+    return out
+
+
+def make_client(cfg):
+    """Authenticated CLOB v2 client. Imported lazily so dry runs need no keys."""
+    from py_clob_client_v2 import ApiCreds, ClobClient
+
+    creds = None
+    if cfg.api_key and cfg.api_secret and cfg.api_passphrase:
+        creds = ApiCreds(api_key=cfg.api_key, api_secret=cfg.api_secret, api_passphrase=cfg.api_passphrase)
+    client = ClobClient(CLOB, chain_id=CHAIN_ID, key=cfg.private_key, creds=creds,
+                        signature_type=cfg.signature_type, funder=cfg.funder or None)
+    if creds is None:
+        client.set_api_creds(client.create_or_derive_api_key())
+    return client
+
+
+def recent_trades(condition_id: str, since: float, max_pages: int = 10) -> list[dict]:
+    """Taker trades in a market with timestamp >= since (newest first from the API)."""
+    out, cur = [], None
+    for _ in range(max_pages):
+        p = {"condition": condition_id, "limit": 500}
+        if cur:
+            p["cursor"] = cur
+        d = _get(f"{DATA}/v2/trades", p)
+        rows = d.get("data", [])
+        out += [t for t in rows if t["timestamp"] >= since]
+        pg = d.get("pagination") or {}
+        if not rows or rows[-1]["timestamp"] < since or not pg.get("has_more"):
+            break
+        cur = pg.get("next_cursor")
+    return out

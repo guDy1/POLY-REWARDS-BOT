@@ -1,0 +1,364 @@
+"""Liquidity-rewards quoting bot.
+
+Usage:
+  python -m rewards_bot.bot run          # quote the markets in markets.json (DRY_RUN=true by default)
+  python -m rewards_bot.bot scan         # rank live rewarded markets for our order size
+  python -m rewards_bot.bot status       # balance, positions, open orders, rewards earned
+  python -m rewards_bot.bot cancel-all   # kill switch: cancel every open order
+  python -m rewards_bot.bot report       # paper-trading P&L so far (MODE=paper)
+"""
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import json
+import signal
+import sys
+import time
+from pathlib import Path
+
+from . import config as config_mod
+from . import polymarket as pm
+from .paper import PaperBroker
+from .strategy import (Book, JumpGuard, QuoteSettings, RewardParams, desired_quotes, diff_orders,
+                       estimate_share, our_q)
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Logger:
+    def __init__(self, state_dir: Path):
+        self.dir = state_dir
+        self.dir.mkdir(parents=True, exist_ok=True)
+
+    def event(self, kind: str, **kw):
+        line = {"ts": now_iso(), "event": kind, **kw}
+        print(json.dumps(line), flush=True)
+        with open(self.dir / "events.jsonl", "a") as f:
+            f.write(json.dumps(line) + "\n")
+
+    def row(self, name: str, row: dict):
+        path = self.dir / name
+        new = not path.exists()
+        with open(path, "a", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(row))
+            if new:
+                w.writeheader()
+            w.writerow(row)
+
+
+class State:
+    """Persists the starting equity so a restart does not reset the stop-loss."""
+
+    def __init__(self, state_dir: Path):
+        self.path = state_dir / "state.json"
+        self.data = json.loads(self.path.read_text()) if self.path.exists() else {}
+
+    def save(self):
+        self.path.write_text(json.dumps(self.data, indent=2))
+
+    @property
+    def stopped(self) -> bool:
+        return bool(self.data.get("stopped"))
+
+
+class Bot:
+    def __init__(self, cfg: config_mod.Config):
+        self.cfg = cfg
+        self.log = Logger(cfg.state_dir)
+        self.state = State(cfg.state_dir)
+        self.client = None if cfg.dry_run else pm.make_client(cfg)
+        self.paper = PaperBroker(cfg.state_dir, cfg.bankroll) if cfg.paper else None
+        self.last_step: float | None = None
+        self.settings = QuoteSettings(back_ticks=cfg.back_ticks, size_mult=cfg.size_mult,
+                                      max_market_usd=cfg.max_market_usd)
+        self.guards: dict[str, JumpGuard] = {}
+        self.skip_reason: dict[str, str] = {}
+        self.infos: dict[str, pm.MarketInfo] = {}
+        self.last_info = 0.0
+        self.last_rewards = 0.0
+        self.running = True
+
+    # ----- account -----
+    def cash(self) -> float:
+        if self.paper is not None:
+            return self.paper.cash()
+        if self.client is None:
+            return self.cfg.bankroll
+        from py_clob_client_v2 import AssetType, BalanceAllowanceParams
+        r = self.client.get_balance_allowance(BalanceAllowanceParams(asset_type=AssetType.COLLATERAL))
+        return float(r.get("balance", 0)) / 1e6
+
+    def positions(self) -> dict[str, float]:
+        if self.paper is not None:
+            return self.paper.positions()
+        return {} if self.cfg.dry_run else pm.positions(self.cfg.funder)
+
+    def open_orders(self, condition_id: str) -> list[dict]:
+        if self.paper is not None:
+            return self.paper.open_orders(condition_id)
+        if self.client is None:
+            return []
+        from py_clob_client_v2 import OpenOrderParams
+        return self.client.get_open_orders(OpenOrderParams(market=condition_id))
+
+    def cancel(self, ids: list[str]):
+        if self.paper is not None:
+            self.paper.cancel(ids)
+        elif ids and self.client is not None:
+            self.client.cancel_orders(ids)
+
+    def cancel_all(self):
+        if self.paper is not None:
+            self.paper.cancel_all()
+        elif self.client is not None:
+            self.client.cancel_all()
+
+    def cancel_market(self, info: pm.MarketInfo, why: str):
+        ids = [o["id"] for o in self.open_orders(info.condition_id)]
+        if ids:
+            self.cancel(ids)
+            self.log.event("pulled", market=info.slug, orders=len(ids), why=why)
+
+    def post(self, info: pm.MarketInfo, q) -> str | None:
+        token_id = info.yes_token if q.token == "YES" else info.no_token
+        ttl = self.cfg.order_ttl_s
+        # Polymarket applies a 60 s security buffer to GTD expirations, so add it on top.
+        expiration = int(time.time() + ttl + 60) if ttl > 0 else 0
+        if self.paper is not None:
+            return self.paper.post(info.condition_id, token_id, q.side, q.price, q.size, expiration)
+        if self.client is None:
+            return None
+        from py_clob_client_v2 import OrderArgs, OrderType
+        order = self.client.create_order(OrderArgs(token_id=token_id, price=q.price, size=q.size, side=q.side,
+                                                   expiration=expiration))
+        resp = self.client.post_order(order, OrderType.GTD if expiration else OrderType.GTC, post_only=True)
+        if not resp or not resp.get("success", True) or resp.get("errorMsg"):
+            self.log.event("post_failed", market=info.slug, quote=q.__dict__, resp=resp)
+            return None
+        return resp.get("orderID") or resp.get("orderId")
+
+    # ----- main loop -----
+    def refresh_infos(self):
+        if time.time() - self.last_info < 300 and self.infos:
+            return
+        for m in self.cfg.markets:
+            try:
+                self.infos[m["condition_id"]] = pm.market_info(m["condition_id"])
+            except Exception as e:  # keep the old info on a blip
+                self.log.event("info_error", condition_id=m["condition_id"], error=str(e))
+        self.last_info = time.time()
+
+    def tradable(self, info: pm.MarketInfo) -> str | None:
+        if not info.accepting_orders:
+            return "not accepting orders"
+        if info.daily_rate < self.cfg.min_daily_rate:
+            return f"reward pool ${info.daily_rate:.0f}/day below MIN_DAILY_RATE"
+        if info.end_date_iso:
+            end = dt.datetime.fromisoformat(info.end_date_iso.replace("Z", "+00:00"))
+            hours = (end - dt.datetime.now(dt.timezone.utc)).total_seconds() / 3600
+            if hours < self.cfg.min_hours_to_end:
+                return f"ends in {hours:.0f}h"
+        return None
+
+    def equity(self, cash: float, pos: dict[str, float], mids: dict[str, float]) -> float:
+        val = cash
+        for info in self.infos.values():
+            mid = mids.get(info.condition_id)
+            if mid is None:
+                continue
+            val += pos.get(info.yes_token, 0) * mid + pos.get(info.no_token, 0) * (1 - mid)
+        return val
+
+    def step(self):
+        self.refresh_infos()
+        now = time.time()
+        elapsed = min(now - self.last_step, 120.0) if self.last_step else 0.0
+        self.last_step = now
+        if self.paper is not None:
+            for info in self.infos.values():
+                try:
+                    self.paper.match(info, self.log)
+                except Exception as e:
+                    self.log.event("paper_match_error", market=info.slug, error=str(e))
+        cash = self.cash()
+        pos = self.positions()
+        available = min(cash, self.cfg.bankroll) - self.cfg.reserve
+        mids: dict[str, float] = {}
+        books: dict[str, Book] = {}
+        for cid, info in self.infos.items():
+            try:
+                books[cid] = Book.from_raw(pm.order_book(info.yes_token))
+                if books[cid].mid is not None:
+                    mids[cid] = books[cid].mid
+            except Exception as e:
+                self.log.event("book_error", market=info.slug, error=str(e))
+
+        # Stop-loss on marked equity (rewards are tracked separately and not counted here).
+        eq = self.equity(cash, pos, mids)
+        if not self.cfg.dry_run or self.paper is not None:
+            if "start_equity" not in self.state.data:
+                self.state.data.update(start_equity=eq, started=now_iso())
+                self.state.save()
+                self.log.event("baseline", equity=round(eq, 4))
+            drawdown = eq - self.state.data["start_equity"]
+            self.log.row("equity.csv", {"ts": now_iso(), "cash": round(cash, 4), "equity": round(eq, 4),
+                                        "pnl": round(drawdown, 4)})
+            if drawdown <= -self.cfg.max_loss:
+                self.cancel_all()
+                self.state.data.update(stopped=True, stopped_at=now_iso(), stop_equity=eq)
+                self.state.save()
+                self.log.event("STOP_LOSS", equity=round(eq, 4), pnl=round(drawdown, 4))
+                self.running = False
+                return
+
+        for cid, info in self.infos.items():
+            why = self.tradable(info)
+            book = books.get(cid)
+            if why is None and (book is None or book.mid is None):
+                why = "empty book"
+            guard = self.guards.setdefault(cid, JumpGuard(self.cfg.jump_threshold, self.cfg.jump_window_s,
+                                                          self.cfg.jump_cooldown_s))
+            if why is None and not guard.update(time.time(), book.mid):
+                why = f"price jump, paused until {dt.datetime.fromtimestamp(guard.paused_until, dt.timezone.utc):%H:%M}Z"
+            if why:
+                if self.skip_reason.get(cid) != why.split(",")[0]:
+                    self.log.event("skip", market=info.slug, why=why)
+                    self.skip_reason[cid] = why.split(",")[0]
+                self.cancel_market(info, why)
+                continue
+            self.skip_reason.pop(cid, None)
+
+            params = RewardParams(info.min_size, info.max_spread, info.daily_rate)
+            yes_pos, no_pos = pos.get(info.yes_token, 0.0), pos.get(info.no_token, 0.0)
+            self.settings.max_market_usd = max(0.0, min(self.cfg.max_market_usd, available))
+            wanted = desired_quotes(book, params, info.tick, yes_pos, no_pos, self.settings, info.min_order)
+            available -= sum(q.price * q.size for q in wanted if q.side == "BUY")
+
+            tokens = {"YES": info.yes_token, "NO": info.no_token}
+            cancel, post = diff_orders(self.open_orders(cid), wanted, tokens, now=time.time(),
+                                       min_life_s=self.cfg.order_ttl_s / 2 + 60)
+            self.cancel(cancel)
+            posted = [self.post(info, q) for q in post]
+            q_ours = our_q(book, wanted, params)
+            share = estimate_share(book, params, q_ours)
+            if self.paper is not None and elapsed:
+                self.paper.accrue_reward(cid, share * info.daily_rate * elapsed / 86400)
+            self.log.event("quote", market=info.slug, mid=round(book.mid, 4), pos_yes=yes_pos, pos_no=no_pos,
+                           quotes=[f"{q.side} {q.token} {q.size:g}@{q.price:g}" for q in wanted],
+                           cancelled=len(cancel), posted=len(post), ok=sum(1 for p in posted if p),
+                           est_share=round(share, 3), est_reward_day=round(share * info.daily_rate, 2),
+                           mode="paper" if self.paper else ("dry" if self.cfg.dry_run else "live"))
+
+        if self.client is not None and time.time() - self.last_rewards > 3600:
+            self.log_rewards()
+        if self.paper is not None:
+            self.paper.save()
+            rep_ = self.paper.report(self.infos, mids)
+            (self.cfg.state_dir / "paper_report.json").write_text(json.dumps(rep_, indent=2))
+            if time.time() - self.last_rewards > 3600:
+                self.log.event("paper_report", **rep_)
+                self.last_rewards = time.time()
+
+    def log_rewards(self):
+        for day in (dt.date.today() - dt.timedelta(days=1), dt.date.today()):
+            try:
+                r = self.client.get_total_earnings_for_user_for_day(day.isoformat())
+                self.log.event("rewards", date=day.isoformat(), data=r)
+            except Exception as e:
+                self.log.event("rewards_error", error=str(e))
+        self.last_rewards = time.time()
+
+    def run(self):
+        if self.state.stopped:
+            raise SystemExit("Bot is stopped by the stop-loss. Delete state/state.json to start a new test.")
+        self.log.event("start", mode="paper" if self.paper else ("dry" if self.cfg.dry_run else "live"), markets=[m.get("name", m["condition_id"])
+                                                                 for m in self.cfg.markets])
+
+        def _stop(*_):
+            self.running = False
+        signal.signal(signal.SIGINT, _stop)
+        signal.signal(signal.SIGTERM, _stop)
+        try:
+            while self.running:
+                t0 = time.time()
+                try:
+                    self.step()
+                except Exception as e:
+                    self.log.event("step_error", error=repr(e))
+                time.sleep(max(1.0, self.cfg.loop_s - (time.time() - t0)))
+        finally:
+            if self.client is not None:
+                self.client.cancel_all()
+                self.log.event("shutdown", note="cancelled all open orders")
+            if self.paper is not None:
+                self.paper.save()
+
+
+def scan(cfg: config_mod.Config, top: int = 25, budget: float = 50.0):
+    """Rank rewarded markets by estimated $/day for a two-sided quote at min size within `budget`."""
+    rows = []
+    for m in pm.rewards_markets(pages=2)[:400]:
+        rate = sum(float(c.get("rate_per_day") or 0) for c in m.get("rewards_config") or [])
+        if rate < cfg.min_daily_rate:
+            continue
+        try:
+            book = Book.from_raw(pm.order_book(m["tokens"][0]["token_id"]))
+        except Exception:
+            continue
+        if book.mid is None:
+            continue
+        params = RewardParams(float(m["rewards_min_size"]), float(m["rewards_max_spread"]), rate)
+        q = desired_quotes(book, params, 0.01, 0, 0, QuoteSettings(max_market_usd=budget))
+        if len(q) < 2:
+            continue
+        cost = sum(x.price * x.size for x in q)
+        share = estimate_share(book, params, our_q(book, q, params))
+        rows.append((share * rate, cost, share, rate, book.mid, m.get("end_date", "")[:10], m["condition_id"],
+                     m["market_slug"]))
+    rows.sort(reverse=True)
+    print(f"{'est $/day':>9} {'cost':>6} {'share':>6} {'pool':>6} {'mid':>5}  end         slug / condition_id")
+    for r in rows[:top]:
+        print(f"{r[0]:9.2f} {r[1]:6.2f} {r[2]:6.1%} {r[3]:6.0f} {r[4]:5.2f}  {r[5]}  {r[7][:60]}\n{'':49}{r[6]}")
+
+
+def status(cfg: config_mod.Config):
+    bot = Bot(cfg)
+    bot.refresh_infos()
+    print("cash:", bot.cash())
+    pos = bot.positions()
+    for info in bot.infos.values():
+        print(f"\n{info.slug}  pool ${info.daily_rate:.0f}/day  min {info.min_size:g}  max spread {info.max_spread}c")
+        print("  position yes/no:", pos.get(info.yes_token, 0), pos.get(info.no_token, 0))
+        for o in bot.open_orders(info.condition_id):
+            print("  open:", o.get("side"), o.get("price"), o.get("original_size"), "matched", o.get("size_matched"))
+    if bot.client is not None:
+        bot.log_rewards()
+    print("\nstate:", bot.state.data)
+
+
+def main(argv=None):
+    argv = argv or sys.argv[1:]
+    cmd = argv[0] if argv else "run"
+    cfg = config_mod.load()
+    if cmd == "run":
+        Bot(cfg).run()
+    elif cmd == "scan":
+        scan(cfg)
+    elif cmd == "report":
+        path = cfg.state_dir / "paper_report.json"
+        print(path.read_text() if path.exists() else "No paper report yet. Run with MODE=paper first.")
+    elif cmd == "status":
+        status(cfg)
+    elif cmd == "cancel-all":
+        if cfg.dry_run:
+            raise SystemExit("Set DRY_RUN=false (with keys) to cancel real orders.")
+        print(pm.make_client(cfg).cancel_all())
+    else:
+        raise SystemExit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

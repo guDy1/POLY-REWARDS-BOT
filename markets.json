@@ -1,0 +1,13 @@
+{
+  "_note": "Markets the bot may quote. It re-reads each market's reward pool every 5 min and skips any below MIN_DAILY_RATE, closing within MIN_HOURS_TO_END, or not accepting orders. Set enabled to true/false to choose. Find new candidates with: python -m rewards_bot.bot scan",
+  "markets": [
+    {"name": "Next Israeli government formed by Dec 15 (min 50 shares, ~$49)", "enabled": true,
+     "condition_id": "0x3ed1fb66b2f288a9a9c9136f3397ee0e873f41d1738552023c2ed7331bd431dd"},
+    {"name": "Ukraine re-enters Royal Cafe Alex by Mar 31 2027 (min 20, ~$18)", "enabled": true,
+     "condition_id": "0x0194e8eb014d3c9115f5db8e838afb7324000000000000000000000000000000"},
+    {"name": "Binance delists WLFI by Mar 31 2027 (min 20, ~$18) - pool fell to $5/day, auto-skipped for now", "enabled": true,
+     "condition_id": "0x016a8734bda73757cfd17847c04e39eaf5000000000000000000000000000000"},
+    {"name": "Ilhan Omar federally charged by Jun 30 2027 (min 20, ~$18, $200/day pool, wide book)", "enabled": true,
+     "condition_id": "0x2d44ca3a117b23f6c5557b20aca45acdfbb289944e39a79b865f71bbcba42b57"}
+  ]
+}

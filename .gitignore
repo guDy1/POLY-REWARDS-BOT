@@ -228,3 +228,6 @@ __marimo__/
 .env
 *.key
 data/
+
+# bot runtime logs and state
+state/

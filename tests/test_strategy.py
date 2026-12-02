@@ -1,0 +1,88 @@
+from rewards_bot.strategy import (Book, JumpGuard, Quote, QuoteSettings, RewardParams, desired_quotes,
+                                  diff_orders, estimate_share, order_score, our_q)
+
+P = RewardParams(min_size=50, max_spread=4.5, daily_rate=250)
+S = QuoteSettings(max_market_usd=50)
+
+
+def book(bb=0.45, ba=0.47):
+    return Book(bids=[(bb, 500), (bb - 0.01, 300)], asks=[(ba, 400), (ba + 0.01, 200)])
+
+
+def test_two_sided_at_best_levels():
+    q = desired_quotes(book(), P, 0.01, 0, 0, S)
+    assert [(x.token, x.side, x.price, x.size) for x in q] == [("YES", "BUY", 0.45, 50), ("NO", "BUY", 0.53, 50)]
+    assert sum(x.price * x.size for x in q) <= 50
+
+
+def test_quotes_stay_inside_max_spread():
+    # wide book: best bid 10c below mid, outside the 4.5c band -> bid pulled up into the band
+    q = desired_quotes(Book([(0.30, 100)], [(0.50, 100)]), P, 0.01, 0, 0, S)
+    yes_bid = [x for x in q if x.token == "YES"][0].price
+    no_bid = [x for x in q if x.token == "NO"][0].price
+    assert 0.40 - yes_bid < 0.045 and (1 - no_bid) - 0.40 < 0.045
+    assert yes_bid < 0.50 and (1 - no_bid) > 0.30   # never crosses
+
+
+def test_budget_cap_drops_second_side():
+    q = desired_quotes(book(), P, 0.01, 0, 0, QuoteSettings(max_market_usd=30))
+    assert len(q) == 1 and q[0].token == "YES"
+
+
+def test_inventory_is_sold_instead_of_buying_more():
+    q = desired_quotes(book(), P, 0.01, yes_pos=50, no_pos=0, settings=S)
+    assert ("YES", "SELL", 0.47) in [x.key() for x in q]
+    assert ("NO", "BUY", 0.53) not in [x.key() for x in q]
+    q = desired_quotes(book(), P, 0.01, yes_pos=0, no_pos=50, settings=S)
+    assert ("NO", "SELL", 0.55) in [x.key() for x in q]
+
+
+def test_back_ticks():
+    q = desired_quotes(book(), P, 0.01, 0, 0, QuoteSettings(back_ticks=1, max_market_usd=50))
+    assert q[0].price == 0.44 and q[1].price == 0.52
+
+
+def test_jump_guard_pauses_and_resumes():
+    g = JumpGuard(threshold=0.03, window_s=60, cooldown_s=600)
+    assert g.update(0, 0.50)
+    assert g.update(30, 0.52)
+    assert not g.update(40, 0.54)          # 4c move in 40s
+    assert not g.update(300, 0.54)
+    assert g.update(700, 0.54)
+
+
+def test_diff_keeps_matching_orders_and_cancels_rest():
+    toks = {"YES": "y", "NO": "n"}
+    wanted = [Quote("YES", "BUY", 0.45, 50), Quote("NO", "BUY", 0.53, 50)]
+    open_orders = [
+        {"id": "a", "asset_id": "y", "side": "BUY", "price": "0.45", "original_size": "50", "size_matched": "0"},
+        {"id": "b", "asset_id": "n", "side": "BUY", "price": "0.52", "original_size": "50", "size_matched": "0"},
+    ]
+    cancel, post = diff_orders(open_orders, wanted, toks)
+    assert cancel == ["b"] and [p.key() for p in post] == [("NO", "BUY", 0.53)]
+
+
+def test_partially_filled_order_is_replaced():
+    toks = {"YES": "y", "NO": "n"}
+    wanted = [Quote("YES", "BUY", 0.45, 50)]
+    oo = [{"id": "a", "asset_id": "y", "side": "BUY", "price": "0.45", "original_size": "50", "size_matched": "20"}]
+    cancel, post = diff_orders(oo, wanted, toks)
+    assert cancel == ["a"] and len(post) == 1
+
+
+def test_scoring():
+    assert order_score(4.5, 0) == 1 and order_score(4.5, 4.5) == 0
+    b = book()
+    q = desired_quotes(b, P, 0.01, 0, 0, S)
+    ours = our_q(b, q, P)
+    assert ours > 0 and 0 < estimate_share(b, P, ours) < 1
+
+
+def test_expiring_orders_are_renewed():
+    toks = {"YES": "y", "NO": "n"}
+    wanted = [Quote("YES", "BUY", 0.45, 50)]
+    oo = [{"id": "a", "asset_id": "y", "side": "BUY", "price": "0.45", "original_size": "50", "size_matched": "0",
+           "expiration": "1090"}]
+    assert diff_orders(oo, wanted, toks, now=1000, min_life_s=60) == ([], [])
+    cancel, post = diff_orders(oo, wanted, toks, now=1050, min_life_s=60)
+    assert cancel == ["a"] and len(post) == 1
