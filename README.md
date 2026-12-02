@@ -34,7 +34,8 @@ What the bot does every `LOOP_S` seconds, for each enabled market in `markets.js
 
 Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's panel). A window opens with:
 
-- **Start**: runs the bot in the background (no console window). Pick the **Mode** first (paper trading, dry run, or live
+- **Start**: runs the bot in the background (no console window). The first time in a new folder it creates `.venv` and
+  installs the packages by itself (a minute or two). Pick the **Mode** first (paper trading, dry run, or live
   with the keys in `.env`; live asks for confirmation) and how long to **Run for** (until Stop, 1 h, 6 h, 24 h, 3 or 7 days).
 - **Pause / Resume**: pausing cancels every open order and stops quoting, but the bot keeps running and the stop-loss keeps
   watching any positions. Resume quotes again within a second.
