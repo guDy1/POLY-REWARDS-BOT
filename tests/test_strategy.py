@@ -76,3 +76,13 @@ def test_scoring():
     q = desired_quotes(b, P, 0.01, 0, 0, S)
     ours = our_q(b, q, P)
     assert ours > 0 and 0 < estimate_share(b, P, ours) < 1
+
+
+def test_expiring_orders_are_renewed():
+    toks = {"YES": "y", "NO": "n"}
+    wanted = [Quote("YES", "BUY", 0.45, 50)]
+    oo = [{"id": "a", "asset_id": "y", "side": "BUY", "price": "0.45", "original_size": "50", "size_matched": "0",
+           "expiration": "1090"}]
+    assert diff_orders(oo, wanted, toks, now=1000, min_life_s=60) == ([], [])
+    cancel, post = diff_orders(oo, wanted, toks, now=1050, min_life_s=60)
+    assert cancel == ["a"] and len(post) == 1

@@ -146,12 +146,14 @@ class JumpGuard:
         return now >= self.paused_until
 
 
-def diff_orders(open_orders: list[dict], wanted: list[Quote], token_ids: dict[str, str]):
+def diff_orders(open_orders: list[dict], wanted: list[Quote], token_ids: dict[str, str],
+                now: float | None = None, min_life_s: float = 0.0):
     """Return (order_ids_to_cancel, quotes_to_post).
 
     open_orders: CLOB open-order dicts (asset_id, side, price, original_size, size_matched, id).
     An existing order is kept if it matches a wanted quote's token, side and price and still has
-    at least 90% of the wanted size left; everything else is cancelled.
+    at least 90% of the wanted size left and will not expire within `min_life_s`; everything else is
+    cancelled (so expiring GTD orders are renewed before they lapse).
     """
     by_id = {v: k for k, v in token_ids.items()}
     want = {q.key(): q for q in wanted}
@@ -162,7 +164,9 @@ def diff_orders(open_orders: list[dict], wanted: list[Quote], token_ids: dict[st
         k = (tok, str(o.get("side", "")).upper(), round(float(o.get("price", 0)), 4))
         left = float(o.get("original_size", 0)) - float(o.get("size_matched", 0))
         q = want.get(k)
-        if q is not None and k not in keep and left >= 0.9 * q.size - EPS:
+        exp = float(o.get("expiration") or 0)
+        fresh = now is None or exp == 0 or exp - now >= min_life_s
+        if q is not None and k not in keep and left >= 0.9 * q.size - EPS and fresh:
             keep.add(k)
         else:
             cancel.append(o["id"])

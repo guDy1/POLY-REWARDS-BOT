@@ -124,13 +124,17 @@ class Bot:
 
     def post(self, info: pm.MarketInfo, q) -> str | None:
         token_id = info.yes_token if q.token == "YES" else info.no_token
+        ttl = self.cfg.order_ttl_s
+        # Polymarket applies a 60 s security buffer to GTD expirations, so add it on top.
+        expiration = int(time.time() + ttl + 60) if ttl > 0 else 0
         if self.paper is not None:
-            return self.paper.post(info.condition_id, token_id, q.side, q.price, q.size)
+            return self.paper.post(info.condition_id, token_id, q.side, q.price, q.size, expiration)
         if self.client is None:
             return None
         from py_clob_client_v2 import OrderArgs, OrderType
-        order = self.client.create_order(OrderArgs(token_id=token_id, price=q.price, size=q.size, side=q.side))
-        resp = self.client.post_order(order, OrderType.GTC, post_only=True)
+        order = self.client.create_order(OrderArgs(token_id=token_id, price=q.price, size=q.size, side=q.side,
+                                                   expiration=expiration))
+        resp = self.client.post_order(order, OrderType.GTD if expiration else OrderType.GTC, post_only=True)
         if not resp or not resp.get("success", True) or resp.get("errorMsg"):
             self.log.event("post_failed", market=info.slug, quote=q.__dict__, resp=resp)
             return None
@@ -234,7 +238,8 @@ class Bot:
             available -= sum(q.price * q.size for q in wanted if q.side == "BUY")
 
             tokens = {"YES": info.yes_token, "NO": info.no_token}
-            cancel, post = diff_orders(self.open_orders(cid), wanted, tokens)
+            cancel, post = diff_orders(self.open_orders(cid), wanted, tokens, now=time.time(),
+                                       min_life_s=self.cfg.order_ttl_s / 2 + 60)
             self.cancel(cancel)
             posted = [self.post(info, q) for q in post]
             q_ours = our_q(book, wanted, params)

@@ -38,7 +38,10 @@ class PaperBroker:
     def positions(self) -> dict[str, float]:
         return dict(self.s["positions"])
 
-    def open_orders(self, condition_id: str) -> list[dict]:
+    def open_orders(self, condition_id: str, at: float | None = None) -> list[dict]:
+        at = time.time() if at is None else at
+        for oid in [i for i, o in self.s["orders"].items() if 0 < float(o.get("expiration") or 0) <= at]:
+            self.s["orders"].pop(oid)
         return [o for o in self.s["orders"].values() if o["market"] == condition_id]
 
     def cancel(self, ids: list[str]):
@@ -48,11 +51,12 @@ class PaperBroker:
     def cancel_all(self):
         self.s["orders"] = {}
 
-    def post(self, condition_id: str, token_id: str, side: str, price: float, size: float) -> str:
+    def post(self, condition_id: str, token_id: str, side: str, price: float, size: float,
+             expiration: int = 0) -> str:
         oid = uuid.uuid4().hex[:12]
         self.s["orders"][oid] = {"id": oid, "market": condition_id, "asset_id": token_id, "side": side,
                                  "price": str(price), "original_size": str(size), "size_matched": "0",
-                                 "created": time.time()}
+                                 "created": time.time(), "expiration": str(expiration)}
         return oid
 
     def accrue_reward(self, condition_id: str, amount: float):
@@ -76,7 +80,7 @@ class PaperBroker:
             seen.add(key)
             newest = max(newest, t["timestamp"])
             left = float(t["size"])
-            for o in sorted(self.open_orders(cid), key=lambda o: o["created"]):
+            for o in sorted(self.open_orders(cid, at=t["timestamp"]), key=lambda o: o["created"]):
                 if left <= EPS or t["timestamp"] < o["created"]:
                     continue
                 p = float(o["price"])

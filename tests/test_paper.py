@@ -52,3 +52,11 @@ def test_old_trades_ignored(tmp_path):
     b.post("c", "Y", "BUY", 0.45, 20)
     b.match(INFO)
     assert b.positions() == {}
+
+
+def test_expired_order_does_not_fill(tmp_path):
+    now = int(time.time())
+    b = broker(tmp_path, [t("Y", "SELL", 0.30, 50, ts=now + 400)])
+    b.post("c", "Y", "BUY", 0.45, 20, expiration=now + 360)
+    b.match(INFO)
+    assert b.positions() == {} and b.open_orders("c", at=now + 400) == []

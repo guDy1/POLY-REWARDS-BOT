@@ -24,7 +24,10 @@ What the bot does every `LOOP_S` seconds, for each enabled market in `markets.js
 6. **Stop-loss:** marked equity (cash + positions at mid, rewards excluded) is compared with the value at the first live run;
    at `-MAX_LOSS` ($10) it cancels everything, writes `stopped` to `state/state.json` and exits. It won't restart until you delete
    that file.
-7. Cancels all orders on exit (Ctrl+C). Logs every cycle to `state/events.jsonl`, equity to `state/equity.csv`, and daily
+7. **Self-expiring orders:** every order is GTD and expires about 5 min after posting (`ORDER_TTL_S`) unless the bot renews
+   it, so a crashed bot or a sleeping PC can't leave stale orders on the book. (The paper run on Dec 2 lost $6.50 when an order
+   stayed up while the bot was down and the Omar market fell from 0.62 to 0.235.)
+8. Cancels all orders on exit (Ctrl+C). Logs every cycle to `state/events.jsonl`, equity to `state/equity.csv`, and daily
    reward earnings once an hour.
 
 ### Setup
