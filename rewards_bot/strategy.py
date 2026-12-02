@@ -1,0 +1,202 @@
+"""Pure quoting logic for the liquidity-rewards bot. No network calls here, so it is easy to test.
+
+All prices are in "Yes terms" unless noted. Polymarket's Yes and No books are mirrors:
+a No bid at q is the same as a Yes ask at 1 - q.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+EPS = 1e-9
+
+
+@dataclass
+class Book:
+    bids: list[tuple[float, float]]  # (price, size), best first
+    asks: list[tuple[float, float]]  # (price, size), best first
+
+    @classmethod
+    def from_raw(cls, raw: dict) -> "Book":
+        bids = sorted(((float(b["price"]), float(b["size"])) for b in raw.get("bids", [])), reverse=True)
+        asks = sorted((float(a["price"]), float(a["size"])) for a in raw.get("asks", []))
+        return cls(bids=bids, asks=asks)
+
+    @property
+    def best_bid(self) -> float | None:
+        return self.bids[0][0] if self.bids else None
+
+    @property
+    def best_ask(self) -> float | None:
+        return self.asks[0][0] if self.asks else None
+
+    @property
+    def mid(self) -> float | None:
+        if self.best_bid is None or self.best_ask is None:
+            return None
+        return (self.best_bid + self.best_ask) / 2
+
+
+@dataclass
+class RewardParams:
+    min_size: float        # shares per order needed to score
+    max_spread: float      # cents from mid
+    daily_rate: float      # $ per day for the whole market
+
+
+@dataclass
+class Quote:
+    token: str             # "YES" or "NO"
+    side: str              # "BUY" or "SELL"
+    price: float           # price of that token
+    size: float            # shares
+
+    def key(self) -> tuple:
+        return (self.token, self.side, round(self.price, 4))
+
+
+@dataclass
+class QuoteSettings:
+    back_ticks: int = 0          # 0 = join the best bid, 1 = one tick behind (fewer fills, lower score)
+    size_mult: float = 1.0       # order size = min_size * size_mult
+    max_market_usd: float = 50.0  # cap on cash committed to buy orders in one market
+
+
+def floor_tick(p: float, tick: float) -> float:
+    return round(math.floor(p / tick + EPS) * tick, 6)
+
+
+def ceil_tick(p: float, tick: float) -> float:
+    return round(math.ceil(p / tick - EPS) * tick, 6)
+
+
+def order_score(max_spread_c: float, spread_c: float) -> float:
+    """Polymarket's per-order score S = ((v - s) / v)^2, zero outside the max spread."""
+    if spread_c >= max_spread_c:
+        return 0.0
+    return ((max_spread_c - spread_c) / max_spread_c) ** 2
+
+
+def desired_quotes(book: Book, params: RewardParams, tick: float, yes_pos: float, no_pos: float,
+                   settings: QuoteSettings, min_order: float = 5.0) -> list[Quote]:
+    """Two-sided quotes at the scoring minimum size.
+
+    Bid side (Yes terms): BUY Yes at the best bid, or SELL No inventory there.
+    Ask side (Yes terms): BUY No at 1 - best ask, or SELL Yes inventory at the best ask.
+    Held inventory is quoted on the side that reduces it, so a fill does not need more cash.
+    """
+    mid = book.mid
+    if mid is None:
+        return []
+    v = params.max_spread / 100.0
+    size = max(math.ceil(params.min_size * settings.size_mult), math.ceil(min_order))
+
+    # Yes-terms bid price: join best bid (minus back_ticks), but stay inside the scoring band and below the ask.
+    bid = floor_tick(book.best_bid - settings.back_ticks * tick, tick)
+    lo_band = ceil_tick(mid - v + tick / 2, tick)          # strictly inside max spread
+    bid = max(bid, lo_band)
+    bid = min(bid, floor_tick(book.best_ask - tick, tick))
+    # Yes-terms ask price, symmetric.
+    ask = ceil_tick(book.best_ask + settings.back_ticks * tick, tick)
+    hi_band = floor_tick(mid + v - tick / 2, tick)
+    ask = min(ask, hi_band)
+    ask = max(ask, ceil_tick(book.best_bid + tick, tick))
+
+    quotes: list[Quote] = []
+    budget = settings.max_market_usd
+
+    # Bid side.
+    if no_pos >= min_order:
+        # SELL No at 1 - bid (equivalent to a Yes bid). Uses inventory, no cash.
+        quotes.append(Quote("NO", "SELL", round(1 - bid, 6), math.floor(no_pos * 100) / 100))
+    elif 0 < bid < 1:
+        cost = size * bid
+        if cost <= budget + EPS:
+            quotes.append(Quote("YES", "BUY", bid, size))
+            budget -= cost
+
+    # Ask side.
+    if yes_pos >= min_order:
+        quotes.append(Quote("YES", "SELL", ask, math.floor(yes_pos * 100) / 100))
+    elif 0 < ask < 1:
+        no_price = round(1 - ask, 6)
+        cost = size * no_price
+        if cost <= budget + EPS:
+            quotes.append(Quote("NO", "BUY", no_price, size))
+            budget -= cost
+    return quotes
+
+
+@dataclass
+class JumpGuard:
+    """Pull quotes when the mid moves more than `threshold` within `window_s`, then wait `cooldown_s`."""
+    threshold: float = 0.03
+    window_s: float = 60.0
+    cooldown_s: float = 600.0
+    history: list[tuple[float, float]] = field(default_factory=list)
+    paused_until: float = 0.0
+
+    def update(self, now: float, mid: float) -> bool:
+        """Record a mid. Returns True if quoting is allowed."""
+        self.history.append((now, mid))
+        self.history = [(t, m) for t, m in self.history if now - t <= self.window_s]
+        if max(m for _, m in self.history) - min(m for _, m in self.history) > self.threshold + EPS:
+            self.paused_until = now + self.cooldown_s
+            self.history = [(now, mid)]
+        return now >= self.paused_until
+
+
+def diff_orders(open_orders: list[dict], wanted: list[Quote], token_ids: dict[str, str]):
+    """Return (order_ids_to_cancel, quotes_to_post).
+
+    open_orders: CLOB open-order dicts (asset_id, side, price, original_size, size_matched, id).
+    An existing order is kept if it matches a wanted quote's token, side and price and still has
+    at least 90% of the wanted size left; everything else is cancelled.
+    """
+    by_id = {v: k for k, v in token_ids.items()}
+    want = {q.key(): q for q in wanted}
+    keep: set = set()
+    cancel: list[str] = []
+    for o in open_orders:
+        tok = by_id.get(o.get("asset_id"))
+        k = (tok, str(o.get("side", "")).upper(), round(float(o.get("price", 0)), 4))
+        left = float(o.get("original_size", 0)) - float(o.get("size_matched", 0))
+        q = want.get(k)
+        if q is not None and k not in keep and left >= 0.9 * q.size - EPS:
+            keep.add(k)
+        else:
+            cancel.append(o["id"])
+    post = [q for k, q in want.items() if k not in keep]
+    return cancel, post
+
+
+def estimate_share(book: Book, params: RewardParams, our_q: float) -> float:
+    """Rough share of the market's reward pool for our quotes (others estimated from aggregated levels)."""
+    mid = book.mid
+    if mid is None:
+        return 0.0
+    v = params.max_spread
+    q1 = sum(order_score(v, (mid - p) * 100) * s for p, s in book.bids if s >= params.min_size)
+    q2 = sum(order_score(v, (p - mid) * 100) * s for p, s in book.asks if s >= params.min_size)
+    others = max(min(q1, q2), max(q1, q2) / 3) if 0.10 <= mid <= 0.90 else min(q1, q2)
+    return our_q / (our_q + others) if our_q + others > 0 else 0.0
+
+
+def our_q(book: Book, quotes: list[Quote], params: RewardParams) -> float:
+    """Our Q_min for a set of quotes (two-sided score, or one-sided / 3 when mid is in [0.10, 0.90])."""
+    mid = book.mid
+    if mid is None:
+        return 0.0
+    q_bid = q_ask = 0.0
+    for q in quotes:
+        yes_px = q.price if q.token == "YES" else 1 - q.price
+        is_bid = (q.token == "YES") == (q.side == "BUY")
+        spread_c = abs(mid - yes_px) * 100
+        s = order_score(params.max_spread, spread_c) * (q.size if q.size >= params.min_size else 0)
+        if is_bid:
+            q_bid += s
+        else:
+            q_ask += s
+    if 0.10 <= mid <= 0.90:
+        return max(min(q_bid, q_ask), max(q_bid, q_ask) / 3)
+    return min(q_bid, q_ask)

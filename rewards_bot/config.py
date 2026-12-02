@@ -1,0 +1,77 @@
+"""Settings from .env and markets.json."""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+try:
+    from dotenv import load_dotenv
+except ImportError:  # optional
+    load_dotenv = None
+
+
+def _f(name: str, default: float) -> float:
+    v = os.getenv(name)
+    return float(v) if v not in (None, "") else default
+
+
+@dataclass
+class Config:
+    dry_run: bool = True
+    private_key: str = ""
+    funder: str = ""                # Polymarket proxy wallet address (shown in your profile)
+    signature_type: int = 1         # 0 = EOA, 1 = email/Magic proxy, 2 = browser-wallet proxy
+    api_key: str = ""
+    api_secret: str = ""
+    api_passphrase: str = ""
+
+    bankroll: float = 100.0         # total $ this bot may use
+    reserve: float = 15.0           # $ never committed to orders
+    max_loss: float = 10.0          # stop everything when equity falls this far below the start
+    max_market_usd: float = 50.0    # cap on buy orders per market
+    back_ticks: int = 0
+    size_mult: float = 1.0
+    min_daily_rate: float = 10.0    # skip a market whose reward pool falls below this
+    min_hours_to_end: float = 48.0  # stop quoting this long before a market's end date
+    jump_threshold: float = 0.03
+    jump_window_s: float = 60.0
+    jump_cooldown_s: float = 600.0
+    loop_s: float = 20.0
+
+    markets: list[dict] = field(default_factory=list)
+    state_dir: Path = Path("state")
+
+
+def load(markets_path: str = "markets.json") -> Config:
+    if load_dotenv:
+        load_dotenv()
+    c = Config(
+        dry_run=os.getenv("DRY_RUN", "true").lower() != "false",
+        private_key=os.getenv("PRIVATE_KEY", ""),
+        funder=os.getenv("FUNDER_ADDRESS", ""),
+        signature_type=int(os.getenv("SIGNATURE_TYPE", "1")),
+        api_key=os.getenv("CLOB_API_KEY", ""),
+        api_secret=os.getenv("CLOB_SECRET", ""),
+        api_passphrase=os.getenv("CLOB_PASSPHRASE", ""),
+        bankroll=_f("BANKROLL", 100.0),
+        reserve=_f("RESERVE", 15.0),
+        max_loss=_f("MAX_LOSS", 10.0),
+        max_market_usd=_f("MAX_MARKET_USD", 50.0),
+        back_ticks=int(_f("BACK_TICKS", 0)),
+        size_mult=_f("SIZE_MULT", 1.0),
+        min_daily_rate=_f("MIN_DAILY_RATE", 10.0),
+        min_hours_to_end=_f("MIN_HOURS_TO_END", 48.0),
+        jump_threshold=_f("JUMP_THRESHOLD", 0.03),
+        jump_window_s=_f("JUMP_WINDOW_S", 60.0),
+        jump_cooldown_s=_f("JUMP_COOLDOWN_S", 600.0),
+        loop_s=_f("LOOP_S", 20.0),
+        state_dir=Path(os.getenv("STATE_DIR", "state")),
+    )
+    c.markets = [m for m in json.loads(Path(markets_path).read_text())["markets"] if m.get("enabled", True)]
+    if not c.dry_run:
+        missing = [n for n, v in (("PRIVATE_KEY", c.private_key), ("FUNDER_ADDRESS", c.funder)) if not v]
+        if missing:
+            raise SystemExit(f"Live mode needs {', '.join(missing)} in .env")
+    return c
