@@ -370,7 +370,8 @@ def describe(rec):
 class Panel:
     COLORS = {"running": "#1e8e3e", "paused": "#d97706", "starting": "#1a73e8",
               "stopping": "#1a73e8", "stopped": "#5f6368", "crashed": "#c5221f",
-              "external": "#1e8e3e", "stale": "#c5221f", "stop_loss": "#c5221f"}
+              "external": "#1e8e3e", "stale": "#c5221f", "stop_loss": "#c5221f",
+              "setup": "#1a73e8"}
     GREEN, RED, GREY = "#1e8e3e", "#c5221f", "#5f6368"
 
     def __init__(self, root):
@@ -384,6 +385,7 @@ class Panel:
         self.records = deque(maxlen=MAX_ROWS * 4)
         self.mode = "stopped"
         self.fills_shown = 0
+        self.setting_up = False
 
         root.title("Polymarket Rewards Bot - Control Panel")
         root.geometry("1200x760")
@@ -535,6 +537,8 @@ class Panel:
 
     def compute_mode(self):
         self.status = read_json(STATUS_FILE)
+        if self.setting_up:
+            return "setup"
         if self.managed_alive():
             if self.stop_requested_at:
                 return "stopping"
@@ -597,6 +601,7 @@ class Panel:
             "running": f"●  RUNNING{tag} - quoting {nquoting} market{'s' * (nquoting != 1)}",
             "paused": f"❚❚  PAUSED{tag} - orders pulled, positions still watched",
             "starting": f"●  STARTING{tag} - loading markets...",
+            "setup": "●  SETTING UP - installing packages...",
             "stopping": "■  STOPPING...",
             "stopped": "■  STOPPED",
             "crashed": "✖  STOPPED WITH AN ERROR",
@@ -623,6 +628,9 @@ class Panel:
             detail = "   ·   ".join(parts)
         elif mode == "starting":
             detail = "Fetching the reward markets from Polymarket..."
+        elif mode == "setup":
+            detail = ("First start in this folder: creating .venv and installing the bot's packages. "
+                      "This takes a minute or two; the bot starts by itself afterwards.")
         elif mode == "external":
             pids = ", ".join(str(p) for p, _ in self.external)
             act = f"last activity {human_duration(time.time() - last_act)} ago" if last_act \
@@ -846,6 +854,57 @@ class Panel:
         os.makedirs(STATE_DIR, exist_ok=True)
         remove(PAUSE_FILE)
         remove(STOP_FILE)
+        self.setting_up = True
+        self.tick_now()
+
+        def work():
+            err = self.ensure_packages(short == "live")
+            self.root.after(0, lambda: self._after_setup(err, mode_env, dry, short))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def ensure_packages(self, live):
+        """Create .venv and install requirements.txt if needed. Returns an error text or None."""
+        venv_py = os.path.join(BASE_DIR, ".venv", "Scripts" if WINDOWS else "bin",
+                               "python.exe" if WINDOWS else "python")
+        mods = "import requests, dotenv" + (", py_clob_client_v2" if live else "")
+        try:
+            with open(LOG_FILE, "a", encoding="utf-8") as log:
+                def run(args, timeout):
+                    return subprocess.run(args, cwd=BASE_DIR, stdout=log, stderr=subprocess.STDOUT,
+                                          stdin=subprocess.DEVNULL, timeout=timeout,
+                                          creationflags=NO_WINDOW).returncode
+                if not os.path.exists(venv_py):
+                    base = sys.executable
+                    if WINDOWS and os.path.basename(base).lower() == "pythonw.exe":
+                        cand = os.path.join(os.path.dirname(base), "python.exe")
+                        base = cand if os.path.exists(cand) else base
+                    log.write(f"\n===== creating .venv with {base} =====\n")
+                    log.flush()
+                    if run([base, "-m", "venv", os.path.join(BASE_DIR, ".venv")], 300) != 0 \
+                            or not os.path.exists(venv_py):
+                        return "Could not create the .venv folder (see Open log)."
+                if run([venv_py, "-c", mods], 60) == 0:
+                    return None
+                log.write("\n===== installing packages from requirements.txt =====\n")
+                log.flush()
+                if run([venv_py, "-m", "pip", "install", "-r", "requirements.txt"], 1200) != 0:
+                    return "Installing the packages failed (see Open log)."
+                if run([venv_py, "-c", mods], 60) != 0:
+                    return "Packages installed, but the bot still can't import them (see Open log)."
+        except (OSError, subprocess.SubprocessError) as e:
+            return f"Setup failed: {e!r}"
+        return None
+
+    def _after_setup(self, err, mode_env, dry, short):
+        self.setting_up = False
+        if err:
+            messagebox.showerror("Could not prepare the bot", err)
+            self.tick_now()
+            return
+        self.launch(mode_env, dry, short)
+
+    def launch(self, mode_env, dry, short):
         try:
             if os.path.getsize(LOG_FILE) > LOG_ROTATE_BYTES:
                 os.replace(LOG_FILE, LOG_FILE.replace(".log", ".previous.log"))
