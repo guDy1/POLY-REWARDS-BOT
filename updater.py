@@ -5,7 +5,7 @@ Updater -- brings this folder up to date with the latest code on GitHub (main br
 Double-click "Update.bat", press "Update…" in the control panel, or run:  python updater.py
 
 What it does:
-  1. Downloads the latest main branch of the repo (guDy1/POLY-COPY by default).
+  1. Downloads the latest main branch of the repo (guDy1/POLY-REWARDS-BOT by default).
        * with git, if git is installed (the first time, Git for Windows opens a GitHub sign-in
          window because the repo is private), otherwise
        * as a zip from the GitHub API, using GITHUB_TOKEN from .env (a fine-grained token with
@@ -38,7 +38,7 @@ from datetime import datetime
 FROZEN = bool(getattr(sys, "frozen", False))          # running as PolyRewardsBot.exe
 BASE_DIR = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))
 EXE_NAME = "PolyRewardsBot.exe"
-DEFAULT_REPO = "guDy1/POLY-COPY"
+DEFAULT_REPO = "guDy1/POLY-REWARDS-BOT"
 BRANCH = "main"                                   # override with UPDATE_BRANCH in .env
 VERSION_FILE = os.path.join(BASE_DIR, ".installed_version")
 BACKUP_DIR = os.path.join(BASE_DIR, "update_backup")
@@ -137,7 +137,7 @@ def fetch_with_git(repo, dest, log):
 
 
 def _get(url, token, accept):
-    req = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "poly-copy-updater",
+    req = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "poly-rewards-bot-updater",
                                                "X-GitHub-Api-Version": "2022-11-28",
                                                **({"Authorization": f"Bearer {token}"}
                                                   if token else {})})
@@ -311,7 +311,7 @@ def download_exe(info, log=print):
     """Download the new exe next to the running one. Returns its path."""
     dest = os.path.join(BASE_DIR, EXE_NAME + ".new")
     req = urllib.request.Request(info["asset_url"], headers={
-        "Accept": "application/octet-stream", "User-Agent": "poly-copy-updater",
+        "Accept": "application/octet-stream", "User-Agent": "poly-rewards-bot-updater",
         "Authorization": f"Bearer {info['token']}"})
     opener = urllib.request.build_opener(_StripAuthOnRedirect)
     log("Downloading the new PolyRewardsBot.exe...")
