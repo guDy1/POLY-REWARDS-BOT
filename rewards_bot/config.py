@@ -41,6 +41,7 @@ class Config:
     jump_cooldown_s: float = 600.0
     loop_s: float = 20.0
     order_ttl_s: float = 300.0      # GTD orders expire on their own this long after posting (0 = GTC)
+    run_for_s: float = 0.0          # stop by itself after this many seconds (0 = run until stopped)
 
     markets: list[dict] = field(default_factory=list)
     state_dir: Path = Path("state")
@@ -71,6 +72,7 @@ def load(markets_path: str = "markets.json") -> Config:
         jump_cooldown_s=_f("JUMP_COOLDOWN_S", 600.0),
         loop_s=_f("LOOP_S", 20.0),
         order_ttl_s=_f("ORDER_TTL_S", 300.0),
+        run_for_s=_f("RUN_FOR_S", 0.0),
         state_dir=Path(os.getenv("STATE_DIR", "state")),
     )
     c.markets = [m for m in json.loads(Path(markets_path).read_text())["markets"] if m.get("enabled", True)]
