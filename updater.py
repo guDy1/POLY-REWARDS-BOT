@@ -38,7 +38,6 @@ from datetime import datetime
 FROZEN = bool(getattr(sys, "frozen", False))          # running as PolyRewardsBot.exe
 BASE_DIR = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))
 EXE_NAME = "PolyRewardsBot.exe"
-RELEASE_TAG = "exe-latest"                            # published by .github/workflows/build-exe.yml
 DEFAULT_REPO = "guDy1/POLY-COPY"
 BRANCH = "main"                                   # override with UPDATE_BRANCH in .env
 VERSION_FILE = os.path.join(BASE_DIR, ".installed_version")
@@ -236,29 +235,38 @@ def github_token():
 
 
 def running_version():
-    """The commit this exe was built from (written into the bundle by the build)."""
+    """This exe's version number ("1.3"), written into the bundle by the build ("" from source)."""
     try:
         with open(os.path.join(getattr(sys, "_MEIPASS", BASE_DIR), "build_version.txt"),
                   encoding="utf-8") as f:
-            return f.read().strip()
+            return f.readline().strip()
     except OSError:
         return ""
 
 
+def version_key(v):
+    """"1.10" > "1.9": compare versions as numbers. Unknown versions sort first."""
+    try:
+        return tuple(int(x) for x in str(v).lstrip("v").split("."))
+    except ValueError:
+        return (-1,)
+
+
 def latest_exe_release():
-    """{"sha", "asset_url", "size", "published"} of the newest built exe on GitHub."""
+    """{"version", "sha", "asset_url", "size", "published"} of the newest exe release on GitHub."""
     token = github_token()
     if not token:
         raise UpdateError("No GitHub login found. Install Git for Windows (git-scm.com) and sign in "
                           "when it asks, or put GITHUB_TOKEN=... in .env next to the exe.")
     repo = setting("UPDATE_REPO", DEFAULT_REPO)
-    rel = json.loads(_get(f"https://api.github.com/repos/{repo}/releases/tags/{RELEASE_TAG}",
+    rel = json.loads(_get(f"https://api.github.com/repos/{repo}/releases/latest",
                           token, "application/vnd.github+json"))
     asset = next((a for a in rel.get("assets", []) if a.get("name") == EXE_NAME), None)
     if asset is None:
         raise UpdateError("The latest release has no PolyRewardsBot.exe yet (is the build still "
                           "running? see the Actions tab on GitHub).")
-    return {"sha": (rel.get("target_commitish") or "").strip(), "asset_url": asset["url"],
+    return {"version": (rel.get("tag_name") or "").lstrip("v"),
+            "sha": (rel.get("target_commitish") or "").strip(), "asset_url": asset["url"],
             "size": asset.get("size", 0), "published": rel.get("published_at", ""),
             "token": token}
 

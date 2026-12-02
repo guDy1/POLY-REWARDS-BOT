@@ -421,7 +421,14 @@ class Panel:
         self.fills_shown = 0
         self.setting_up = False
 
-        root.title("Polymarket Rewards Bot - Control Panel")
+        ver = ""
+        if FROZEN:
+            try:
+                import updater
+                ver = updater.running_version()
+            except Exception:
+                pass
+        root.title("Polymarket Rewards Bot - Control Panel" + (f"  v{ver}" if ver else ""))
         root.geometry("1200x760")
         root.minsize(900, 560)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -1144,16 +1151,15 @@ class Panel:
                 messagebox.showerror("Update failed", str(err))
                 return done()
             mine = updater.running_version()
-            if info["sha"] and info["sha"] == mine:
-                messagebox.showinfo("Up to date", f"You already have the latest version "
-                                                  f"({mine[:7]}).")
+            if mine and updater.version_key(info["version"]) <= updater.version_key(mine):
+                messagebox.showinfo("Up to date", f"You have the latest version (v{mine}).")
                 return done()
             note = ("\n\nThe bot is running and keeps running on the current version until its "
                     "next start.") if running else ""
             if not messagebox.askyesno(
                     "Update available",
-                    f"A new version is available ({info['sha'][:7] or '?'}, you have "
-                    f"{mine[:7] or 'an older build'}).\n\nDownload it and reopen the panel? "
+                    f"Version {info['version'] or '?'} is available (you have "
+                    f"{'v' + mine if mine else 'an older build'}).\n\nDownload it and reopen the panel? "
                     f".env, state\\ and logs are not touched.{note}"):
                 return done()
             self.update_btn.config(text="Downloading…")

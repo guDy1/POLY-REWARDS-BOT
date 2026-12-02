@@ -5,7 +5,7 @@
     python build_exe.py
 
 The GitHub workflow .github/workflows/build-exe.yml runs this on every push to main and publishes
-the exe as the "exe-latest" release, which the panel's Update button downloads.
+the exe as a numbered release (v1.0, v1.1, ...), which the panel's Update button downloads.
 """
 import os
 import subprocess
@@ -18,8 +18,9 @@ def main():
     os.chdir(HERE)
     sha = os.environ.get("GITHUB_SHA") or subprocess.run(
         ["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    version = os.environ.get("APP_VERSION", "dev")       # set by the workflow: 1.0, 1.1, ...
     with open("build_version.txt", "w", encoding="utf-8") as f:
-        f.write(sha)
+        f.write(f"{version}\n{sha}\n")
     sep = os.pathsep
     args = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile",
             "--windowed", "--name", "PolyRewardsBot",

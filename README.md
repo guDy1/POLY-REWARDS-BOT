@@ -33,7 +33,8 @@ What the bot does every `LOOP_S` seconds, for each enabled market in `markets.js
 ### One-file app: PolyRewardsBot.exe (easiest)
 
 Every push to `main` builds **`PolyRewardsBot.exe`** (the control panel and the bot in one file, no Python needed) and publishes it
-as the [`exe-latest` release](../../releases/tag/exe-latest). Put it in a folder of its own and double-click it. It keeps
+as a numbered [release](../../releases/latest): v1.0 first, then v1.1, v1.2, and so on (the version shows in the panel's
+title bar). Put it in a folder of its own and double-click it. It keeps
 `state\`, `state_console.log`, `markets.json` (created on first start) and an optional `.env` next to the exe.
 
 **Update…** in the panel downloads the newest build and reopens the panel; a running bot keeps going on the old version

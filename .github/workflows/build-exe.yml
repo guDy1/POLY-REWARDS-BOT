@@ -1,7 +1,8 @@
 name: Build exe
 
 # Builds PolyRewardsBot.exe (control panel + bot in one file) on every push to main and
-# publishes it as the "exe-latest" release. The panel's Update button downloads it from there.
+# publishes it as a numbered release: v1.0 first, then v1.1, v1.2, ... The panel's Update
+# button downloads the latest one.
 on:
   push:
     branches: [main]
@@ -30,6 +31,16 @@ jobs:
       - name: Tests
         run: python -m pytest -q
 
+      - name: Pick the version number
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last=$(gh release list --limit 200 --json tagName \
+            --jq '[.[].tagName | select(test("^v1\\.[0-9]+$")) | sub("^v1\\."; "") | tonumber] | max // -1')
+          echo "APP_VERSION=1.$((last + 1))" >> "$GITHUB_ENV"
+          echo "Building version 1.$((last + 1))"
+
       - name: Build
         run: python build_exe.py
 
@@ -47,8 +58,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete exe-latest --yes --cleanup-tag || true
-          gh release create exe-latest dist/PolyRewardsBot.exe \
-            --target "$GITHUB_SHA" \
-            --title "PolyRewardsBot.exe (latest main)" \
-            --notes "Built automatically from ${GITHUB_SHA}. Download PolyRewardsBot.exe, put it in a folder of its own and double-click it. The Update button in the panel fetches newer builds."
+          gh release delete exe-latest --yes --cleanup-tag 2>/dev/null || true   # old naming
+          gh release create "v${APP_VERSION}" dist/PolyRewardsBot.exe \
+            --target "$GITHUB_SHA" --latest \
+            --title "PolyRewardsBot v${APP_VERSION}" \
+            --notes "Version ${APP_VERSION}, built automatically from ${GITHUB_SHA}. Download PolyRewardsBot.exe, put it in a folder of its own and double-click it. The Update button in the panel fetches newer versions."
