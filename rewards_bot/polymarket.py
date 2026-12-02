@@ -8,6 +8,7 @@ import requests
 
 CLOB = "https://clob.polymarket.com"
 DATA = "https://data-api.polymarket.com"
+GEOBLOCK = "https://polymarket.com/api/geoblock"   # Polymarket's own "can this location trade?" check
 CHAIN_ID = 137
 
 _session = requests.Session()
@@ -63,6 +64,17 @@ def market_info(condition_id: str) -> MarketInfo:
         accepting_orders=bool(m.get("accepting_orders")) and not m.get("closed"),
         end_date_iso=m.get("end_date_iso"),
     )
+
+
+def geoblock() -> dict:
+    """Polymarket's location check: {"blocked": bool, "country": "BR", "region": ..., "ip": ...}.
+    Orders from a blocked location are rejected by Polymarket, so live mode refuses to start there."""
+    r = _session.get(GEOBLOCK, timeout=15)
+    r.raise_for_status()
+    d = r.json()
+    if not isinstance(d, dict) or not isinstance(d.get("blocked"), bool):
+        raise RuntimeError(f"unexpected answer from {GEOBLOCK}")
+    return d
 
 
 def order_book(token_id: str) -> dict:

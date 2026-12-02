@@ -19,14 +19,14 @@ def test_bot_key():
 
 def test_each_profile_owns_only_its_bot(monkeypatch):
     monkeypatch.setattr(cp, "FROZEN", True)
-    main, big = cp.PROFILES
+    main, big = cp.PROFILES[:2]
     assert main.owns(exe("--run-bot")) and not big.owns(exe("--run-bot"))
     assert big.owns(exe("--run-bot", "--bot", "500")) and not main.owns(exe("--run-bot", "--bot", "500"))
 
 
 def test_bots_from_other_folders_are_ignored(monkeypatch):
     monkeypatch.setattr(cp, "FROZEN", True)
-    main, big = cp.PROFILES
+    main, big = cp.PROFILES[:2]
     # the pre-1.4 paper-500 folder had its own copy of the exe
     other = '"' + os.path.join(cp.BASE_DIR, "paper-500", "PolyRewardsBot.exe") + '" --run-bot'
     assert not main.owns(other) and not big.owns(other)
@@ -45,10 +45,18 @@ def test_source_panel_owns_its_venv(monkeypatch):
 
 def test_500_settings(monkeypatch):
     monkeypatch.setattr(cp, "read_env", lambda: {"BOT500_MAX_MARKETS": "15", "BANKROLL": "100"})
-    main, big = cp.PROFILES
+    main, big = cp.PROFILES[:2]
     env = big.settings()
     assert env["BANKROLL"] == "500" and env["MAX_LOSS"] == "50" and env["MAX_MARKETS"] == "15"
     assert env["STATE_DIR"] == big.state_dir != main.state_dir
     assert main.settings() == {}
     assert big.setting("BANKROLL", 100) == 500 and main.setting("BANKROLL", 1) == 100
     assert "Live (REAL MONEY)" not in big.modes
+
+
+def test_only_the_40_tab_trades_live():
+    live = [p.key for p in cp.PROFILES if "Live (REAL MONEY)" in p.modes]
+    assert live == ["40"]
+    p40 = cp.profile_by_key("40")
+    env = p40.settings()
+    assert env["BANKROLL"] == "40" and env["MAX_LOSS"] == "4" and env["STATE_DIR"] == p40.state_dir
