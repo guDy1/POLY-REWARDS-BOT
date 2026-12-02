@@ -1209,6 +1209,11 @@ class Panel:
             self.root.after(0, lambda: ask(*res))
 
         def ask(info, err):
+            if isinstance(err, updater.AuthError):
+                if self.ask_token(updater):
+                    threading.Thread(target=check, daemon=True).start()
+                    return
+                return done()
             if err is not None:
                 messagebox.showerror("Update failed", str(err))
                 return done()
@@ -1244,6 +1249,53 @@ class Panel:
             self.root.destroy()
 
         threading.Thread(target=check, daemon=True).start()
+
+    def ask_token(self, updater):
+        """One-time setup: ask for a read-only GitHub token and save it to .env. True if saved."""
+        import webbrowser
+        win = tk.Toplevel(self.root)
+        win.title("Connect the updater to GitHub")
+        win.transient(self.root)
+        win.resizable(False, False)
+        frm = ttk.Frame(win, padding=16)
+        frm.pack(fill="both", expand=True)
+        steps = (
+            "The bot's code is in a private GitHub repo, so Update needs a read-only key (a\n"
+            "\"token\") once. It is saved in .env next to the exe and only used for updates.\n\n"
+            "1.  Click \"Open GitHub token page\" and sign in if GitHub asks.\n"
+            "2.  Repository access: choose \"Only select repositories\" and pick POLY-COPY.\n"
+            "3.  Permissions > Repository permissions > Contents: Read-only\n"
+            "     (it may already be set).\n"
+            "4.  Click \"Generate token\", copy it (starts with github_pat_) and paste it below.")
+        ttk.Label(frm, text=steps, justify="left").pack(anchor="w")
+        ttk.Button(frm, text="Open GitHub token page",
+                   command=lambda: webbrowser.open(updater.TOKEN_PAGE)).pack(anchor="w", pady=(10, 10))
+        var = tk.StringVar()
+        entry = ttk.Entry(frm, textvariable=var, show="•", width=60)
+        entry.pack(fill="x")
+        entry.focus_set()
+        result = {"ok": False}
+
+        def save():
+            tok = var.get().strip()
+            if not tok:
+                return
+            try:
+                updater.save_token(tok)
+            except OSError as e:
+                messagebox.showerror("Could not save the token", repr(e), parent=win)
+                return
+            result["ok"] = True
+            win.destroy()
+
+        row = ttk.Frame(frm)
+        row.pack(fill="x", pady=(12, 0))
+        ttk.Button(row, text="Save and update", command=save).pack(side="right")
+        ttk.Button(row, text="Cancel", command=win.destroy).pack(side="right", padx=(0, 8))
+        entry.bind("<Return>", lambda _e: save())
+        win.grab_set()
+        self.root.wait_window(win)
+        return result["ok"]
 
     def reopen(self):
         exe = sys.executable
