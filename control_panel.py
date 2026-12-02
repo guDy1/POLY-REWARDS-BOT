@@ -1438,7 +1438,7 @@ class App:
             "The bot's code is in a private GitHub repo, so Update needs a read-only key (a\n"
             "\"token\") once. It is saved in .env next to the exe and only used for updates.\n\n"
             "1.  Click \"Open GitHub token page\" and sign in if GitHub asks.\n"
-            "2.  Repository access: choose \"Only select repositories\" and pick POLY-COPY.\n"
+            "2.  Repository access: choose \"Only select repositories\" and pick POLY-REWARDS-BOT.\n"
             "3.  Permissions > Repository permissions > Contents: Read-only\n"
             "     (it may already be set).\n"
             "4.  Click \"Generate token\", copy it (starts with github_pat_) and paste it below.")

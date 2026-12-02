@@ -1,4 +1,4 @@
-# poly-copy
+# POLY-REWARDS-BOT
 
 Polymarket trading bots and research.
 
