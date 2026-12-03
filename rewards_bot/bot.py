@@ -823,6 +823,7 @@ class Bot:
                            quotes=[f"{q.side} {q.token} {q.size:g}@{q.price:g}" for q in wanted],
                            cancelled=len(cancel), posted=len(post), ok=sum(1 for p in posted if p),
                            est_share=round(share, 3), est_reward_day=round(share * info.daily_rate, 2),
+                           min_size=info.min_size,
                            **({"on_book": on_book} if on_book is not None else {}),
                            mode="paper" if self.paper else ("dry" if self.cfg.dry_run else "live"))
 
@@ -941,7 +942,7 @@ class Bot:
 
 
 def _bot_version() -> str:
-    """The exe's version ("1.21") when packaged, "" from source."""
+    """The exe's version ("1.22") when packaged, "" from source."""
     try:
         import updater
         return updater.running_version()
