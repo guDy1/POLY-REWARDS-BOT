@@ -94,6 +94,10 @@ class Bot:
         self.pos_stop_until: dict[str, float] = {}    # market -> no buying there until (after a position stop)
         self.pos_stop_fired: dict[str, float] = {}    # token -> when its position stop last sold
         self.held_since: dict[str, float] = {}        # token -> when the bot first saw shares held
+        self.fill_time: dict[str, float] = {}         # token -> when the live feed saw our last buy fill
+        self.quoted_mid: dict[str, float] = {}        # cid -> the mid our current quotes were made from
+        self.last_pos: dict[str, float] = {}
+        self.feed = None                              # stream.Feed while running with STREAM on
         self.last_rewards = 0.0
         self.running = True
         # Control files used by control_panel.py (they live in the state dir).
@@ -684,7 +688,7 @@ class Bot:
             return
         c = self.cfg
         before = {"bankroll": c.bankroll, "max_markets": c.max_markets, "reserve": c.reserve,
-                  "hedge_after_s": c.hedge_after_s,
+                  "hedge_after_s": c.hedge_after_s, "back_ticks": c.back_ticks,
                   "max_market_usd": c.max_market_usd,
                   "max_loss": c.max_loss, "position_stop": c.position_stop or "off",
                   "run_for_s": c.run_for_s}
@@ -711,6 +715,12 @@ class Bot:
                 if hm < 0:
                     raise ValueError("hedge after must be 0 (off) or more minutes")
                 c.hedge_after_s = hm * 60
+            if new.get("back_ticks") not in (None, ""):
+                bt = float(new["back_ticks"])
+                if bt != int(bt) or not 0 <= bt <= 5:
+                    raise ValueError("back off must be 0 to 5 ticks")
+                c.back_ticks = int(bt)
+                self.settings.back_ticks = c.back_ticks
             if new.get("max_markets") not in (None, ""):
                 markets = int(float(new["max_markets"]))
                 if not 1 <= markets <= 20:
@@ -727,7 +737,7 @@ class Bot:
             secs = float(new.get("run_for_s") or 0)
             c.run_for_s = 0.0 if secs <= 0 else (time.time() - self.started_at) + secs
         after = {"bankroll": c.bankroll, "max_markets": c.max_markets, "reserve": c.reserve,
-                 "hedge_after_s": c.hedge_after_s,
+                 "hedge_after_s": c.hedge_after_s, "back_ticks": c.back_ticks,
                  "max_market_usd": c.max_market_usd,
                  "max_loss": c.max_loss, "position_stop": c.position_stop or "off",
                  "run_for_s": c.run_for_s}
@@ -752,13 +762,15 @@ class Bot:
         now = time.time()
         for token in [t for t in self.held_since if pos.get(t, 0.0) < 0.01]:
             self.held_since.pop(token)
+        for token in [t for t, ts in self.fill_time.items() if pos.get(t, 0.0) < 0.01 and now - ts > 600]:
+            self.fill_time.pop(token)          # the positions feed can lag a fill by a minute or so
         for cid, info in list(self.infos.items()):
             book = books.get(cid)
             for token, name in ((info.yes_token, "YES"), (info.no_token, "NO")):
                 size = pos.get(token, 0.0)
                 if size < 0.01:
                     continue
-                since = self.held_since.setdefault(token, now)
+                since = min(self.held_since.setdefault(token, now), self.fill_time.get(token, now))
                 if self.cfg.hedge_after_s <= 0 or now - since < self.cfg.hedge_after_s or book is None:
                     continue
                 if now - self.pos_stop_fired.get(token, 0) < self.POS_STOP_REFIRE_S:
@@ -799,6 +811,21 @@ class Bot:
                 self.log.event("kill_sell", ok=False, error=f"kill switch failed: {e!r}"[:200])
         self.running = False
 
+    def start_feed(self):
+        """Websocket feeds (STREAM, on by default): the books of our markets, and in live mode our
+        own fills, signed in with the API key the client already has. Read-only."""
+        if not self.cfg.stream or (self.cfg.dry_run and self.paper is None):
+            return
+        try:
+            from .stream import Feed
+            creds = getattr(self.client, "creds", None) if self.client is not None else None
+            self.feed = Feed(log=self.log, creds=creds)
+            self.feed.start()
+        except Exception as e:
+            self.feed = None
+            self.log.event("feed", connected=False, error=repr(e)[:160],
+                           note="live feed not available: using the REST checks")
+
     def sleep_slice(self) -> float:
         """How long to sleep between looks at the clock: short enough that a 0.5 s fast check
         really runs every ~0.5 s, and never longer than 0.5 s so Stop / Pause act quickly."""
@@ -827,17 +854,89 @@ class Bot:
             book = Book.from_raw(b)
             if book.mid is None:
                 continue
-            guard = self.guards.setdefault(cid, JumpGuard(self.cfg.jump_threshold, self.cfg.jump_window_s,
-                                                          self.cfg.jump_cooldown_s))
-            if not guard.update(now, book.mid):
-                why = (f"price jump, paused until "
-                       f"{dt.datetime.fromtimestamp(guard.paused_until, dt.timezone.utc):%H:%M}Z")
-                self.log.event("skip", market=info.slug, why=why, source="fast check", mid=round(book.mid, 4))
-                self.skip_reason[cid] = "price jump"
-                self.cancel_market(info, "price jump (fast check)")
-                self.quoting.discard(cid)
-                if self.paper is not None:
-                    self.paper.save()
+            self.guard_mid(cid, book.mid, now, "fast check")
+
+    def guard_mid(self, cid: str, mid: float, now: float, source: str) -> bool:
+        """Feed a mid to the market's jump guard; on a jump pull its quotes. True if it jumped."""
+        info = self.infos[cid]
+        guard = self.guards.setdefault(cid, JumpGuard(self.cfg.jump_threshold, self.cfg.jump_window_s,
+                                                      self.cfg.jump_cooldown_s))
+        if guard.update(now, mid):
+            return False
+        why = (f"price jump, paused until "
+               f"{dt.datetime.fromtimestamp(guard.paused_until, dt.timezone.utc):%H:%M}Z")
+        self.log.event("skip", market=info.slug, why=why, source=source, mid=round(mid, 4))
+        self.skip_reason[cid] = "price jump"
+        self.cancel_market(info, f"price jump ({source})")
+        self.quoting.discard(cid)
+        if self.paper is not None:
+            self.paper.save()
+        return True
+
+    def feed_covers_quotes(self) -> bool:
+        """True when the price feed is up and has a book for every market we quote; otherwise
+        the REST fast check keeps running as before."""
+        f = self.feed
+        return f is not None and f.ok() and all(
+            f.mid(self.infos[cid].yes_token) is not None for cid in self.quoting if cid in self.infos)
+
+    def feed_check(self) -> bool:
+        """Between cycles, with the websocket feed up: act on what it shows. Returns True when the
+        bot should run a full cycle now instead of sleeping on:
+        - one of our orders was filled: cancel what is left of it straight away, block new buys in
+          that market until the positions feed shows the shares, and start the hedge timer from
+          the fill (not from when the positions feed catches up);
+        - a quoted market's mid jumped: pull its quotes (same jump guard as the REST check);
+        - a quoted market's mid moved a tick or more: re-quote around the new mid;
+        - a held token reached its hedge time."""
+        feed = self.feed
+        now = time.time()
+        wake = False
+        by_token = {}
+        for cid, info in self.infos.items():
+            by_token[info.yes_token] = (cid, info, "YES")
+            by_token[info.no_token] = (cid, info, "NO")
+        for f in feed.pop_fills():
+            hit = by_token.get(f.get("token"))
+            if hit is None:
+                continue
+            cid, info, name = hit
+            ours = f.get("order_id") in self.my_orders
+            if f.get("maker") and not ours:
+                continue                            # not one of the orders this bot placed
+            self.log.event("fill_seen", market=info.slug, token=name, side=f.get("side"),
+                           size=round(f.get("size") or 0, 4), price=f.get("price"),
+                           note="seen on the live feed: acting now")
+            if f.get("side") == "BUY":
+                self.fill_time[f["token"]] = f.get("ts", now)
+                if cid not in self.buy_hold:
+                    self.buy_hold[cid] = {"since": now, "pos": {t: self.last_pos.get(t, 0.0)
+                                                                 for t in (info.yes_token, info.no_token)}}
+                if ours:
+                    try:
+                        self.cancel([f["order_id"]])     # the unfilled rest of that order
+                    except Exception as e:
+                        self.log.event("cancel_error", market=info.slug, error=str(e)[:160])
+            wake = True
+        if self.paused:
+            return wake
+        for cid, info in list(self.infos.items()):
+            mid = feed.mid(info.yes_token)
+            if mid is None:
+                continue
+            if cid in self.quoting and self.guard_mid(cid, mid, now, "live feed"):
+                continue
+            last = self.quoted_mid.get(cid)
+            if last is not None and abs(mid - last) >= info.tick - 1e-9 \
+                    and (self.last_step is None or now - self.last_step >= self.cfg.stream_requote_s):
+                wake = True
+        if self.cfg.hedge_after_s > 0:
+            for token in set(self.held_since) | set(self.fill_time):
+                start = min(self.held_since.get(token, now), self.fill_time.get(token, now))
+                due = start + self.cfg.hedge_after_s
+                if now >= due and (self.last_step or 0) < due:
+                    wake = True
+        return wake
 
     def step(self):
         self.refresh_infos()
@@ -850,8 +949,12 @@ class Bot:
                     self.paper.match(info, self.log)
                 except Exception as e:
                     self.log.event("paper_match_error", market=info.slug, error=str(e))
+        if self.feed is not None:
+            self.feed.watch([t for i in self.infos.values() for t in (i.yes_token, i.no_token)],
+                            list(self.infos))
         cash = self.cash()
         pos = self.positions()
+        self.last_pos = dict(pos)
         available = min(cash, self.cfg.bankroll) - self.cfg.reserve
         mids: dict[str, float] = {}
         books: dict[str, Book] = {}
@@ -920,6 +1023,7 @@ class Bot:
                 self.last_scan = 0.0
             if why:
                 self.quoting.discard(cid)
+                self.quoted_mid.pop(cid, None)
                 if self.skip_reason.get(cid) != why.split(",")[0]:
                     self.log.event("skip", market=info.slug, why=why)
                     self.skip_reason[cid] = why.split(",")[0]
@@ -970,6 +1074,7 @@ class Bot:
                     on_book = [describe_order(o, tokens) for o in self.open_orders(cid)]
                 except Exception as e:
                     self.log.event("open_orders_error", market=info.slug, error=str(e)[:160])
+            self.quoted_mid[cid] = book.mid
             q_ours = our_q(book, wanted, params)
             share = estimate_share(book, params, q_ours)
             if self.paper is not None and elapsed:
@@ -1043,6 +1148,7 @@ class Bot:
             self.running = False
         signal.signal(signal.SIGINT, _stop)
         signal.signal(signal.SIGTERM, _stop)
+        self.start_feed()
         try:
             while self.running:
                 t0 = time.time()
@@ -1078,6 +1184,16 @@ class Bot:
                     if self.stop_file.exists() or self.kill_file.exists() \
                             or self.pause_file.exists() != self.paused or self.settings_pending():
                         break                  # new settings: apply them and re-quote right away
+                    if self.feed is not None and (self.feed.ok() or self.feed.ok("user")):
+                        try:
+                            if self.feed_check():
+                                break          # a fill, a move or a hedge due: full cycle now
+                        except Exception as e:
+                            self.log.event("feed_check_error", error=repr(e)[:200])
+                        if self.feed_covers_quotes():
+                            self.feed.wake.wait(min(self.sleep_slice(), max(0.0, end - time.time())))
+                            self.feed.wake.clear()
+                            continue
                     if self.cfg.fast_check_s > 0 and time.time() - self.last_fast >= self.cfg.fast_check_s \
                             and end - time.time() > 0.5:
                         try:
@@ -1086,6 +1202,8 @@ class Bot:
                             self.log.event("fast_check_error", error=repr(e))
                     time.sleep(min(self.sleep_slice(), max(0.0, end - time.time())))
         finally:
+            if self.feed is not None:
+                self.feed.stop()
             if self.refused:
                 self.write_status("crashed", error=self.last_error)
             else:
@@ -1102,7 +1220,7 @@ class Bot:
 
 
 def _bot_version() -> str:
-    """The exe's version ("1.26") when packaged, "" from source."""
+    """The exe's version ("1.27") when packaged, "" from source."""
     try:
         import updater
         return updater.running_version()

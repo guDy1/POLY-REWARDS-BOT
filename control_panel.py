@@ -66,6 +66,18 @@ WHOLE_BALANCE = "Whole balance"
 DEFAULT_STOP = "10%"
 DEFAULT_MARKETS = "4"
 DEFAULT_HEDGE = "3 min"
+DEFAULT_BACK = "off"
+
+
+def back_ticks(txt):
+    """The Back off box in ticks behind the best bid / ask: "off" -> 0, "1 tick" / "1" -> 1."""
+    t = str(txt or "").strip().lower().replace("ticks", "").replace("tick", "").strip()
+    if t in ("off", "no", "0", ""):
+        return 0
+    v = float(t.replace(",", "."))
+    if v != int(v) or not 0 <= v <= 5:
+        raise ValueError("0 to 5 ticks")
+    return int(v)
 
 
 def hedge_minutes(txt):
@@ -304,7 +316,7 @@ def bot_python():
     return exe
 
 
-CORE_PACKAGES = ("requests>=2.31", "python-dotenv>=1.0")
+CORE_PACKAGES = ("requests>=2.31", "python-dotenv>=1.0", "websocket-client>=1.6")
 
 
 def venv_base_python():
@@ -811,6 +823,13 @@ def describe(rec):
         details = (f"{rec.get('token')} {rec.get('size')} bought at {rec.get('entry')}: bid "
                    f"{rec.get('bid')} reached the stop {rec.get('stop')} ({rec.get('rule')}), "
                    f"loss about {money(rec.get('loss'), True)}; selling at market, no buys here for 30 min")
+    elif ev == "fill_seen":
+        details = (f"{rec.get('side')} {rec.get('size')} {rec.get('token')} @ {rec.get('price')}: "
+                   f"seen on the live feed, acting now")
+    elif ev == "feed":
+        what = {"market": "prices", "user": "our fills"}.get(rec.get("feed"), rec.get("feed", ""))
+        details = (f"live {what} feed connected ({rec.get('watching', 0)} watched)" if rec.get("connected")
+                   else f"live {what} feed down: {rec.get('error', '')}; using the REST checks meanwhile")
     elif ev == "hedge":
         details = (f"{rec.get('token')} {rec.get('size')} bought at {rec.get('entry')} not sold at "
                    f"entry + 1c within {rec.get('held_min')} min: selling at the bid {rec.get('bid')} "
@@ -839,7 +858,8 @@ def describe(rec):
              "replaced": "Replaced (can't quote)", "settings_changed": "Settings changed", "settings_error": "Settings NOT applied",
              "position_stop": "POSITION STOP", "position_stop_sell": "Position stop: market sell",
              "hedge": "Hedge after fill", "hedge_sell": "Hedge: market sell", "kill_done": "Kill: done",
-             "buy_filled_wait": "Buy filled, waiting"}
+             "buy_filled_wait": "Buy filled, waiting", "fill_seen": "Fill (live feed)", "feed": "Live feed",
+             "feed_check_error": "Live feed error"}
     return (fmt_time(rec["_epoch"]), names.get(ev, ev), pretty_market(rec["market"])
             if rec.get("market") else "", details)
 
@@ -918,7 +938,7 @@ class Panel:
         self.duration.trace_add("write", lambda *_: self.schedule_push())
         self.push_after = None
         self.pushed_duration = self.duration.get()
-        self.bank_box = self.stop_box = self.pstop_box = self.markets_box = self.hedge_box = None
+        self.bank_box = self.stop_box = self.pstop_box = self.markets_box = self.hedge_box = self.back_box = None
         if profile.sizable:
             saved = self.load_choice()
             self.bank_var = tk.StringVar(value=saved["bankroll"])
@@ -926,6 +946,7 @@ class Panel:
             self.pstop_var = tk.StringVar(value=saved["position_stop"])
             self.markets_var = tk.StringVar(value=saved["max_markets"])
             self.hedge_var = tk.StringVar(value=saved["hedge"])
+            self.back_var = tk.StringVar(value=saved["back"])
             self.duration.set(saved["run_for"])
             self.pushed_duration = saved["run_for"]
             for i, (label, var, values, hint) in enumerate([
@@ -940,7 +961,9 @@ class Panel:
                     ("Max markets:", self.markets_var, ["2", "3", "4", "5", "6", "8"],
                      "money split by pool size"),
                     ("Hedge after:", self.hedge_var, ["off", "1 min", "3 min", "5 min"],
-                     "sell a fill at market if not sold")]):
+                     "sell a fill at market if not sold"),
+                    ("Back off:", self.back_var, ["off", "1 tick", "2 ticks"],
+                     "ticks behind best bid: fewer fills")]):
                 r = row + 1 + i
                 ttk.Label(opts, text=label).grid(row=r, column=0, sticky="e", padx=(0, 4))
                 box = ttk.Combobox(opts, textvariable=var, width=20, values=values)
@@ -956,8 +979,10 @@ class Panel:
                     self.pstop_box = box
                 elif i == 3:
                     self.markets_box = box
-                else:
+                elif i == 4:
                     self.hedge_box = box
+                else:
+                    self.back_box = box
             self.apply_choice()
         # Reset session / Open folder / Open log sit in the window's top bar, next to Update…,
         # and act on the tab that is open (App.tab_buttons).
@@ -1223,7 +1248,7 @@ class Panel:
             self.mode_box.state(["!disabled", "readonly"] if idle else ["disabled"])
         self.duration_box.state(["!disabled", "readonly"] if editable else ["disabled"])
         for box in (self.bank_box, self.stop_box, self.pstop_box, self.markets_box,
-                    self.hedge_box):   # typed into
+                    self.hedge_box, self.back_box):   # typed into
             if box is not None:
                 box.state(["!disabled", "!readonly"] if editable else ["disabled"])
         self.pause_btn.config(text="▶  Resume" if mode == "paused" else "❚❚  Pause")
@@ -1547,7 +1572,7 @@ class Panel:
         """Create .venv and install requirements.txt if needed. Returns an error text or None."""
         venv_py = os.path.join(BASE_DIR, ".venv", "Scripts" if WINDOWS else "bin",
                                "python.exe" if WINDOWS else "python")
-        mods = "import requests, dotenv" + (", py_clob_client_v2" if live else "")
+        mods = "import requests, dotenv, websocket" + (", py_clob_client_v2" if live else "")
         try:
             with open(self.p.log, "a", encoding="utf-8") as log:
                 def run(args, timeout):
@@ -1771,6 +1796,7 @@ class Panel:
                 "position_stop": str(d.get("position_stop") or POSITION_STOP_OFF),
                 "max_markets": str(d.get("max_markets") or DEFAULT_MARKETS),
                 "hedge": str(d.get("hedge") or DEFAULT_HEDGE),
+                "back": str(d.get("back") or DEFAULT_BACK),
                 "run_for": d.get("run_for") if d.get("run_for") in DURATIONS else "Until I press Stop"}
 
     def save_choice(self):
@@ -1782,6 +1808,7 @@ class Panel:
                            "position_stop": self.pstop_var.get().strip(),
                            "max_markets": self.markets_var.get().strip(),
                            "hedge": self.hedge_var.get().strip(),
+                           "back": self.back_var.get().strip(),
                            "run_for": self.duration.get()}, f)
         except OSError:
             pass
@@ -1821,6 +1848,10 @@ class Panel:
             hedge_minutes(self.hedge_var.get())
         except ValueError:
             return "Hedge after: type off or a number of minutes, like 3."
+        try:
+            back_ticks(self.back_var.get())
+        except ValueError:
+            return "Back off: type off or a whole number of ticks from 1 to 5."
         stop = self.stop_var.get().strip()
         try:
             loss = stop_loss_usd(stop, amount if amount is not None else 100.0)
@@ -1851,11 +1882,12 @@ class Panel:
             return
         try:
             hedge = f"{hedge_minutes(self.hedge_var.get()):g}"
+            back = str(back_ticks(self.back_var.get()))
         except ValueError:
             return
         if amount is None:
             self.p.chosen = {"BANKROLL": "all", "MAX_MARKETS": str(markets), "STOP_LOSS": stop,
-                             "POSITION_STOP": pstop, "HEDGE_AFTER_MIN": hedge}
+                             "POSITION_STOP": pstop, "HEDGE_AFTER_MIN": hedge, "BACK_TICKS": back}
             return
         try:
             from_cfg = live_sizing(amount, markets=markets, stop_loss=stop)
@@ -1864,11 +1896,12 @@ class Panel:
         self.p.chosen = {k.upper(): f"{v:g}" for k, v in from_cfg.items()}
         self.p.chosen["POSITION_STOP"] = pstop
         self.p.chosen["HEDGE_AFTER_MIN"] = hedge
+        self.p.chosen["BACK_TICKS"] = back
 
     def schedule_push(self):
         """While the bot runs, send the boxes to it 1 s after the last change (so a half-typed
         "1" on the way to "15%" is never applied)."""
-        if self.p.sizable and hasattr(self, "hedge_var") and not self.choice_error():
+        if self.p.sizable and hasattr(self, "back_var") and not self.choice_error():
             self.save_choice()                 # every valid change is the new default
         if self.mode not in ("running", "paused", "stale", "external"):
             return
@@ -1889,6 +1922,7 @@ class Panel:
             payload.update(bankroll="all" if amount is None else f"{amount:g}",
                            max_markets=self.parse_markets(),
                            hedge_after_min=hedge_minutes(self.hedge_var.get()),
+                           back_ticks=back_ticks(self.back_var.get()),
                            stop_loss=self.stop_var.get().strip() or DEFAULT_STOP,
                            position_stop="" if pstop.lower() == POSITION_STOP_OFF else pstop)
             self.save_choice()

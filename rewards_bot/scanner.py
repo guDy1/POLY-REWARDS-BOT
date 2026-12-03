@@ -143,7 +143,8 @@ def evaluate(m: dict, cfg) -> dict | None:
     rate = _rate(m)
     params = RewardParams(float(m["rewards_min_size"]), float(m["rewards_max_spread"]), rate)
     quotes = desired_quotes(book, params, 0.01, 0, 0, QuoteSettings(max_market_usd=cfg.max_market_usd,
-                                                                    max_buy_price=cfg.max_buy_price))
+                                                                    max_buy_price=cfg.max_buy_price,
+                                                                    back_ticks=cfg.back_ticks))
     if not quotes:
         return None
     cost = sum(q.price * q.size for q in quotes)
