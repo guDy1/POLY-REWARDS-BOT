@@ -43,6 +43,7 @@ class MarketInfo:
     daily_rate: float        # rewards $/day
     accepting_orders: bool
     end_date_iso: str | None
+    protocol: str = "v1"     # "v2": a Polymarket Protocol V2 market, ordered by position id (Exchange V3)
 
 
 def market_info(condition_id: str) -> MarketInfo:
@@ -63,6 +64,7 @@ def market_info(condition_id: str) -> MarketInfo:
         daily_rate=rate,
         accepting_orders=bool(m.get("accepting_orders")) and not m.get("closed"),
         end_date_iso=m.get("end_date_iso"),
+        protocol=str(m.get("version") or "v1").lower(),
     )
 
 
