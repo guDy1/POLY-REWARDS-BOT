@@ -500,12 +500,13 @@ def test_settings_applied_while_running(tmp_path, monkeypatch):
     b = bot_mod.Bot(live_cfg(tmp_path))
     assert not b.settings_pending()
     b.settings_file.write_text(json.dumps({"bankroll": "50", "stop_loss": "$3", "position_stop": "5c",
-                                           "run_for_s": 3600}))
+                                           "run_for_s": 3600, "back_ticks": 1}))
     assert b.settings_pending()
     b.check_live_settings()
     c = b.cfg
     assert (c.bankroll, c.reserve, c.max_market_usd, c.max_loss) == (50, 2, 12, 3)
     assert c.position_stop == "5c" and b.settings.max_market_usd == 12
+    assert c.back_ticks == 1 and b.settings.back_ticks == 1
     assert 3590 < c.run_for_s - (time.time() - b.started_at) <= 3600
     assert not b.settings_pending()
     # whole balance = cash + positions now; a bad value is refused and nothing changes

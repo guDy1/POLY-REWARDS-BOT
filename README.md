@@ -67,7 +67,7 @@ Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's 
   before the `MAX_LOSS` stop-loss. Reward estimates are shown as the bot computes them (no 25% cut since v1.26).
 - Tabs for **Markets** (quoting / skipped / pulled and why, mid, position, our orders, estimated share, **Est. $/day** and **Open P&L**,
   the P&L of the shares we hold there at the mid), **Fills**, and an **Event log**. Everything refreshes every second from the files in `state/`.
-- **Changing settings while it runs:** Run for, Bankroll, Stop-loss, Position stop and Hedge after stay editable while the bot
+- **Changing settings while it runs:** Run for, Bankroll, Stop-loss, Position stop, Hedge after and Back off stay editable while the bot
   runs. A second after the last change the panel hands them to the bot, which applies them at once (re-sizing its
   orders) and logs "Settings changed" with old -> new values, or "Settings NOT applied" and why. Run for counts from
   the moment of the change. Only the mode needs a restart.
@@ -188,6 +188,23 @@ sells it at the best bid ("Hedge after fill" and "Hedge: market sell" in the Eve
 resting at +1c for a minute then selling -0.30c (worst 1% -13c). The backtest ignores book depth. Set it with
 `HEDGE_AFTER_MIN` (0 = off) or the box, which also works while the bot runs.
 
+**Live feed (websocket, v1.27).** The bot follows Polymarket's websocket feeds while it runs (`STREAM=false` turns
+them off). They only read; orders still go through the REST API.
+- *Prices:* the book of every token we quote is pushed to the bot as it changes. If a quoted market's mid moves 3c or
+  more within 60 s (the jump guard), its orders are cancelled at once and it pauses 10 min. If the mid moves one tick or
+  more from where our quotes were made, the bot re-quotes around the new mid (at most every `STREAM_REQUOTE_S`, 2 s).
+- *Our fills (live only):* the user feed, signed in with the API key the bot already has, reports our trades the moment
+  they match. The bot logs "Fill (live feed)", cancels the unfilled rest of that order, blocks new buys in that market
+  until the positions feed shows the shares, and starts the Hedge after timer from the fill time.
+- *Hedge:* when the hedge time comes the bot runs a cycle at once, reads the book and sells at market (live: a
+  fill-and-kill sell into the bids).
+- If a feed drops it reconnects by itself ("Live feed" in the Event log) and the 2 s REST check covers the gap.
+
+**Back off** (default off): quote this many ticks behind the best bid and ask (`BACK_TICKS`), never outside the
+market's max spread. Fewer fills, but rewards fall faster: on Dec 3 books one tick back kept about 52-57% of the
+estimated rewards (70-77% on ±6.5c markets), two ticks about 20-26%, while fills in 7 days of trades fell from 7.2
+to 4.5 a market-day at 1c back and 2.6 at 2c.
+
 **No averaging down.** Once the bot holds shares of a token it only offers them for sale (at entry + 1c or better) and
 never bids for more of that token, so one market holds at most one fill per side. Buying the other token of the same
 market is still allowed, since a Yes+No pair is worth $1. (Before v1.25 a market could keep buying until its budget
@@ -196,7 +213,7 @@ was used, e.g. 20 G2 Yes at 13c and then 20 more at 10c.)
 **Money split by reward pool.** **Max markets** (default 4) sets how many markets the scanner picks. Each pick first
 gets what its minimum order costs, then the rest of the bankroll is shared in proportion to the markets' reward pools
 ($/day), and orders grow to use it (bigger orders earn a bigger share of the pool). `SIZE_BY_POOL=false` goes back to
-minimum-size orders and an equal split. All the boxes (Run for, Bankroll, Stop-loss, Position stop, Max markets, Hedge after) are
+minimum-size orders and an equal split. All the boxes (Run for, Bankroll, Stop-loss, Position stop, Max markets, Hedge after, Back off) are
 saved as the defaults for next time on every change, and updates keep them (`panel_settings.json`).
 
 Live trading keeps every paper-test rule: the jump guard, selling filled shares at entry + 1c or better, no buys
