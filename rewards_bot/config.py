@@ -23,6 +23,28 @@ def stop_loss_usd(spec, bankroll: float) -> float:
     return round(float(txt), 2)
 
 
+def position_stop_price(spec, entry: float) -> float | None:
+    """The price at which one held position is sold at market, from what was typed: "off" or
+    empty = never, "5c" = 5 cents under the average buy price, "30%" = 30% under it.
+    ValueError if it is not one of those."""
+    txt = str(spec or "").strip().lower().replace(",", ".").replace(" ", "")
+    if txt in ("", "off", "none", "no", "0", "0c", "0%"):
+        return None
+    if txt.endswith("%"):
+        pct = float(txt[:-1])
+        if not 0 < pct < 100:
+            raise ValueError("percent must be between 0 and 100")
+        return entry * (1 - pct / 100)
+    if txt.endswith("c"):
+        cents = float(txt[:-1])
+    else:
+        v = float(txt.lstrip("$"))
+        cents = v * 100 if v < 1 else v        # "0.05" = 5c, "5" = 5c
+    if not 0 < cents < 100:
+        raise ValueError("cents must be between 0 and 100")
+    return entry - cents / 100
+
+
 def live_sizing(bankroll: float, markets: int = 4, stop_loss="10%") -> dict:
     """Settings that scale with the money the live bot may use: keep ~4% (at least $1) back,
     split the rest evenly over `markets`, and stop at -10% (or the typed stop-loss).
@@ -53,6 +75,7 @@ class Config:
     bankroll_all: bool = False      # BANKROLL=all: live, use the whole account balance (sized at start)
     kill: bool = False              # the panel's Kill switch: sell everything, then exit
     stop_loss: str = ""             # with BANKROLL=all: "10%" of the balance or a dollar amount
+    position_stop: str = ""         # sell one position at market this far under its entry ("5c", "30%"); "" = off
     reserve: float = 15.0           # $ never committed to orders
     max_loss: float = 10.0          # stop everything when equity falls this far below the start
     max_market_usd: float = 50.0    # cap on buy orders per market
@@ -100,6 +123,7 @@ def load(markets_path: str = "markets.json") -> Config:
         bankroll_all=os.getenv("BANKROLL", "").strip().lower() == "all",
         bankroll=0.0 if os.getenv("BANKROLL", "").strip().lower() == "all" else _f("BANKROLL", 100.0),
         stop_loss=os.getenv("STOP_LOSS", "").strip(),
+        position_stop=os.getenv("POSITION_STOP", "").strip(),
         reserve=_f("RESERVE", 15.0),
         max_loss=_f("MAX_LOSS", 10.0),
         max_market_usd=_f("MAX_MARKET_USD", 50.0),
@@ -135,6 +159,10 @@ def load(markets_path: str = "markets.json") -> Config:
         stop_loss_usd(c.stop_loss, 100.0)
     except ValueError:
         raise SystemExit(f"STOP_LOSS={c.stop_loss!r} is not a number: use e.g. 10% or 3 (dollars).")
+    try:
+        position_stop_price(c.position_stop, 0.5)
+    except ValueError:
+        raise SystemExit(f"POSITION_STOP={c.position_stop!r}: use off, cents like 5c, or a percent like 30%.")
     if not c.dry_run:
         missing = [n for n, v in (("PRIVATE_KEY", c.private_key), ("FUNDER_ADDRESS", c.funder)) if not v]
         if missing:

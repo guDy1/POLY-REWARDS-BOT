@@ -89,6 +89,8 @@ class Bot:
         self.last_scan = 0.0
         self.picks: list[str] = []
         self.exiting: set[str] = set()
+        self.pos_stop_until: dict[str, float] = {}    # market -> no buying there until (after a position stop)
+        self.pos_stop_fired: dict[str, float] = {}    # token -> when its position stop last sold
         self.last_rewards = 0.0
         self.running = True
         # Control files used by control_panel.py (they live in the state dir).
@@ -572,7 +574,7 @@ class Bot:
         self.write_status("stopped", note=f"kill switch: {sold} sold, {failed} failed")
         return {"sold": sold, "failed": failed}
 
-    def kill_sell(self, r: dict, protocols: dict) -> bool:
+    def kill_sell(self, r: dict, protocols: dict, event: str = "kill_sell") -> bool:
         """One market sell of a whole position; logs what the book paid against its price before."""
         from py_clob_client_v2 import MarketOrderArgs, OrderType
         t0 = time.time()
@@ -590,7 +592,7 @@ class Bot:
                     got = float(resp.get("takingAmount") or 0) / float(resp.get("makingAmount") or 0)
                 except (TypeError, ValueError, ZeroDivisionError):
                     got = None
-            self.log.event("kill_sell", market=r["slug"], outcome=r["outcome"], size=size,
+            self.log.event(event, market=r["slug"], outcome=r["outcome"], size=size,
                            price_before=r["price"], avg_price=round(got, 4) if got else None,
                            ok=ok, seconds=round(time.time() - t0, 2),
                            resp={k: resp.get(k) for k in ("status", "errorMsg", "orderID",
@@ -598,9 +600,48 @@ class Bot:
                            if isinstance(resp, dict) else str(resp)[:160])
             return bool(ok)
         except Exception as e:
-            self.log.event("kill_sell", market=r["slug"], outcome=r["outcome"], size=size,
+            self.log.event(event, market=r["slug"], outcome=r["outcome"], size=size,
                            ok=False, error=str(e)[:200], seconds=round(time.time() - t0, 2))
             return False
+
+    POS_STOP_PAUSE_S = 1800        # after a position stop, no new buys in that market for 30 min
+    POS_STOP_REFIRE_S = 120        # the positions feed can lag a sale: don't sell the same shares twice
+
+    def check_position_stops(self, pos: dict[str, float], books: dict):
+        """Per-position stop-loss (POSITION_STOP): when what the book pays now for shares we hold
+        (the best bid of that token) is at or under the stop price worked out from their average
+        buy price, cancel that market's orders and sell the whole position at market."""
+        now = time.time()
+        for cid, info in list(self.infos.items()):
+            book = books.get(cid)
+            if book is None:
+                continue
+            for token, name, bid in ((info.yes_token, "YES", book.best_bid),
+                                     (info.no_token, "NO",
+                                      None if book.best_ask is None else 1 - book.best_ask)):
+                size = pos.get(token, 0.0)
+                entry = self.entry.get(token)
+                if size < 0.01 or not entry or bid is None:
+                    continue
+                if now - self.pos_stop_fired.get(token, 0) < self.POS_STOP_REFIRE_S:
+                    continue
+                stop = config_mod.position_stop_price(self.cfg.position_stop, entry)
+                if stop is None or bid > stop + 1e-9:
+                    continue
+                self.pos_stop_fired[token] = now
+                self.pos_stop_until[cid] = now + self.POS_STOP_PAUSE_S
+                self.cancel_market(info, "position stop-loss")
+                self.quoting.discard(cid)
+                self.log.event("position_stop", market=info.slug, token=name, size=round(size, 4),
+                               entry=round(entry, 4), bid=round(bid, 4), stop=round(stop, 4),
+                               loss=round((bid - entry) * size, 2), rule=self.cfg.position_stop)
+                if self.paper is not None:
+                    self.paper.market_sell(info, token, size, bid, self.log)
+                elif self.client is not None:
+                    row = {"token_id": token, "condition_id": cid, "slug": info.slug, "outcome": name,
+                           "size": size, "price": bid}
+                    self.kill_sell(row, {cid: info.protocol}, event="position_stop_sell")
+                pos[token] = 0.0                     # sold: no exit sell for these shares this cycle
 
     def run_kill_file(self):
         """The Kill switch pressed while this bot runs: it is signed in already, so sell right
@@ -703,6 +744,9 @@ class Bot:
                 self.running = False
                 return
 
+        if self.cfg.position_stop:
+            self.check_position_stops(pos, books)
+
         if self.pause_file.exists():
             if not self.paused:
                 self.cancel_all()
@@ -723,6 +767,7 @@ class Bot:
                                                           self.cfg.jump_cooldown_s))
             if why is None and not guard.update(time.time(), book.mid):
                 why = f"price jump, paused until {dt.datetime.fromtimestamp(guard.paused_until, dt.timezone.utc):%H:%M}Z"
+
             if why:
                 self.quoting.discard(cid)
                 if self.skip_reason.get(cid) != why.split(",")[0]:
@@ -741,8 +786,8 @@ class Bot:
             self.settings.max_market_usd = max(0.0, min(self.cfg.max_market_usd - held_cost, available))
             wanted = desired_quotes(book, params, info.tick, yes_pos, no_pos, self.settings, info.min_order,
                                     yes_entry=self.entry.get(info.yes_token), no_entry=self.entry.get(info.no_token))
-            if cid in self.exiting:
-                wanted = [q for q in wanted if q.side == "SELL"]
+            if cid in self.exiting or self.pos_stop_until.get(cid, 0) > time.time():
+                wanted = [q for q in wanted if q.side == "SELL"]     # sell-only (also after a position stop)
             available -= sum(q.price * q.size for q in wanted if q.side == "BUY")
 
             tokens = {"YES": info.yes_token, "NO": info.no_token}
@@ -896,7 +941,7 @@ class Bot:
 
 
 def _bot_version() -> str:
-    """The exe's version ("1.20") when packaged, "" from source."""
+    """The exe's version ("1.21") when packaged, "" from source."""
     try:
         import updater
         return updater.running_version()

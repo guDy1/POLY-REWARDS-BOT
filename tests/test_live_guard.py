@@ -441,3 +441,50 @@ def test_equity_counts_wallet_positions_not_loaded_yet(tmp_path, monkeypatch):
     # a loaded market with a book mid is marked at the mid instead
     b.infos = {"apd": pm.MarketInfo("apd", "apd", "q", "Y2", "N2", 0.001, 5, 50, 4.5, 10, True, None)}
     assert b.equity(9.73, pos, {"apd": 0.2}) == pytest.approx(9.73 + 10.5 + 4.0)
+
+
+def test_position_stop_rule():
+    f = config_mod.position_stop_price
+    assert f("off", 0.5) is None and f("", 0.5) is None
+    assert f("5c", 0.40) == pytest.approx(0.35) and f("0.05", 0.40) == pytest.approx(0.35)
+    assert f("30%", 0.20) == pytest.approx(0.14)
+    with pytest.raises(ValueError):
+        f("abc", 0.5)
+
+
+def _held_bot(tmp_path, monkeypatch, rule, client):
+    monkeypatch.setattr(pm, "geoblock", lambda: {"blocked": False, "country": "PT"})
+    monkeypatch.setattr(pm, "make_client", lambda cfg: client)
+    monkeypatch.setattr(bot_mod.Bot, "cash", lambda self: 20.0)
+    monkeypatch.setattr(bot_mod.Bot, "open_orders", lambda self, cid: [])
+    cfg = live_cfg(tmp_path)
+    cfg.position_stop = rule
+    b = bot_mod.Bot(cfg)
+    info = pm.MarketInfo("isr", "isr", "q", "Y1", "N1", 0.001, 5, 50, 4.5, 10, True, None)
+    b.infos = {"isr": info}
+    b.entry = {"N1": 0.30}
+    return b
+
+
+def test_position_stop_sells_at_market_when_the_bid_falls_through(tmp_path, monkeypatch):
+    from rewards_bot.strategy import Book
+    client = KillClient()
+    b = _held_bot(tmp_path, monkeypatch, "5c", client)
+    pos = {"N1": 20.0}
+    # NO bid = 1 - YES ask = 0.27: only 3c under the 0.30 entry -> keep
+    b.check_position_stops(pos, {"isr": Book(bids=[(0.70, 50)], asks=[(0.73, 50)])})
+    assert client.sold == [] and pos["N1"] == 20.0
+    # NO bid 0.24: 6c under -> sold at market, market sell-only for 30 min
+    b.check_position_stops(pos, {"isr": Book(bids=[(0.74, 50)], asks=[(0.76, 50)])})
+    assert client.sold == [("N1", None, 20.0, "SELL")] and pos["N1"] == 0.0
+    assert b.pos_stop_until["isr"] > time.time() + 1700
+    # the feed still shows the shares a moment later: no second sale
+    b.check_position_stops({"N1": 20.0}, {"isr": Book(bids=[(0.80, 50)], asks=[(0.82, 50)])})
+    assert len(client.sold) == 1
+
+
+def test_position_stop_off_never_sells(tmp_path, monkeypatch):
+    from rewards_bot.strategy import Book
+    client = KillClient()
+    b = _held_bot(tmp_path, monkeypatch, "", client)
+    assert not b.cfg.position_stop       # step() skips the check entirely

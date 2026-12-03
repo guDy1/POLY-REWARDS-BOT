@@ -76,6 +76,24 @@ def stop_loss_usd(spec, bankroll):
     return round(float(txt), 2)
 
 
+POSITION_STOP_OFF = "off"
+
+
+def position_stop_ok(spec):
+    """Same rule as rewards_bot.config.position_stop_price: off, cents (5c) or a percent (30%)."""
+    txt = str(spec or "").strip().lower().replace(",", ".").replace(" ", "")
+    if txt in ("", "off", "none", "no", "0", "0c", "0%"):
+        return True
+    try:
+        if txt.endswith("%"):
+            return 0 < float(txt[:-1]) < 100
+        v = float(txt[:-1]) if txt.endswith("c") else float(txt.lstrip("$"))
+        v = v * 100 if not txt.endswith("c") and v < 1 else v
+        return 0 < v < 100
+    except ValueError:
+        return False
+
+
 def live_sizing(bankroll, markets=4, stop_loss=DEFAULT_STOP):
     """Same rule as rewards_bot.config.live_sizing (kept here so the panel needs no bot import)."""
     reserve = round(max(1.0, 0.04 * bankroll), 2)
@@ -168,10 +186,14 @@ class BotProfile:
             stop = str(self.settings().get("STOP_LOSS") or DEFAULT_STOP).strip()
             stop = stop if stop.endswith("%") else f"${stop.lstrip('$')}"
             return (f"whole account balance, split over {f('MAX_MARKETS', 4):g} markets with ~4% kept "
-                    f"back, stop-loss at -{stop} (sized when it starts)")
+                    f"back, stop-loss at -{stop} (sized when it starts){self.pstop_summary()}")
         return (f"${f('BANKROLL', 100):g} bankroll, ${f('RESERVE', 15):g} kept in reserve, up to "
                 f"{f('MAX_MARKETS', 4):g} markets at ${f('MAX_MARKET_USD', 50):g} each, "
-                f"stop-loss at -${f('MAX_LOSS', 10):g}")
+                f"stop-loss at -${f('MAX_LOSS', 10):g}{self.pstop_summary()}")
+
+    def pstop_summary(self):
+        ps = str(self.settings().get("POSITION_STOP") or "").strip()
+        return f", each position sold at market {ps} under its buy price" if ps else ""
 
     def bot_args(self):
         """Extra command-line words that tell this bot's process apart from the others."""
@@ -733,7 +755,11 @@ def describe(rec):
                    f"{rec.get('price') if rec.get('price') is not None else '?'}")
         if ev == "fill" and rec.get("held") is not None:
             details += f"   (now holding {rec['held']:g})"
-    elif ev == "kill_sell":
+    elif ev == "position_stop":
+        details = (f"{rec.get('token')} {rec.get('size')} bought at {rec.get('entry')}: bid "
+                   f"{rec.get('bid')} reached the stop {rec.get('stop')} ({rec.get('rule')}), "
+                   f"loss about {money(rec.get('loss'), True)}; selling at market, no buys here for 30 min")
+    elif ev in ("kill_sell", "position_stop_sell"):
         if rec.get("ok"):
             avg = rec.get("avg_price")
             details = (f"sold {rec.get('size')} {rec.get('outcome', '')} at "
@@ -753,7 +779,8 @@ def describe(rec):
              "run_for_elapsed": "Run time reached", "shutdown": "Shutdown", "quote": "Quote",
              "post_failed": "Order rejected", "rewards": "Rewards (Polymarket)",
              "exit_only": "Selling off", "dropped": "Dropped", "scan_error": "Scan error",
-             "kill_switch": "KILL SWITCH", "kill_sell": "Kill: market sell", "kill_done": "Kill: done",
+             "kill_switch": "KILL SWITCH", "kill_sell": "Kill: market sell",
+             "position_stop": "POSITION STOP", "position_stop_sell": "Position stop: market sell", "kill_done": "Kill: done",
              "buy_filled_wait": "Buy filled, waiting"}
     return (fmt_time(rec["_epoch"]), names.get(ev, ev), pretty_market(rec["market"])
             if rec.get("market") else "", details)
@@ -830,18 +857,21 @@ class Panel:
         self.duration_box = ttk.Combobox(opts, textvariable=self.duration, state="readonly",
                                          values=list(DURATIONS), width=20)
         self.duration_box.grid(row=row, column=1)
-        self.bank_box = self.stop_box = None
+        self.bank_box = self.stop_box = self.pstop_box = None
         if profile.sizable:
             saved = self.load_choice()
             self.bank_var = tk.StringVar(value=saved["bankroll"])
             self.stop_var = tk.StringVar(value=saved["stop_loss"])
+            self.pstop_var = tk.StringVar(value=saved["position_stop"])
             for i, (label, var, values, hint) in enumerate([
                     ("Bankroll:", self.bank_var,
                      ([WHOLE_BALANCE] if "Live (REAL MONEY)" in profile.modes else [])
                      + ["$25", "$50", "$100", "$200"],
                      "or type an amount"),
                     ("Stop-loss:", self.stop_var, ["10%", "5%", "15%", "20%", "$2", "$5"],
-                     "type % or $")]):
+                     "type % or $"),
+                    ("Position stop:", self.pstop_var, [POSITION_STOP_OFF, "5c", "10c", "30%", "50%"],
+                     "per fill: off, 5c or 30%")]):
                 r = row + 1 + i
                 ttk.Label(opts, text=label).grid(row=r, column=0, sticky="e", padx=(0, 4))
                 box = ttk.Combobox(opts, textvariable=var, width=20, values=values)
@@ -851,8 +881,10 @@ class Panel:
                 var.trace_add("write", lambda *_: self.apply_choice())
                 if i == 0:
                     self.bank_box = box
-                else:
+                elif i == 1:
                     self.stop_box = box
+                else:
+                    self.pstop_box = box
             self.apply_choice()
         ttk.Button(btns, text="Open log", command=lambda: self.open_file(self.p.log)) \
             .pack(side="right")
@@ -1113,7 +1145,7 @@ class Panel:
         for box in (self.mode_box, self.duration_box):
             if box is not None:
                 box.state(["!disabled", "readonly"] if idle else ["disabled"])
-        for box in (self.bank_box, self.stop_box):       # typed into: never read-only
+        for box in (self.bank_box, self.stop_box, self.pstop_box):   # typed into: never read-only
             if box is not None:
                 box.state(["!disabled", "!readonly"] if idle else ["disabled"])
         self.pause_btn.config(text="▶  Resume" if mode == "paused" else "❚❚  Pause")
@@ -1357,7 +1389,7 @@ class Panel:
         ev = rec.get("event")
         if ev in QUIET_EVENTS and not self.show_quotes.get():
             return
-        tag = "bad" if ev in ("STOP_LOSS", "step_error", "post_failed", "book_error", "kill_switch",
+        tag = "bad" if ev in ("STOP_LOSS", "position_stop", "step_error", "post_failed", "book_error", "kill_switch",
                               "info_error") else "good" if ev in ("paper_fill", "fill", "start",
                                                                   "resumed") \
             else "quiet" if ev in QUIET_EVENTS else ""
@@ -1638,14 +1670,16 @@ class Panel:
         d = read_json(self.choice_path())
         default = WHOLE_BALANCE if "Live (REAL MONEY)" in self.p.modes else "25"
         return {"bankroll": str(d.get("bankroll") or default),
-                "stop_loss": str(d.get("stop_loss") or DEFAULT_STOP)}
+                "stop_loss": str(d.get("stop_loss") or DEFAULT_STOP),
+                "position_stop": str(d.get("position_stop") or POSITION_STOP_OFF)}
 
     def save_choice(self):
         try:
             os.makedirs(self.p.dir, exist_ok=True)
             with open(self.choice_path(), "w", encoding="utf-8") as f:
                 json.dump({"bankroll": self.bank_var.get().strip(),
-                           "stop_loss": self.stop_var.get().strip()}, f)
+                           "stop_loss": self.stop_var.get().strip(),
+                           "position_stop": self.pstop_var.get().strip()}, f)
         except OSError:
             pass
 
@@ -1680,6 +1714,8 @@ class Panel:
             return "Stop-loss: use 100% or less."
         if amount is not None and loss > amount:
             return f"Stop-loss: ${loss:g} is more than the ${amount:g} bankroll."
+        if not position_stop_ok(self.pstop_var.get()):
+            return "Position stop: type off, cents under the buy price like 5c, or a percent like 30%."
         return None
 
     def apply_choice(self):
@@ -1689,14 +1725,18 @@ class Panel:
         except ValueError:
             return
         stop = self.stop_var.get().strip() or DEFAULT_STOP
+        pstop = self.pstop_var.get().strip()
+        pstop = "" if not position_stop_ok(pstop) or pstop.lower() == POSITION_STOP_OFF else pstop
         if amount is None:
-            self.p.chosen = {"BANKROLL": "all", "MAX_MARKETS": "4", "STOP_LOSS": stop}
+            self.p.chosen = {"BANKROLL": "all", "MAX_MARKETS": "4", "STOP_LOSS": stop,
+                             "POSITION_STOP": pstop}
             return
         try:
             from_cfg = live_sizing(amount, stop_loss=stop)
         except ValueError:
             return
         self.p.chosen = {k.upper(): f"{v:g}" for k, v in from_cfg.items()}
+        self.p.chosen["POSITION_STOP"] = pstop
 
     def open_folder(self):
         os.makedirs(self.p.dir, exist_ok=True)
