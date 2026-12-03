@@ -92,3 +92,28 @@ def test_small_budget_keeps_markets_whose_cheap_side_fits():
     m = market(rewards_min_size=20, tokens=[{"token_id": "1", "outcome": "Yes", "price": 0.5},
                                             {"token_id": "2", "outcome": "No", "price": 0.5}])
     assert prefilter(m, small, NOW) == "minimum size too big for our budget"
+
+
+def test_scan_lists_good_pools_whose_minimum_does_not_fit(monkeypatch):
+    from rewards_bot import scanner, polymarket as pm
+    c = config_mod.Config(min_daily_rate=10, max_market_usd=6, bankroll=25, reserve=1, max_markets=4,
+                          scan_min_days_to_end=3, scan_max_day_move=0.10)
+    small = market(condition_id="s", market_slug="small", rewards_min_size=20)    # 20 x 0.40 = $8 > $6
+    big = market(condition_id="b", market_slug="big", rewards_min_size=200,
+                 rewards_config=[{"rate_per_day": 500}])                            # $80: more than all
+    monkeypatch.setattr(pm, "rewards_markets", lambda pages: [small, big])
+    monkeypatch.setattr(pm, "order_book", lambda t: {"bids": [{"price": "0.39", "size": "100"}],
+                                                     "asks": [{"price": "0.41", "size": "100"}]})
+    monkeypatch.setattr(scanner, "_end", lambda m: None)
+    out = scanner.scan(c)
+    assert [r["slug"] for r in out["too_big"]] == ["small"]       # $80 doesn't fit even one market
+    r = out["too_big"][0]
+    assert r["min_cost"] == 8.0 and r["too_big"] and "per market" in r["skip"]
+    assert out["picks"] == [] and out["per_market"] == 6
+
+
+def test_min_order_text():
+    import pytest
+    cp = pytest.importorskip("control_panel")
+    assert cp.min_order_text(20, 0.24) == "20 sh · $4.80"
+    assert cp.min_order_text(None, 0.5) == "-"

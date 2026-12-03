@@ -57,6 +57,18 @@ def _end(m: dict) -> dt.datetime | None:
             return None
 
 
+def min_cost(m: dict) -> float:
+    """Dollars for the smallest order that earns rewards: the minimum shares on the cheaper side."""
+    try:
+        price = float((m.get("tokens") or [{}])[0].get("price") or 0)
+        return float(m.get("rewards_min_size") or 0) * min(price, 1 - price)
+    except (TypeError, ValueError, IndexError):
+        return 0.0
+
+
+TOO_BIG = "minimum size too big for our budget"
+
+
 def prefilter(m: dict, cfg, now: dt.datetime) -> str | None:
     """Reason to drop a market before reading its book, or None to keep it."""
     rate = _rate(m)
@@ -76,7 +88,7 @@ def prefilter(m: dict, cfg, now: dt.datetime) -> str | None:
     if not (0.04 <= price <= 0.96):
         return "price near 0 or 1"
     if min_size * min(price, 1 - price) > cfg.max_market_usd:   # even the cheaper side won't fit
-        return "minimum size too big for our budget"
+        return TOO_BIG
     if abs(float(m.get("one_day_price_change") or 0)) > cfg.scan_max_day_move:
         return "moved too much in the last day"
     end = _end(m)
@@ -85,6 +97,18 @@ def prefilter(m: dict, cfg, now: dt.datetime) -> str | None:
     if end is not None and (end - now).total_seconds() < cfg.scan_min_days_to_end * 86400:
         return "ends too soon"
     return None
+
+
+def _prefilter_except_size(m: dict, cfg, now) -> str | None:
+    """prefilter() with the budget check switched off."""
+    return prefilter(m, _with_budget(cfg, float("inf")), now)
+
+
+def _with_budget(cfg, per_market: float):
+    import copy
+    c = copy.copy(cfg)
+    c.max_market_usd = per_market
+    return c
 
 
 def evaluate(m: dict, cfg) -> dict | None:
@@ -117,6 +141,7 @@ def evaluate(m: dict, cfg) -> dict | None:
             "min_size": params.min_size, "max_spread": params.max_spread, "mid": round(book.mid, 4),
             "spread": round(book.best_ask - book.best_bid, 4), "sides": len(quotes),
             "cost": round(cost, 2), "share": round(share, 4), "est_day": round(est, 2),
+            "min_cost": round(min_cost(m), 2),
             "end": end.strftime("%Y-%m-%d") if end else "", "volume_24h": round(float(m.get("volume_24hr") or 0))}
 
 
@@ -135,8 +160,25 @@ def scan(cfg, log=None, max_books: int = 250) -> dict:
             keep.append(m)
     keep.sort(key=_rate, reverse=True)
     keep = keep[:max_books]
+    # Good pools left out only because their minimum order costs more than one market's budget:
+    # rank the biggest few as if the budget fit, to show what fewer, bigger markets would earn.
+    big = []
+    for m in markets:
+        if prefilter(m, cfg, now) != TOO_BIG:
+            continue
+        mc = min_cost(m)
+        if mc <= max(0.0, cfg.bankroll - cfg.reserve) and _prefilter_except_size(m, cfg, now) is None:
+            big.append((m, mc))
+    big.sort(key=lambda x: _rate(x[0]), reverse=True)
+    big = big[:12]
     with ThreadPoolExecutor(max_workers=8) as ex:
         rows = [r for r in ex.map(lambda m: evaluate(m, cfg), keep) if r]
+        too_big = [r for r in ex.map(lambda x: evaluate(x[0], _with_budget(cfg, x[1] * 1.02 + 0.01)), big)
+                   if r]
+    for r in too_big:
+        r["skip"] = f"minimum ${r['min_cost']:.2f} > ${cfg.max_market_usd:g} per market"
+        r["too_big"] = True
+    too_big.sort(key=lambda r: r["est_day"], reverse=True)
     rows.sort(key=lambda r: r["est_day"], reverse=True)
 
     # Pick greedily by $/day within the bankroll, then confirm each with the CLOB (open, end date).
@@ -167,7 +209,9 @@ def scan(cfg, log=None, max_books: int = 250) -> dict:
     out = {"scanned_at": time.time(), "took_s": round(time.time() - t0, 1),
            "markets_seen": len(markets), "books_read": len(keep), "dropped": dropped,
            "budget": round(max(0.0, cfg.bankroll - cfg.reserve), 2),
-           "picks": [r["condition_id"] for r in picks], "candidates": rows[:40]}
+           "per_market": round(cfg.max_market_usd, 2),
+           "picks": [r["condition_id"] for r in picks], "candidates": rows[:40],
+           "too_big": too_big[:8]}
     if log is not None:
         log.event("scan", seen=len(markets), books=len(keep), took_s=out["took_s"],
                   picks=[f"{r['slug']} (${r['est_day']}/day, ${r['cost']})" for r in picks])

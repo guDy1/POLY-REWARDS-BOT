@@ -68,7 +68,10 @@ Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's 
   far), **Fills**, and an **Event log**. Everything refreshes every second from the files in `state/`.
 - **Reset session…** (when stopped) moves `state/` to `state_archive/<date>/` so the next run starts from zero, e.g. after the
   stop-loss fired or when the bankroll changed. Archived sessions still count in the Results tab.
-- The **Markets** tab shows each market's **Order cost** (shares x price of our open orders).
+- The **Markets** tab shows each market's **Order cost** (shares x price of our open orders) and **Min order**: the
+  fewest shares that earn rewards there and what they cost on the cheaper side.
+- The **Scanner** tab shows each candidate's **Min cost**, and in orange the best pools it left out because their
+  minimum order costs more than one market's share of the bankroll, with what a minimum order there would earn.
 - A **Results** tab adds up every session of each bot (current and archived): run time, trading P&L, rewards (paid, or
   estimated at 25% in paper), total, ROI, $/hour, fills, and sessions won / lost. The old $500 paper bot is not
   included.

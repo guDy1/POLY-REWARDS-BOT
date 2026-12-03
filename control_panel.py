@@ -560,6 +560,15 @@ class EventFeed:
             self.stop_loss = rec
 
 
+def min_order_text(min_size, mid):
+    """The smallest order that earns rewards in a market: shares, and dollars on the cheaper side."""
+    if not isinstance(min_size, (int, float)) or min_size <= 0:
+        return "-"
+    if isinstance(mid, (int, float)) and 0 < mid < 1:
+        return f"{min_size:g} sh · {money(min_size * min(mid, 1 - mid))}"
+    return f"{min_size:g} sh"
+
+
 def orders_cost(quotes):
     """$ shares x price of orders written like "BUY YES 20@0.24" (buys: cash they tie up;
     sells: what they pay if filled)."""
@@ -945,9 +954,10 @@ class Panel:
         nb.add(mk, text="  Markets  ")
         cols = [("market", "Market", 250), ("status", "Status", 170), ("mid", "Mid", 50),
                 ("yes", "Yes held", 62), ("no", "No held", 62), ("orders", "Our orders", 200),
-                ("cost", "Order cost", 80), ("share", "Est. share", 72), ("day", "$/day (25%)", 92),
+                ("cost", "Order cost", 80), ("min", "Min order", 100), ("share", "Est. share", 72),
+                ("day", "$/day (25%)", 92),
                 ("earned", "Rewards (25%)", 104), ("updated", "Updated", 70)]
-        self.mk_tree = self.make_tree(mk, cols, right=("mid", "yes", "no", "cost", "share", "day",
+        self.mk_tree = self.make_tree(mk, cols, right=("mid", "yes", "no", "cost", "min", "share", "day",
                                                        "earned"), stretch=("market", "orders"))
         self.mk_tree.tag_configure("quoting", foreground=self.GREEN)
         self.mk_tree.tag_configure("skipped", foreground=self.GREY)
@@ -976,10 +986,12 @@ class Panel:
         self.scan_lbl.pack(fill="x", pady=(0, 4))
         cols = [("pick", "", 26), ("market", "Market", 330), ("day", "$/day (25%)", 85),
                 ("cost", "Order cost", 80), ("share", "Est. share", 75), ("pool", "Pool $/day", 80),
-                ("min", "Min shares", 75), ("mid", "Mid", 55), ("end", "Ends", 90)]
+                ("min", "Min shares", 75), ("mincost", "Min cost", 70), ("mid", "Mid", 55),
+                ("end", "Ends", 90)]
         self.scan_tree = self.make_tree(scf, cols, right=("day", "cost", "share", "pool", "min",
-                                                          "mid"), stretch=("market",))
+                                                          "mincost", "mid"), stretch=("market",))
         self.scan_tree.tag_configure("picked", foreground=self.GREEN)
+        self.scan_tree.tag_configure("toobig", foreground="#d97706")
         self.scan_empty = ttk.Label(self.scan_tree, text="No scan yet. The bot scans when it starts "
                                     "and then every SCAN_EVERY_MIN minutes.", foreground=self.GREY)
         self.scan_mtime = None
@@ -1307,15 +1319,20 @@ class Panel:
             f"{data.get('markets_seen', 0):,} rewarded markets, {data.get('books_read', 0)} "
             f"books read, {len(picks)} picked within ${data.get('budget', 0):g}."
             + (f"  Next scan ~{fmt_time(nxt, '%H:%M')}." if nxt else "")
-            + "  Estimates are optimistic."))
-        for r in data.get("candidates") or []:
+            + "  Estimates are optimistic."
+            + (f"\nOrange: good pools left out because their minimum order costs more than the "
+               f"${data.get('per_market', 0):g} each market gets (their $/day is what a minimum "
+               "order would earn). Fewer markets would fit them." if data.get("too_big") else "")))
+        for r in (data.get("candidates") or []) + (data.get("too_big") or []):
             picked = bool(r.get("picked"))
             name = pretty_market(r.get("slug")) + (f"  ({r['skip']})" if r.get("skip") else "")
             tree.insert("", "end", values=(
                 "✓" if picked else "", name, money(REWARD_FACTOR * r["est_day"]) if isinstance(r.get("est_day"), (int, float)) else "-",
                 money(r.get("cost")), f"{r.get('share', 0):.1%}", money(r.get("pool_day")),
-                f"{r.get('min_size', 0):g}", f"{r.get('mid', 0):.3f}", r.get("end", "")),
-                tags=("picked",) if picked else ())
+                f"{r.get('min_size', 0):g}",
+                money(r["min_cost"]) if isinstance(r.get("min_cost"), (int, float)) else "-",
+                f"{r.get('mid', 0):.3f}", r.get("end", "")),
+                tags=("picked",) if picked else ("toobig",) if r.get("too_big") else ())
         self.place_empty(tree, self.scan_empty)
 
     def render_markets(self):
@@ -1350,6 +1367,7 @@ class Panel:
                    ",  ".join(quotes) if (quotes and kind == "quoting") else
                    ("none" if "on_book" in q and kind == "quoting" else "-"),
                    money(orders_cost(quotes)) if (quotes and kind == "quoting") else "-",
+                   min_order_text(q.get("min_size"), q.get("mid")),
                    f"{q['est_share']:.1%}" if isinstance(q.get("est_share"), (int, float))
                    and kind == "quoting" else "-",
                    money(REWARD_FACTOR * q["est_reward_day"]) if kind == "quoting"
