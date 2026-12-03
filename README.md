@@ -81,7 +81,7 @@ run the paper bot with the same amount as the live one and compare. Each tab has
 Markets / Fills / Scanner / Event log, and only sees and stops its own process. A setting can be changed per tab with a
 `BOTpaper_` or `BOTlive_` line in `.env`, e.g. `BOTpaper_LOOP_S=30`.
 
-The $100 and $500 tabs were removed in v1.18. Their files stay where they were (`state\` next to the exe and
+The $100 and $500 tabs were removed in v1.17. Their files stay where they were (`state\` next to the exe and
 `paper-500\`). If one of those bots is still running, a note at the top of the window says so and **Stop them** ends it.
 
 Closing the window asks whether to keep the bot running. Re-open the panel any time and it picks the bot back up, including

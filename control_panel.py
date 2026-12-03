@@ -198,7 +198,7 @@ PROFILES = [
     BotProfile("paper", "Paper", os.path.join(BASE_DIR, "paper"), settings=dict(SHARED),
                modes=["Paper trading (no money)"], sizable=True),
 ]
-# Tabs before v1.18. No longer shown, but a bot still running from one of them is found and can
+# Tabs before v1.17. No longer shown, but a bot still running from one of them is found and can
 # be stopped (see App.check_old_bots), and their files stay where they are.
 OLD_PROFILES = [
     BotProfile(MAIN_KEY, "$100 bot", BASE_DIR, modes=PAPER_MODES),
@@ -1554,7 +1554,7 @@ class App:
         self.update_btn = ttk.Button(bar, text="Update…", command=self.run_update)
         self.update_btn.pack(side="right")
 
-        # Shown only while a bot from a tab that no longer exists ($100 / $500, before v1.18)
+        # Shown only while a bot from a tab that no longer exists ($100 / $500, before v1.17)
         # is still running, so it can be stopped from here.
         self.old_bar = ttk.Frame(root, padding=(16, 6, 16, 0))
         self.old_lbl = ttk.Label(self.old_bar, text="", foreground="#b45309")
@@ -1592,7 +1592,7 @@ class App:
         self.old_running = found
         if found:
             names = " and ".join(p.title for p in found)
-            self.old_lbl.config(text=f"The old {names} (tabs removed in v1.18) is still running "
+            self.old_lbl.config(text=f"The old {names} (tabs removed in v1.17) is still running "
                                      "in the background. Its files stay where they are.")
             if not self.old_bar.winfo_ismapped():
                 self.old_bar.pack(fill="x", before=self.tabs)
