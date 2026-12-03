@@ -69,16 +69,20 @@ Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's 
 - **New test…** (when stopped) moves `state/` to `state_archive/<date>/` so the next run starts from zero, e.g. after the
   stop-loss fired or when switching from paper to live.
 
-**Two bots, two tabs.** The window has a big tab per bot, both running the same code side by side:
+**Two tabs: Live and Paper.** Both run the same code with the same settings, side by side:
 
-| Tab | Folder | Settings |
+| Tab | Folder | Mode |
 |---|---|---|
-| **$100 bot** | `state\`, `state_console.log` next to the exe | `.env` (defaults: $100 bankroll, $15 reserve, 4 markets, -$10 stop) |
-| **$500 bot** | everything inside `paper-500\` | $500 bankroll, $50 reserve, up to 20 markets at $50, -$50 stop; paper or dry run only |
+| **Live** (first) | `live\` | real money only (see Live trading) |
+| **Paper** | `paper\` | paper trading only, no money |
 
-Each tab has its own Start / Pause / Stop, cards and Markets / Fills / Scanner / Event log, and only sees and stops its own
-process. Change a $500 setting with a `BOT500_` line in `.env`, e.g. `BOT500_MAX_MARKETS=15`. The $500 bot has no live mode
-because two live bots on one wallet would cancel each other's orders.
+Each tab has its own **Bankroll** and **Stop-loss** boxes (type any amount, and `10%` or a dollar amount), so you can
+run the paper bot with the same amount as the live one and compare. Each tab has its own Start / Pause / Stop, cards and
+Markets / Fills / Scanner / Event log, and only sees and stops its own process. A setting can be changed per tab with a
+`BOTpaper_` or `BOTlive_` line in `.env`, e.g. `BOTpaper_LOOP_S=30`.
+
+The $100 and $500 tabs were removed in v1.18. Their files stay where they were (`state\` next to the exe and
+`paper-500\`). If one of those bots is still running, a note at the top of the window says so and **Stop them** ends it.
 
 Closing the window asks whether to keep the bot running. Re-open the panel any time and it picks the bot back up, including
 one started with `start_paper.bat` (shown as "started outside the panel"; its numbers are live and Stop ends it).
