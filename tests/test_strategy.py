@@ -132,9 +132,32 @@ def test_orders_grow_to_use_a_bigger_budget():
     params = RewardParams(20, 3.5, 50)
     q = desired_quotes(book, params, 0.01, 0, 0, QuoteSettings(max_market_usd=10, fill_budget=True), 5)
     yes = [x for x in q if x.token == "YES"][0]
-    assert yes.size == 25            # $5 per side / 0.20, more than the 20-share minimum
+    assert yes.size == 50            # all $10 / 0.20: 20 NO at 0.78 ($15.60) doesn't fit, so none is kept for it
+    assert [x.token for x in q] == ["YES"]
     q = desired_quotes(book, params, 0.01, 0, 0, QuoteSettings(max_market_usd=10), 5)
     assert [x for x in q if x.token == "YES"][0].size == 20
+
+
+def test_fill_budget_uses_whole_budget_on_the_only_affordable_side():
+    """The Dec 3 bug: $4.73 for a market at 11c gave 21 YES ($2.31), half kept for an unaffordable NO."""
+    from rewards_bot.strategy import Book, RewardParams, QuoteSettings, desired_quotes
+    book = Book(bids=[(0.11, 500)], asks=[(0.12, 500)])
+    q = desired_quotes(book, RewardParams(20, 4.5, 300), 0.01, 0, 0,
+                       QuoteSettings(max_market_usd=4.73, fill_budget=True), 1.0)
+    assert [(x.token, x.side, x.size) for x in q] == [("YES", "BUY", 43)]
+
+
+def test_fill_budget_picks_two_sides_near_50c_and_one_side_when_cheap():
+    from rewards_bot.strategy import Book, RewardParams, QuoteSettings, desired_quotes
+    s = QuoteSettings(max_market_usd=40, fill_budget=True)
+    # Near 50c both sides cost the same: two-sided scores fully, one side only 1/3.
+    q = desired_quotes(Book(bids=[(0.49, 500)], asks=[(0.51, 500)]), RewardParams(20, 4.5, 100), 0.01,
+                       0, 0, s, 1.0)
+    assert sorted((x.token, x.size) for x in q) == [("NO", 40), ("YES", 40)]
+    # At 20c, 210 YES shares at 1/3 score beat 40 + 40 two-sided.
+    q = desired_quotes(Book(bids=[(0.19, 500)], asks=[(0.21, 500)]), RewardParams(20, 4.5, 100), 0.01,
+                       0, 0, s, 1.0)
+    assert [(x.token, x.size) for x in q] == [("YES", 210)]
 
 
 def test_exit_depth_counts_bids_within_2c_of_the_best():
