@@ -249,3 +249,21 @@ def test_panel_sends_settings_to_a_running_bot(tmp_path):
     assert sent["bankroll"] == "all" and sent["stop_loss"] == "$3" and sent["position_stop"] == ""
     assert sent["run_for_s"] == 6 * 3600 and sent["max_markets"] == 5 and sent["hedge_after_min"] == 1
     assert sent["back_ticks"] == 1
+
+
+def test_open_pnl_falls_back_to_the_buy_fill_price():
+    import control_panel as cp
+    q = {"market": "pedro", "mid": 0.125, "pos_yes": 20.0, "pos_no": 0.0}   # older bot: no yes_entry
+    assert cp.open_pnl_text(q) == "?"
+    value, pnl, n, unknown = cp.open_pnl(q, {"YES": 0.13})
+    assert (round(value, 2), round(pnl, 2), n, unknown) == (2.5, -0.1, 1, 0)
+    assert cp.open_pnl_text(q, {"YES": 0.13}) == cp.money(-0.1, True)
+    assert cp.open_pnl(dict(q, yes_entry=0.10))[1] > 0          # the bot's own average wins
+
+
+def test_market_links():
+    import control_panel as cp
+    assert cp.slug_of_iid("m:pedro-sanchez") == "pedro-sanchez"
+    assert cp.slug_of_iid("s3|bitcoin-puzzle") == "bitcoin-puzzle"
+    assert cp.slug_of_iid("e7|") == "" and cp.slug_of_iid("I001") == ""
+    assert cp.market_url("bitcoin-puzzle") == "https://polymarket.com/market/bitcoin-puzzle"

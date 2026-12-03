@@ -1220,7 +1220,7 @@ class Bot:
 
 
 def _bot_version() -> str:
-    """The exe's version ("1.27") when packaged, "" from source."""
+    """The exe's version ("1.28") when packaged, "" from source."""
     try:
         import updater
         return updater.running_version()

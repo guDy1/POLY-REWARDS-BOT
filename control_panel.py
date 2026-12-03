@@ -519,6 +519,7 @@ class EventFeed:
         self.markets = {}          # slug -> {"quote": rec, "status": (kind, why, epoch), "seen": epoch}
         self.paid = {}             # live: date -> reward $ Polymarket reports for that day
         self.fills = []
+        self.buys = {}             # slug -> {"YES"/"NO": price of the last buy fill in the log}
         self.last_start = None
         self.last_epoch = 0.0
         self.stop_loss = None
@@ -576,6 +577,9 @@ class EventFeed:
             m["exiting"] = True
         elif ev in ("paper_fill", "fill"):
             self.fills.append(rec)
+            px = rec.get("price")
+            if rec.get("side") == "BUY" and isinstance(px, (int, float)) and 0 < px < 1 and slug:
+                self.buys.setdefault(slug, {})[rec.get("token", "")] = px
         elif ev == "rewards":
             self.paid[rec.get("date", "?")] = paid_total(rec.get("data"))
         elif ev == "start":
@@ -594,21 +598,50 @@ def min_order_text(min_size, mid):
     return f"{min_size:g} sh"
 
 
-def open_pnl(q):
-    """(value at mid, P&L against the average buy price, shares held) of one market's quote event."""
+def open_pnl(q, buys=None):
+    """(value at mid, P&L against the buy price, positions held, positions with no known buy price)
+    of one market's quote event. The buy price is the bot's average from Polymarket (yes_entry /
+    no_entry), or else the last buy fill seen in the log (`buys`: {"YES": price, "NO": price})."""
     mid = q.get("mid")
     if not isinstance(mid, (int, float)):
-        return 0.0, 0.0, 0
+        return 0.0, 0.0, 0, 0
+    buys = buys or {}
     value = pnl = 0.0
-    n = 0
-    for pos_k, ent_k, px in (("pos_yes", "yes_entry", mid), ("pos_no", "no_entry", 1 - mid)):
+    n = unknown = 0
+    for tok, pos_k, ent_k, px in (("YES", "pos_yes", "yes_entry", mid), ("NO", "pos_no", "no_entry", 1 - mid)):
         sh = q.get(pos_k) or 0
         if sh > 0.01:
             n += 1
             value += sh * px
-            if isinstance(q.get(ent_k), (int, float)):
-                pnl += sh * (px - q[ent_k])
-    return value, pnl, n
+            entry = q.get(ent_k) if isinstance(q.get(ent_k), (int, float)) else buys.get(tok)
+            if isinstance(entry, (int, float)) and entry > 0:
+                pnl += sh * (px - entry)
+            else:
+                unknown += 1
+    return value, pnl, n, unknown
+
+
+def open_pnl_text(q, buys=None):
+    """The Markets tab's Open P&L cell."""
+    if not q:
+        return "-"
+    _, pnl, n, unknown = open_pnl(q, buys)
+    if not n:
+        return "-"
+    return "?" if unknown == n else money(pnl, True)
+
+
+def slug_of_iid(iid):
+    """The market slug kept in a table row's id ("m:<slug>" or "<n>|<slug>")."""
+    iid = str(iid or "")
+    if iid.startswith("m:"):
+        return iid[2:]
+    return iid.split("|", 1)[1] if "|" in iid else ""
+
+
+def market_url(slug):
+    """The market's page on Polymarket."""
+    return f"https://polymarket.com/market/{slug}" if slug else ""
 
 
 def orders_cost(quotes):
@@ -1099,7 +1132,31 @@ class Panel:
         tree.configure(yscrollcommand=sb.set)
         tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        if "market" in [c[0] for c in cols]:
+            self.link_market_column(tree)
         return tree
+
+    def link_market_column(self, tree):
+        """A click on a market's name opens its page on Polymarket (hand cursor over the names)."""
+        col = "#" + str(list(tree["columns"]).index("market") + 1)
+
+        def slug_at(event):
+            if tree.identify_region(event.x, event.y) != "cell" or tree.identify_column(event.x) != col:
+                return None
+            return slug_of_iid(tree.identify_row(event.y))
+
+        def click(event):
+            slug = slug_at(event)
+            if slug:
+                import webbrowser
+                webbrowser.open(market_url(slug))
+
+        def hover(event):
+            tree.configure(cursor="hand2" if slug_at(event) else "")
+
+        tree.bind("<Button-1>", click, add="+")
+        tree.bind("<Motion>", hover, add="+")
+        tree.heading("market", text=tree.heading("market", "text") + "  (click to open)")
 
     # ---- state ---------------------------------------------------------------
     def managed_alive(self):
@@ -1331,9 +1388,13 @@ class Panel:
             for k in ("rewards", "total"):
                 show(k, "-", "paper mode only", signed=False,
                      color=self.GREY)
-        value, opnl, n = self.open_positions()
-        if n:
-            show("open", opnl, f"{n} position{'s' * (n != 1)} worth {money(value)} at mid, vs buy price")
+        value, opnl, n, unknown = self.open_positions()
+        if n and unknown == n:
+            show("open", "?", f"{n} position{'s' * (n != 1)} worth {money(value)} at mid; buy price "
+                 "not known yet", signed=False, color=self.GREY)
+        elif n:
+            show("open", opnl, f"{n} position{'s' * (n != 1)} worth {money(value)} at mid, vs buy price"
+                 + (f" ({unknown} without a buy price)" if unknown else ""))
         else:
             show("open", "-", "no shares held", signed=False, color=self.GREY)
         self.render_rate(rep if paper else None, pnl, equity, show)
@@ -1352,14 +1413,14 @@ class Panel:
     def open_positions(self):
         """(value at mid, P&L vs buy price, positions) over the markets in the last quotes."""
         value = pnl = 0.0
-        n = 0
+        n = unknown = 0
         for m in self.feed.markets.values():
             q = m.get("quote") or {}
             if (m.get("status") or ("",))[0] == "dropped":
                 continue
-            v, p_, k = open_pnl(q)
-            value, pnl, n = value + v, pnl + p_, n + k
-        return value, pnl, n
+            v, p_, k, u = open_pnl(q, self.feed.buys.get(q.get("market")))
+            value, pnl, n, unknown = value + v, pnl + p_, n + k, unknown + u
+        return value, pnl, n, unknown
 
     def render_rate(self, rep, pnl, equity, show):
         """Total run time, and P&L per hour and ROI over that time."""
@@ -1417,7 +1478,7 @@ class Panel:
         for r in (data.get("candidates") or []) + (data.get("too_big") or []):
             picked = bool(r.get("picked"))
             name = pretty_market(r.get("slug")) + (f"  ({r['skip']})" if r.get("skip") else "")
-            tree.insert("", "end", values=(
+            tree.insert("", "end", iid=f"s{len(tree.get_children())}|{r.get('slug', '')}", values=(
                 "✓" if picked else "", name, money(r["est_day"]) if isinstance(r.get("est_day"), (int, float)) else "-",
                 money(r.get("cost")), f"{r.get('share', 0):.1%}", money(r.get("pool_day")),
                 f"{r.get('min_size', 0):g}",
@@ -1462,7 +1523,7 @@ class Panel:
                    and kind == "quoting" else "-",
                    money(q["est_reward_day"]) if kind == "quoting"
                    and isinstance(q.get("est_reward_day"), (int, float)) else "-",
-                   money(open_pnl(q)[1], True) if q and open_pnl(q)[2] else "-",
+                   open_pnl_text(q, self.feed.buys.get(slug)),
                    fmt_time(max(ep, m["seen"]), "%H:%M:%S"))
             want.append((slug, row, tag))
         want.sort(key=lambda x: (x[2] != "quoting", x[0]))
@@ -1499,7 +1560,8 @@ class Panel:
         for f in self.feed.fills[self.fills_shown:]:
             p, s = f.get("price"), f.get("size")
             val = p * s if isinstance(p, (int, float)) and isinstance(s, (int, float)) else None
-            self.fill_tree.insert("", 0, values=(fmt_time(f["_epoch"]), pretty_market(
+            self.fill_tree.insert("", 0, iid=f"f{self.fills_shown}-{id(f)}|{f.get('market', '')}",
+                                  values=(fmt_time(f["_epoch"]), pretty_market(
                 f.get("market")), f.get("token", ""), f.get("side", ""), f"{p:g}" if p else "",
                 f"{s:g}" if s else "", money(val)), tags=(f.get("side", ""),))
         self.fills_shown = len(self.feed.fills)
@@ -1514,7 +1576,9 @@ class Panel:
                               "info_error") else "good" if ev in ("paper_fill", "fill", "start",
                                                                   "resumed") \
             else "quiet" if ev in QUIET_EVENTS else ""
-        self.ev_tree.insert("", 0, values=describe(rec), tags=(tag,))
+        self.ev_seq = getattr(self, "ev_seq", 0) + 1
+        self.ev_tree.insert("", 0, iid=f"e{self.ev_seq}|{rec.get('market') or ''}", values=describe(rec),
+                            tags=(tag,))
 
     def rebuild_events(self):
         self.ev_tree.delete(*self.ev_tree.get_children())
