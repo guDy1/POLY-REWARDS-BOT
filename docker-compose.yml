@@ -1,0 +1,75 @@
+# Headless rewards bot in Docker, with all of its traffic going through Mullvad (WireGuard) via Gluetun.
+# Settings and keys come from .env (never committed). Each bot writes its state to
+# docker-data/<name>/state on the host, so you can read the numbers there.
+#
+#   docker compose up -d paper                  # VPN + paper bot (no money, no keys)
+#   docker compose logs -f gluetun paper
+#   docker compose stop paper                   # cancels its orders and exits
+#   docker compose --profile live up -d live    # VPN + live bot: real money, needs the keys in .env
+#
+# Kill switch: the bots have no network of their own (network_mode: service:gluetun). They use
+# Gluetun's, and Gluetun's firewall drops everything that doesn't go through the WireGuard tunnel.
+# If the tunnel drops, the bots lose the internet; they never fall back to your normal connection.
+#
+# The live bot keeps its location check, which now sees the Mullvad exit: pick a server
+# (MULLVAD_COUNTRIES / MULLVAD_CITIES) in a country where Polymarket allows trading.
+# Don't run the live bot here and in the Windows panel's Live tab at the same time: two live
+# bots on one wallet cancel each other's orders.
+
+x-bot: &bot
+  build: .
+  image: poly-rewards-bot:latest
+  network_mode: "service:gluetun"   # all traffic through the VPN container, nothing else
+  depends_on:
+    gluetun:
+      condition: service_healthy    # don't start before the tunnel is up
+      restart: true                 # restart the bot when Gluetun restarts (it would lose its network)
+  restart: unless-stopped
+  stop_grace_period: 30s            # time to cancel orders on the way out
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+
+services:
+  gluetun:
+    image: qmcgaw/gluetun:v3.41.3
+    container_name: rewards-vpn
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    environment:
+      VPN_SERVICE_PROVIDER: mullvad
+      VPN_TYPE: wireguard
+      WIREGUARD_PRIVATE_KEY: ${MULLVAD_WG_PRIVATE_KEY:?set MULLVAD_WG_PRIVATE_KEY in .env}
+      WIREGUARD_ADDRESSES: ${MULLVAD_WG_ADDRESSES:?set MULLVAD_WG_ADDRESSES in .env}
+      SERVER_COUNTRIES: ${MULLVAD_COUNTRIES:?set MULLVAD_COUNTRIES in .env (the VPN exit country)}
+      SERVER_CITIES: ${MULLVAD_CITIES:-}
+      TZ: ${TZ:-UTC}
+      # Gluetun's firewall is always on: only the tunnel gets out. No ports are published,
+      # so nothing from outside can reach the bots either.
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+  paper:
+    <<: *bot
+    container_name: rewards-paper
+    environment:
+      MODE: paper
+      DRY_RUN: "true"
+    volumes:
+      # .env is mounted read-only rather than passed with env_file: docker's env_file doesn't
+      # understand the `# comments` after values, and this keeps the keys out of `docker inspect`.
+      - ./.env:/app/.env:ro
+      - ./docker-data/paper/state:/app/state
+
+  live:
+    <<: *bot
+    container_name: rewards-live
+    profiles: ["live"]              # only starts when asked for by name
+    environment:
+      MODE: live
+      DRY_RUN: "false"
+    volumes:
+      - ./.env:/app/.env:ro
+      - ./docker-data/live/state:/app/state
