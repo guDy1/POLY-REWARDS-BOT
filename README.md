@@ -197,6 +197,11 @@ counting the share as at most `SCAN_MAX_SHARE` (50%), and picks the best until `
 bot keeps quoting only the sell side until they are gone. Results are in `state/scanner.json` and the panel's **Scanner** tab.
 Set `AUTO_MARKETS=false` to quote the markets in `markets.json` instead.
 
+Polymarket's list of rewarded markets can lag a pool change. Before picking a market the scanner reads the pool from
+the market's own page, the same number the bot checks, and skips it if the pool is now under `MIN_DAILY_RATE`. If a
+picked market still can't be quoted (pool cut, closed, ending soon), the bot logs "Replaced", leaves it out of scans
+for an hour and scans again straight away, so its slot doesn't sit empty until the next scheduled scan.
+
 ### Go / no-go after 7 days
 Scale up only if rewards earned minus fill losses is positive and real rewards are at least 25% of the bot's `est_reward_day`.
 The share estimate is rough: it only sees aggregated price levels, so it likely overstates our share.

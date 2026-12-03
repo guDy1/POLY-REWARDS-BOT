@@ -803,7 +803,7 @@ def describe(rec):
              "post_failed": "Order rejected", "rewards": "Rewards (Polymarket)",
              "exit_only": "Selling off", "dropped": "Dropped", "scan_error": "Scan error",
              "kill_switch": "KILL SWITCH", "kill_sell": "Kill: market sell",
-             "settings_changed": "Settings changed", "settings_error": "Settings NOT applied",
+             "replaced": "Replaced (can't quote)", "settings_changed": "Settings changed", "settings_error": "Settings NOT applied",
              "position_stop": "POSITION STOP", "position_stop_sell": "Position stop: market sell", "kill_done": "Kill: done",
              "buy_filled_wait": "Buy filled, waiting"}
     return (fmt_time(rec["_epoch"]), names.get(ev, ev), pretty_market(rec["market"])

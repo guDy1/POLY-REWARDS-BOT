@@ -519,3 +519,23 @@ def test_settings_applied_while_running(tmp_path, monkeypatch):
     assert c.bankroll == 25
     events = [json.loads(l)["event"] for l in (tmp_path / "events.jsonl").read_text().splitlines()]
     assert events.count("settings_changed") == 2 and "settings_error" in events
+
+
+def test_a_pick_the_bot_cannot_quote_is_replaced_at_once(tmp_path, monkeypatch):
+    from rewards_bot.strategy import Book
+    monkeypatch.setattr(pm, "geoblock", lambda: {"blocked": False, "country": "PT"})
+    monkeypatch.setattr(pm, "make_client", lambda cfg: FakeClient())
+    monkeypatch.setattr(bot_mod.Bot, "cash", lambda self: 20.0)
+    monkeypatch.setattr(bot_mod.Bot, "open_orders", lambda self, cid: [])
+    monkeypatch.setattr(bot_mod.Bot, "refresh_infos", lambda self: None)
+    monkeypatch.setattr(bot_mod.Bot, "positions", lambda self: {})
+    monkeypatch.setattr(pm, "order_book", lambda t: {"bids": [{"price": "0.39", "size": "100"}],
+                                                     "asks": [{"price": "0.41", "size": "100"}]})
+    cfg = live_cfg(tmp_path)
+    cfg.auto_markets = True
+    b = bot_mod.Bot(cfg)
+    b.infos = {"h": pm.MarketInfo("h", "hormuz-22", "q", "Y", "N", 0.01, 5, 20, 6.5, 5.0, True, None)}
+    b.picks = ["h"]
+    b.last_scan = time.time()
+    b.step()
+    assert b.picks == [] and "h" in b.excluded and b.last_scan == 0.0
