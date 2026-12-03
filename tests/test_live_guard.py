@@ -290,3 +290,13 @@ def test_live_fills_are_logged_from_position_changes(tmp_path, monkeypatch):
              if '"fill"' in x]
     assert [(f["side"], f["size"], f["price"], f["held"]) for f in fills] == [
         ("BUY", 20.0, 0.19, 20.0), ("SELL", 20.0, 0.21, 0.0)]
+
+
+def test_held_shares_use_up_the_market_budget():
+    from rewards_bot.strategy import Book, QuoteSettings, RewardParams, desired_quotes
+    assert bot_mod.held_value(20, 0, 0.19, None, 0.185) == pytest.approx(3.8)
+    assert bot_mod.held_value(0, 10, None, None, 0.3) == pytest.approx(7.0)
+    book = Book(bids=[(0.18, 500)], asks=[(0.19, 500)])
+    s = QuoteSettings(max_market_usd=6.0 - 3.8)
+    q = desired_quotes(book, RewardParams(20, 3.5, 5), 0.01, 20, 0, s, 5, yes_entry=0.19)
+    assert [(x.side, x.token, x.price, x.size) for x in q] == [("SELL", "YES", 0.2, 20)]   # no new bid

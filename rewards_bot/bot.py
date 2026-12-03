@@ -589,7 +589,11 @@ class Bot:
 
             params = RewardParams(info.min_size, info.max_spread, info.daily_rate)
             yes_pos, no_pos = pos.get(info.yes_token, 0.0), pos.get(info.no_token, 0.0)
-            self.settings.max_market_usd = max(0.0, min(self.cfg.max_market_usd, available))
+            # Shares already held use up this market's budget: after a fill the bot sells them off
+            # but doesn't buy more there, so a market never holds more than MAX_MARKET_USD.
+            held_cost = held_value(yes_pos, no_pos, self.entry.get(info.yes_token),
+                                   self.entry.get(info.no_token), book.mid)
+            self.settings.max_market_usd = max(0.0, min(self.cfg.max_market_usd - held_cost, available))
             wanted = desired_quotes(book, params, info.tick, yes_pos, no_pos, self.settings, info.min_order,
                                     yes_entry=self.entry.get(info.yes_token), no_entry=self.entry.get(info.no_token))
             if cid in self.exiting:
@@ -730,6 +734,12 @@ class Bot:
                 self.log.event("shutdown", note="cancelled all open orders")
             if self.paper is not None:
                 self.paper.save()
+
+
+def held_value(yes_pos: float, no_pos: float, yes_entry, no_entry, mid: float) -> float:
+    """What the shares held in one market cost (average buy price; the mid if unknown)."""
+    return (yes_pos * (yes_entry if yes_entry else mid)
+            + no_pos * (no_entry if no_entry else 1 - mid))
 
 
 def describe_order(o: dict, tokens: dict) -> str:
