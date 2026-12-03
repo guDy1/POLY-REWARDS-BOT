@@ -166,3 +166,14 @@ def test_exit_depth_counts_bids_within_2c_of_the_best():
     assert exit_depth(b, "YES") == pytest.approx(40 + 19.5)          # 0.37 is 3c away
     assert exit_depth(b, "NO") == pytest.approx(0.58 * 10 + 0.56 * 20)
     assert exit_depth(Book(bids=[], asks=[]), "YES") == 0.0
+
+
+def test_never_buys_below_min_buy_price():
+    from rewards_bot.strategy import Book, RewardParams, QuoteSettings, desired_quotes
+    book = Book(bids=[(0.11, 500)], asks=[(0.12, 500)])
+    q = desired_quotes(book, RewardParams(20, 4.5, 300), 0.01, 0, 0,
+                       QuoteSettings(max_market_usd=50, min_buy_price=0.20), 1.0)
+    assert [(x.token, x.side) for x in q] == [("NO", "BUY")]        # YES at 11c is below the floor
+    q = desired_quotes(book, RewardParams(20, 4.5, 300), 0.01, 0, 0,
+                       QuoteSettings(max_market_usd=50, min_buy_price=0.20, max_buy_price=0.80), 1.0)
+    assert q == []                                                   # NO at 88c is above the cap

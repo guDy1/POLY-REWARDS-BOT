@@ -199,6 +199,7 @@ def evaluate(m: dict, cfg) -> dict | None:
     params = RewardParams(float(m["rewards_min_size"]), float(m["rewards_max_spread"]), rate)
     quotes = desired_quotes(book, params, 0.01, 0, 0, QuoteSettings(max_market_usd=cfg.max_market_usd,
                                                                     max_buy_price=cfg.max_buy_price,
+                                                                    min_buy_price=getattr(cfg, "min_buy_price", 0.0),
                                                                     back_ticks=cfg.back_ticks))
     if not quotes:
         return None

@@ -319,3 +319,12 @@ def test_rules_become_the_bots_settings(tmp_path):
     saved["HEDGE_COOLDOWN_MIN"]["value"] = 45
     (tmp_path / "rules.json").write_text(_j.dumps(saved))
     assert p.settings()["HEDGE_COOLDOWN_MIN"] == "45"
+
+
+def test_min_buy_price_rule_is_off_by_default():
+    import control_panel as cp
+    env = cp.rules_env(cp.rule_defaults())
+    assert env["MIN_BUY_PRICE"] == "0" and env["MAX_BUY_PRICE"] == "0.9"
+    rules = cp.rule_defaults()
+    rules["MIN_BUY_PRICE"] = {"on": True, "value": 0.2}
+    assert cp.rules_env(rules)["MIN_BUY_PRICE"] == "0.2"
