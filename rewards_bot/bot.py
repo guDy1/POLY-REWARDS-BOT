@@ -89,6 +89,7 @@ class Bot:
         self.last_scan = 0.0
         self.picks: list[str] = []
         self.exiting: set[str] = set()
+        self.excluded: dict[str, float] = {}      # picks the bot can't quote -> left out of scans until
         self.pos_stop_until: dict[str, float] = {}    # market -> no buying there until (after a position stop)
         self.pos_stop_fired: dict[str, float] = {}    # token -> when its position stop last sold
         self.last_rewards = 0.0
@@ -425,7 +426,9 @@ class Bot:
         """Pick the markets to quote (AUTO_MARKETS). Keeps the previous picks if the scan fails."""
         self.last_scan = time.time()
         try:
-            result = scanner.scan(self.cfg, self.log)
+            now = time.time()
+            self.excluded = {c: t for c, t in self.excluded.items() if t > now}
+            result = scanner.scan(self.cfg, self.log, exclude=set(self.excluded))
         except Exception as e:
             self.log.event("scan_error", error=repr(e))
             return
@@ -847,6 +850,15 @@ class Bot:
             if why is None and not guard.update(time.time(), book.mid):
                 why = f"price jump, paused until {dt.datetime.fromtimestamp(guard.paused_until, dt.timezone.utc):%H:%M}Z"
 
+            if why and self.tradable(info) and self.cfg.auto_markets and cid in self.picks \
+                    and cid not in self.exiting:
+                # Picked but can't be quoted at all (pool cut, closed, ending): give its slot to
+                # the next market now instead of leaving it empty until the next scan.
+                self.excluded[cid] = time.time() + 3600
+                self.picks.remove(cid)
+                self.log.event("replaced", market=info.slug, why=why,
+                               note="left out of scans for 1 h; scanning for the next market")
+                self.last_scan = 0.0
             if why:
                 self.quoting.discard(cid)
                 if self.skip_reason.get(cid) != why.split(",")[0]:
@@ -1022,7 +1034,7 @@ class Bot:
 
 
 def _bot_version() -> str:
-    """The exe's version ("1.23") when packaged, "" from source."""
+    """The exe's version ("1.24") when packaged, "" from source."""
     try:
         import updater
         return updater.running_version()

@@ -145,7 +145,7 @@ def evaluate(m: dict, cfg) -> dict | None:
             "end": end.strftime("%Y-%m-%d") if end else "", "volume_24h": round(float(m.get("volume_24hr") or 0))}
 
 
-def scan(cfg, log=None, max_books: int = 250) -> dict:
+def scan(cfg, log=None, max_books: int = 250, exclude=()) -> dict:
     """Rank rewarded markets and pick the ones to quote. Returns the scanner.json payload."""
     t0 = time.time()
     now = dt.datetime.now(dt.timezone.utc)
@@ -187,6 +187,9 @@ def scan(cfg, log=None, max_books: int = 250) -> dict:
     for r in rows:
         if len(picks) >= cfg.max_markets:
             break
+        if r["condition_id"] in exclude:
+            r["skip"] = "skipped by the bot a moment ago"
+            continue
         if r["cost"] > budget + 1e-9:
             r["skip"] = "over the remaining budget"
             continue
@@ -197,6 +200,13 @@ def scan(cfg, log=None, max_books: int = 250) -> dict:
             continue
         if not info.accepting_orders:
             r["skip"] = "not accepting orders"
+            continue
+        # The rewards list can lag a pool change; the market's own page is what the bot checks.
+        if abs(info.daily_rate - r["pool_day"]) > 0.01:
+            r["est_day"] = round(r["share"] * info.daily_rate, 2)
+            r["pool_day"] = round(info.daily_rate, 2)
+        if info.daily_rate < cfg.min_daily_rate:
+            r["skip"] = f"pool now ${info.daily_rate:g}/day"
             continue
         if info.end_date_iso:
             end = dt.datetime.fromisoformat(info.end_date_iso.replace("Z", "+00:00"))

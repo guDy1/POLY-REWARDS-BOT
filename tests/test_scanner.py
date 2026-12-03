@@ -117,3 +117,24 @@ def test_min_order_text():
     cp = pytest.importorskip("control_panel")
     assert cp.min_order_text(20, 0.24) == "20 sh · $4.80"
     assert cp.min_order_text(None, 0.5) == "-"
+
+
+def test_scan_rechecks_the_pool_on_the_market_page_and_skips_excluded(monkeypatch):
+    from rewards_bot import scanner, polymarket as pm
+    c = config_mod.Config(min_daily_rate=10, max_market_usd=6, bankroll=25, reserve=1, max_markets=4,
+                          scan_min_days_to_end=3, scan_max_day_move=0.10)
+    a = market(condition_id="a", market_slug="cut", rewards_min_size=10,
+               rewards_config=[{"rate_per_day": 40}])        # the list says $40, the page says $5
+    b = market(condition_id="b", market_slug="ok", rewards_min_size=10)
+    x = market(condition_id="x", market_slug="excluded", rewards_min_size=10)
+    monkeypatch.setattr(pm, "rewards_markets", lambda pages: [a, b, x])
+    monkeypatch.setattr(pm, "order_book", lambda t: {"bids": [{"price": "0.39", "size": "100"}],
+                                                     "asks": [{"price": "0.41", "size": "100"}]})
+    monkeypatch.setattr(scanner, "_end", lambda m: None)
+    rates = {"a": 5.0, "b": 100.0, "x": 100.0}
+    monkeypatch.setattr(pm, "market_info", lambda cid: pm.MarketInfo(
+        cid, cid, "q", "Y", "N", 0.01, 5, 10, 3, rates[cid], True, None))
+    out = scanner.scan(c, exclude={"x"})
+    assert out["picks"] == ["b"]
+    skips = {r["slug"]: r.get("skip") for r in out["candidates"]}
+    assert skips["cut"] == "pool now $5/day" and "skipped by the bot" in skips["excluded"]
