@@ -97,6 +97,8 @@ class Bot:
         self.pause_file = cfg.state_dir / "bot.pause"
         self.stop_file = cfg.state_dir / "bot.stop"
         self.kill_file = cfg.state_dir / "bot.kill"        # panel's Kill switch: sell everything now
+        self.settings_file = cfg.state_dir / "live_settings.json"   # panel's Apply while running
+        self.settings_mtime = None
         self.status_file = cfg.state_dir / "bot_status.json"
         self.paused = False
         self.started_at = time.time()
@@ -643,6 +645,83 @@ class Bot:
                     self.kill_sell(row, {cid: info.protocol}, event="position_stop_sell")
                 pos[token] = 0.0                     # sold: no exit sell for these shares this cycle
 
+    def whole_balance(self) -> float:
+        """Cash plus what the shares held are worth now (live), as at the start with BANKROLL=all."""
+        cash = self.cash()
+        try:
+            held = sum(r["value"] for r in pm.wallet_positions(self.cfg.funder) if not r["redeemable"])
+        except Exception as e:
+            held = 0.0
+            self.log.event("positions_error", error=str(e)[:160])
+        return cash + held
+
+    def settings_pending(self) -> bool:
+        try:
+            return self.settings_file.stat().st_mtime != self.settings_mtime
+        except FileNotFoundError:
+            return False
+
+    def check_live_settings(self):
+        """Settings changed in the panel while running (Apply): bankroll, stop-loss, position stop
+        and run time take effect from the next cycle, without a restart."""
+        try:
+            mt = self.settings_file.stat().st_mtime
+        except FileNotFoundError:
+            return
+        if mt == self.settings_mtime:
+            return
+        self.settings_mtime = mt
+        try:
+            new = json.loads(self.settings_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            self.log.event("settings_error", error=f"could not read live_settings.json: {e}"[:200])
+            return
+        c = self.cfg
+        before = {"bankroll": c.bankroll, "reserve": c.reserve, "max_market_usd": c.max_market_usd,
+                  "max_loss": c.max_loss, "position_stop": c.position_stop or "off",
+                  "run_for_s": c.run_for_s}
+        try:
+            stop = str(new.get("stop_loss") or c.stop_loss or "10%")
+            config_mod.stop_loss_usd(stop, 100.0)
+            pstop = str(new.get("position_stop", c.position_stop) or "").strip()
+            if pstop.lower() == "off":
+                pstop = ""
+            config_mod.position_stop_price(pstop, 0.5)
+            bank = str(new.get("bankroll", "")).strip().lower()
+            if bank == "all":
+                if self.paper is not None or self.client is None:
+                    raise ValueError("Whole balance needs the live account")
+                base = self.whole_balance()
+            elif bank:
+                base = float(bank.replace("$", "").replace(",", "."))
+                if base < 5:
+                    raise ValueError("bankroll under $5")
+            else:
+                base = c.bankroll
+        except ValueError as e:
+            self.log.event("settings_error", error=f"not applied: {e}"[:200])
+            return
+        for k, v in config_mod.live_sizing(base, c.max_markets, stop).items():
+            setattr(c, k, v)
+        c.stop_loss, c.position_stop, c.bankroll_all = stop, pstop, bank == "all"
+        self.settings.max_market_usd = c.max_market_usd
+        if "run_for_s" in new:
+            secs = float(new.get("run_for_s") or 0)
+            c.run_for_s = 0.0 if secs <= 0 else (time.time() - self.started_at) + secs
+        after = {"bankroll": c.bankroll, "reserve": c.reserve, "max_market_usd": c.max_market_usd,
+                 "max_loss": c.max_loss, "position_stop": c.position_stop or "off",
+                 "run_for_s": c.run_for_s}
+        changed = {k: f"{before[k]:g} -> {after[k]:g}" if isinstance(after[k], float)
+                   else f"{before[k]} -> {after[k]}" for k in after if before[k] != after[k]}
+        if "run_for_s" in changed:
+            secs = float(new.get("run_for_s") or 0)
+            changed["run_for_s"] = "until Stop" if secs <= 0 else f"{secs / 3600:g} h from now"
+        self.log.event("settings_changed", **changed,
+                       note="applied while running" + (": paper cash is unchanged, only the sizing"
+                                                       if self.paper is not None and "bankroll" in changed
+                                                       else ""))
+        self.write_status("paused" if self.paused else "running")
+
     def run_kill_file(self):
         """The Kill switch pressed while this bot runs: it is signed in already, so sell right
         here instead of starting a new process (that took many seconds)."""
@@ -871,7 +950,7 @@ class Bot:
         if self.state.stopped:
             self.write_status("stop_loss")
             raise SystemExit("Bot is stopped by the stop-loss. Delete state/state.json to start a new test.")
-        for f in (self.stop_file, self.kill_file):     # a leftover from before must not act now
+        for f in (self.stop_file, self.kill_file, self.settings_file):   # leftovers must not act now
             try:
                 f.unlink()
             except FileNotFoundError:
@@ -890,6 +969,7 @@ class Bot:
                 if self.kill_file.exists():
                     self.run_kill_file()
                     break
+                self.check_live_settings()
                 if self.stop_file.exists():
                     self.log.event("stop_requested", note="stop file found")
                     break
@@ -916,8 +996,8 @@ class Bot:
                 self.last_fast = time.time()
                 while self.running and time.time() < end:
                     if self.stop_file.exists() or self.kill_file.exists() \
-                            or self.pause_file.exists() != self.paused:
-                        break
+                            or self.pause_file.exists() != self.paused or self.settings_pending():
+                        break                  # new settings: apply them and re-quote right away
                     if self.cfg.fast_check_s > 0 and time.time() - self.last_fast >= self.cfg.fast_check_s \
                             and end - time.time() > 0.5:
                         try:
@@ -942,7 +1022,7 @@ class Bot:
 
 
 def _bot_version() -> str:
-    """The exe's version ("1.22") when packaged, "" from source."""
+    """The exe's version ("1.23") when packaged, "" from source."""
     try:
         import updater
         return updater.running_version()

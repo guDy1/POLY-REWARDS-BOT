@@ -803,6 +803,7 @@ def describe(rec):
              "post_failed": "Order rejected", "rewards": "Rewards (Polymarket)",
              "exit_only": "Selling off", "dropped": "Dropped", "scan_error": "Scan error",
              "kill_switch": "KILL SWITCH", "kill_sell": "Kill: market sell",
+             "settings_changed": "Settings changed", "settings_error": "Settings NOT applied",
              "position_stop": "POSITION STOP", "position_stop_sell": "Position stop: market sell", "kill_done": "Kill: done",
              "buy_filled_wait": "Buy filled, waiting"}
     return (fmt_time(rec["_epoch"]), names.get(ev, ev), pretty_market(rec["market"])
@@ -880,6 +881,9 @@ class Panel:
         self.duration_box = ttk.Combobox(opts, textvariable=self.duration, state="readonly",
                                          values=list(DURATIONS), width=20)
         self.duration_box.grid(row=row, column=1)
+        self.duration.trace_add("write", lambda *_: self.schedule_push())
+        self.push_after = None
+        self.pushed_duration = self.duration.get()
         self.bank_box = self.stop_box = self.pstop_box = None
         if profile.sizable:
             saved = self.load_choice()
@@ -901,7 +905,7 @@ class Panel:
                 box.grid(row=r, column=1, pady=(4, 0))
                 ttk.Label(opts, text=hint, foreground=self.GREY).grid(
                     row=r, column=2, sticky="w", padx=(6, 0))
-                var.trace_add("write", lambda *_: self.apply_choice())
+                var.trace_add("write", lambda *_: (self.apply_choice(), self.schedule_push()))
                 if i == 0:
                     self.bank_box = box
                 elif i == 1:
@@ -909,12 +913,8 @@ class Panel:
                 else:
                     self.pstop_box = box
             self.apply_choice()
-        ttk.Button(btns, text="Open log", command=lambda: self.open_file(self.p.log)) \
-            .pack(side="right")
-        ttk.Button(btns, text="Open folder", command=self.open_folder) \
-            .pack(side="right", padx=(0, 8))
-        self.new_btn = ttk.Button(btns, text="Reset session…", command=self.new_test)
-        self.new_btn.pack(side="right", padx=(0, 8))
+        # Reset session / Open folder / Open log sit in the window's top bar, next to Update…,
+        # and act on the tab that is open (App.tab_buttons).
 
         # ---- P&L cards ----
         cards = ttk.Frame(root, padding=(16, 8, 16, 0))
@@ -1154,6 +1154,8 @@ class Panel:
             detail = f"Press Start to begin. Settings: {self.p.summary()}."
             if self.p.sizable and self.choice_error():
                 detail = self.choice_error()
+        if mode in ("running", "paused", "stale", "external") and self.p.sizable and self.choice_error():
+            detail = "Not sent to the bot: " + self.choice_error()
         if self.kill_pending or self.kill_file_at:
             detail = "KILL SWITCH: cancelling every order and selling every position at market…"
         self.detail_lbl.config(text=detail)
@@ -1168,17 +1170,21 @@ class Panel:
         live = mode in ("running", "paused", "starting", "stale")
         idle = mode in ("stopped", "crashed")
         self.start_btn.state(["!disabled"] if idle else ["disabled"])
-        for box in (self.mode_box, self.duration_box):
-            if box is not None:
-                box.state(["!disabled", "readonly"] if idle else ["disabled"])
+        # Run for / Bankroll / Stop-loss / Position stop can be changed while the bot runs: the
+        # change reaches it within a second (see push_settings). Only the mode needs a restart.
+        editable = idle or mode in ("running", "paused", "stale", "external")
+        if self.mode_box is not None:
+            self.mode_box.state(["!disabled", "readonly"] if idle else ["disabled"])
+        self.duration_box.state(["!disabled", "readonly"] if editable else ["disabled"])
         for box in (self.bank_box, self.stop_box, self.pstop_box):   # typed into: never read-only
             if box is not None:
-                box.state(["!disabled", "!readonly"] if idle else ["disabled"])
+                box.state(["!disabled", "!readonly"] if editable else ["disabled"])
         self.pause_btn.config(text="▶  Resume" if mode == "paused" else "❚❚  Pause")
         self.pause_btn.state(["!disabled"] if mode in ("running", "paused") else ["disabled"])
         self.stop_btn.state(["!disabled"] if (live or mode == "external") else ["disabled"])
-        self.new_btn.state(["!disabled"] if mode in ("stopped", "crashed", "stop_loss")
-                           else ["disabled"])
+        self.can_reset = mode in ("stopped", "crashed", "stop_loss")
+        if self.app.current_panel() is self:
+            self.app.sync_tab_buttons()
 
         self.render_cards()
         self.render_markets()
@@ -1532,6 +1538,7 @@ class Panel:
         except OSError:
             pass
         secs = DURATIONS.get(self.duration.get(), 0)
+        self.pushed_duration = self.duration.get()
         env = own_process_env()
         env.update(self.p.settings())
         env.update(MODE=mode_env, DRY_RUN=dry, RUN_FOR_S=str(secs), PYTHONUNBUFFERED="1")
@@ -1770,6 +1777,41 @@ class Panel:
         self.p.chosen = {k.upper(): f"{v:g}" for k, v in from_cfg.items()}
         self.p.chosen["POSITION_STOP"] = pstop
 
+    def schedule_push(self):
+        """While the bot runs, send the boxes to it 1 s after the last change (so a half-typed
+        "1" on the way to "15%" is never applied)."""
+        if self.mode not in ("running", "paused", "stale", "external"):
+            return
+        if self.push_after is not None:
+            self.root.after_cancel(self.push_after)
+        self.push_after = self.root.after(1000, self.push_settings)
+
+    def push_settings(self):
+        self.push_after = None
+        if self.mode not in ("running", "paused", "stale", "external"):
+            return
+        payload = {"at": time.time()}
+        if self.p.sizable:
+            if self.choice_error():
+                return                         # shown in the panel; nothing sent until it is valid
+            amount = self.parse_choice()
+            pstop = self.pstop_var.get().strip()
+            payload.update(bankroll="all" if amount is None else f"{amount:g}",
+                           stop_loss=self.stop_var.get().strip() or DEFAULT_STOP,
+                           position_stop="" if pstop.lower() == POSITION_STOP_OFF else pstop)
+            self.save_choice()
+        if self.duration.get() != self.pushed_duration:
+            payload["run_for_s"] = DURATIONS.get(self.duration.get(), 0)
+            self.pushed_duration = self.duration.get()
+        try:
+            os.makedirs(self.p.state_dir, exist_ok=True)
+            tmp = os.path.join(self.p.state_dir, "live_settings.tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            os.replace(tmp, os.path.join(self.p.state_dir, "live_settings.json"))
+        except OSError as e:
+            messagebox.showerror("Could not send the settings", repr(e))
+
     def open_folder(self):
         os.makedirs(self.p.dir, exist_ok=True)
         open_path(self.p.dir)
@@ -1921,6 +1963,17 @@ class App:
                             "They run side by side.", foreground=Panel.GREY).pack(side="left")
         self.update_btn = ttk.Button(bar, text="Update…", command=self.run_update)
         self.update_btn.pack(side="right")
+        # These act on the open tab (Live or Paper).
+        self.log_btn = ttk.Button(bar, text="Open log",
+                                  command=lambda: self.on_panel(lambda p: p.open_file(p.p.log)))
+        self.log_btn.pack(side="right", padx=(0, 16))
+        self.folder_btn = ttk.Button(bar, text="Open folder",
+                                     command=lambda: self.on_panel(lambda p: p.open_folder()))
+        self.folder_btn.pack(side="right", padx=(0, 8))
+        self.reset_btn = ttk.Button(bar, text="Reset session…",
+                                    command=lambda: self.on_panel(lambda p: p.new_test()))
+        self.reset_btn.pack(side="right", padx=(0, 8))
+        self.panels = []
 
         # Shown only while a bot from a tab that no longer exists ($100 / $500, before v1.17)
         # is still running, so it can be stopped from here.
@@ -1934,7 +1987,6 @@ class App:
 
         self.tabs = ttk.Notebook(root, style="Bot.TNotebook", padding=(8, 6, 8, 0))
         self.tabs.pack(fill="both", expand=True)
-        self.panels = []
         for prof in PROFILES:
             frame = ttk.Frame(self.tabs)
             self.tabs.add(frame, text=f"  {prof.title}  ")
@@ -1944,8 +1996,28 @@ class App:
         self.results = ResultsTab(self, frame)
         self.tabs.bind("<<NotebookTabChanged>>", self.on_tab_changed)
 
+    def current_panel(self):
+        try:
+            i = self.tabs.index("current")
+        except (AttributeError, tk.TclError):
+            return None
+        return self.panels[i] if i < len(self.panels) else None
+
+    def on_panel(self, fn):
+        p = self.current_panel()
+        if p is not None:
+            fn(p)
+
+    def sync_tab_buttons(self):
+        p = self.current_panel()
+        for b in (self.log_btn, self.folder_btn):
+            b.state(["!disabled"] if p is not None else ["disabled"])
+        self.reset_btn.state(["!disabled"] if p is not None and getattr(p, "can_reset", False)
+                             else ["disabled"])
+
     def on_tab_changed(self, _event=None):
         """Read the lifetime results when their tab is opened (at most every 10 s)."""
+        self.sync_tab_buttons()
         try:
             if self.tabs.index("current") == len(self.panels) and time.time() - self.results.last > 10:
                 self.results.refresh()

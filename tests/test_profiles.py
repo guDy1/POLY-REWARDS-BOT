@@ -1,4 +1,5 @@
 """The panel runs several bots (tabs); each must only see and stop its own process."""
+import json
 import os
 
 import pytest
@@ -226,3 +227,22 @@ def test_paper_session_counts_25pct_of_estimated_rewards(tmp_path):
 def test_order_cost_is_shares_times_price():
     assert cp.orders_cost(["BUY YES 20@0.24", "SELL NO 100@0.125"]) == pytest.approx(4.8 + 12.5)
     assert cp.orders_cost(["junk"]) == 0
+
+
+def test_panel_sends_settings_to_a_running_bot(tmp_path):
+    import types
+    p = cp.BotProfile("live", "Live", str(tmp_path / "live"), sizable=True,
+                      modes=["Live (REAL MONEY)"])
+    var = lambda v: types.SimpleNamespace(get=lambda: v)
+    fake = types.SimpleNamespace(
+        mode="running", p=p, push_after=None, pushed_duration="Until I press Stop",
+        bank_var=var("Whole balance"), stop_var=var("$3"), pstop_var=var("off"),
+        duration=var("6 hours"), mode_var=var("Live (REAL MONEY)"))
+    fake.parse_choice = lambda: cp.Panel.parse_choice(fake)
+    fake.choice_error = lambda short=None: cp.Panel.choice_error(fake, short)
+    fake.save_choice = lambda: None
+    cp.Panel.push_settings(fake)
+    with open(os.path.join(p.state_dir, "live_settings.json")) as f:
+        sent = json.load(f)
+    assert sent["bankroll"] == "all" and sent["stop_loss"] == "$3" and sent["position_stop"] == ""
+    assert sent["run_for_s"] == 6 * 3600

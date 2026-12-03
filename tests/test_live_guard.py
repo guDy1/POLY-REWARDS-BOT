@@ -488,3 +488,34 @@ def test_position_stop_off_never_sells(tmp_path, monkeypatch):
     client = KillClient()
     b = _held_bot(tmp_path, monkeypatch, "", client)
     assert not b.cfg.position_stop       # step() skips the check entirely
+
+
+def test_settings_applied_while_running(tmp_path, monkeypatch):
+    monkeypatch.setattr(pm, "geoblock", lambda: {"blocked": False, "country": "PT"})
+    monkeypatch.setattr(pm, "make_client", lambda cfg: FakeClient())
+    monkeypatch.setattr(bot_mod.Bot, "cash", lambda self: 15.0)
+    monkeypatch.setattr(pm, "wallet_positions", lambda w: [
+        {"token_id": "N1", "condition_id": "isr", "size": 100.0, "value": 10.0, "price": 0.1,
+         "outcome": "No", "slug": "isr", "redeemable": False}])
+    b = bot_mod.Bot(live_cfg(tmp_path))
+    assert not b.settings_pending()
+    b.settings_file.write_text(json.dumps({"bankroll": "50", "stop_loss": "$3", "position_stop": "5c",
+                                           "run_for_s": 3600}))
+    assert b.settings_pending()
+    b.check_live_settings()
+    c = b.cfg
+    assert (c.bankroll, c.reserve, c.max_market_usd, c.max_loss) == (50, 2, 12, 3)
+    assert c.position_stop == "5c" and b.settings.max_market_usd == 12
+    assert 3590 < c.run_for_s - (time.time() - b.started_at) <= 3600
+    assert not b.settings_pending()
+    # whole balance = cash + positions now; a bad value is refused and nothing changes
+    b.settings_file.write_text(json.dumps({"bankroll": "all", "stop_loss": "10%", "position_stop": "off"}))
+    b.settings_mtime = None
+    b.check_live_settings()
+    assert c.bankroll == 25 and c.max_loss == 2.5 and c.position_stop == ""
+    b.settings_file.write_text(json.dumps({"bankroll": "abc", "stop_loss": "10%"}))
+    b.settings_mtime = None
+    b.check_live_settings()
+    assert c.bankroll == 25
+    events = [json.loads(l)["event"] for l in (tmp_path / "events.jsonl").read_text().splitlines()]
+    assert events.count("settings_changed") == 2 and "settings_error" in events
