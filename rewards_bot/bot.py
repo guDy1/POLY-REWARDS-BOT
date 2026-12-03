@@ -100,6 +100,8 @@ class Bot:
         self.last_region = 0.0
         self.region_ok = True
         self.refused = False
+        self.my_orders: dict[str, dict] = {}   # our resting orders: id -> {cid, side, until}
+        self.buy_hold: dict[str, dict] = {}    # cid -> {since, pos}: a buy filled, wait for it to show
         self.held = None              # live: shares per token at the last cycle (fill detection)
         self.held_entry = {}
         self.sig_checked = False      # deposit wallet: signature format checked on Polygon
@@ -259,16 +261,57 @@ class Bot:
         return self.client.get_open_orders(OpenOrderParams(market=condition_id))
 
     def cancel(self, ids: list[str]):
+        resp = None
         if self.paper is not None:
             self.paper.cancel(ids)
         elif ids and self.client is not None:
-            self.client.cancel_orders(ids)
+            resp = self.client.cancel_orders(ids)
+        # Orders Polymarket could not cancel (usually: already matched) stay tracked, so the next
+        # cycle sees them gone and treats them as filled.
+        gone = set(ids)
+        if isinstance(resp, dict) and isinstance(resp.get("not_canceled"), dict):
+            gone -= set(resp["not_canceled"])
+        for oid in gone:
+            self.my_orders.pop(oid, None)
 
     def cancel_all(self):
         if self.paper is not None:
             self.paper.cancel_all()
         elif self.client is not None:
             self.client.cancel_all()
+        self.my_orders.clear()
+
+    def check_buy_fills(self, cid: str, open_orders: list[dict], pos: dict[str, float],
+                        info) -> bool:
+        """True while this market must not get new buys: one of our buy orders was matched
+        (it left the book before expiring without us cancelling it, or shows a matched size)
+        and Polymarket's position feed, which lags by up to a minute or so, doesn't show the
+        shares yet. Without this the bot sees "no shares, no order" and buys the same amount
+        again (100 NO instead of 50 on Dec 3)."""
+        now = time.time()
+        tokens = (info.yes_token, info.no_token)
+        snap = {t: pos.get(t, 0.0) for t in tokens}
+        open_ids = {o.get("id") for o in open_orders}
+        matched = [o for o in open_orders if str(o.get("side", "")).upper() == "BUY"
+                   and float(o.get("size_matched") or 0) > 0]
+        for oid, rec in list(self.my_orders.items()):
+            if rec["cid"] != cid or oid in open_ids:
+                continue
+            self.my_orders.pop(oid)
+            if rec["side"] == "BUY" and now < rec["until"] - 5:
+                matched.append({"id": oid})
+        if matched and cid not in self.buy_hold:
+            self.buy_hold[cid] = {"since": now, "pos": snap}
+            self.log.event("buy_filled_wait", market=info.slug,
+                           note="a buy was matched; no new buys here until the shares show up")
+        hold = self.buy_hold.get(cid)
+        if hold is None:
+            return False
+        if any(abs(snap[t] - hold["pos"].get(t, 0.0)) >= 0.01 for t in tokens) \
+                or now - hold["since"] > 600:
+            self.buy_hold.pop(cid, None)
+            return bool(matched)
+        return True
 
     def cancel_market(self, info: pm.MarketInfo, why: str):
         ids = [o["id"] for o in self.open_orders(info.condition_id)]
@@ -601,10 +644,18 @@ class Bot:
             available -= sum(q.price * q.size for q in wanted if q.side == "BUY")
 
             tokens = {"YES": info.yes_token, "NO": info.no_token}
-            cancel, post = diff_orders(self.open_orders(cid), wanted, tokens, now=time.time(),
+            mine = self.open_orders(cid)
+            if self.check_buy_fills(cid, mine, pos, info):
+                wanted = [q for q in wanted if q.side != "BUY"]
+            cancel, post = diff_orders(mine, wanted, tokens, now=time.time(),
                                        min_life_s=self.cfg.order_ttl_s / 2 + 60)
             self.cancel(cancel)
             posted = [self.post(info, q) for q in post]
+            ttl = self.cfg.order_ttl_s
+            for q, oid in zip(post, posted):
+                if oid:
+                    self.my_orders[oid] = {"cid": cid, "side": q.side,
+                                           "until": time.time() + ttl + 60 if ttl > 0 else float("inf")}
             if any(q.side == "BUY" for q in wanted):
                 self.quoting.add(cid)
             else:
@@ -659,7 +710,8 @@ class Bot:
         data = {"state": state, "pid": os.getpid(), "mode": self.mode, "started": self.started_at,
                 "updated": time.time(), "duration": self.cfg.run_for_s, "loop_s": self.cfg.loop_s,
                 "cycles": self.cycles, "markets": len(self.infos), "error": self.last_error,
-                "bankroll": self.cfg.bankroll, "max_loss": self.cfg.max_loss, **extra}
+                "bankroll": self.cfg.bankroll, "max_loss": self.cfg.max_loss,
+                "version": BOT_VERSION, **extra}
         try:
             tmp = self.status_file.with_suffix(".tmp")
             tmp.write_text(json.dumps(data))
@@ -734,6 +786,18 @@ class Bot:
                 self.log.event("shutdown", note="cancelled all open orders")
             if self.paper is not None:
                 self.paper.save()
+
+
+def _bot_version() -> str:
+    """The exe's version ("1.18") when packaged, "" from source."""
+    try:
+        import updater
+        return updater.running_version()
+    except Exception:
+        return ""
+
+
+BOT_VERSION = _bot_version()
 
 
 def held_value(yes_pos: float, no_pos: float, yes_entry, no_entry, mid: float) -> float:
