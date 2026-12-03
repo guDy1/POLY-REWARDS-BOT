@@ -79,6 +79,7 @@ class Bot:
                                       max_market_usd=cfg.max_market_usd, max_buy_price=cfg.max_buy_price,
                                       exit_edge=cfg.exit_edge)
         self.entry: dict[str, float] = {}         # token_id -> average buy price of shares held
+        self.wallet_rows: list[dict] = []         # live: the wallet's positions from the last read
         self.guards: dict[str, JumpGuard] = {}
         self.quoting: set[str] = set()            # markets with buy quotes out after the last cycle
         self.last_fast = 0.0
@@ -93,6 +94,7 @@ class Bot:
         # Control files used by control_panel.py (they live in the state dir).
         self.pause_file = cfg.state_dir / "bot.pause"
         self.stop_file = cfg.state_dir / "bot.stop"
+        self.kill_file = cfg.state_dir / "bot.kill"        # panel's Kill switch: sell everything now
         self.status_file = cfg.state_dir / "bot_status.json"
         self.paused = False
         self.started_at = time.time()
@@ -258,7 +260,16 @@ class Bot:
             return self.paper.positions()
         if self.cfg.dry_run:
             return {}
-        pos, self.entry = pm.positions_detail(self.cfg.funder)
+        # One read of the wallet: the shares per token, their average price, and every row with
+        # Polymarket's own price, so equity counts positions in markets the bot has not loaded.
+        rows = pm.wallet_positions(self.cfg.funder)
+        self.wallet_rows = rows
+        pos: dict[str, float] = {}
+        self.entry = {}
+        for r in rows:
+            pos[r["token_id"]] = pos.get(r["token_id"], 0.0) + r["size"]
+            if r.get("avg", 0) > 0:
+                self.entry[r["token_id"]] = r["avg"]
         return pos
 
     def open_orders(self, condition_id: str) -> list[dict]:
@@ -493,12 +504,20 @@ class Bot:
         return None
 
     def equity(self, cash: float, pos: dict[str, float], mids: dict[str, float]) -> float:
+        """Cash plus every position: at our book mid where we have one, otherwise (live) at
+        Polymarket's own price for it, so shares in a market not loaded yet still count."""
         val = cash
+        counted = set()
         for info in self.infos.values():
             mid = mids.get(info.condition_id)
             if mid is None:
                 continue
             val += pos.get(info.yes_token, 0) * mid + pos.get(info.no_token, 0) * (1 - mid)
+            counted.update((info.yes_token, info.no_token))
+        if self.paper is None:
+            for r in self.wallet_rows:
+                if r["token_id"] not in counted:
+                    val += r["value"] if r["value"] > 0 else r["size"] * r["price"]
         return val
 
     def note_live_fills(self, pos: dict[str, float], mids: dict[str, float]):
@@ -536,36 +555,68 @@ class Bot:
 
     def kill_switch(self) -> dict:
         """Cancel every open order, then sell every share the wallet holds at the market (FAK:
-        whatever the book takes now, at any price). Used by the panel's Kill switch."""
-        from py_clob_client_v2 import MarketOrderArgs, OrderType
+        whatever the book takes now, at any price). All sells go out at the same time. Used by
+        the panel's Kill switch, inside the running bot when there is one."""
+        from concurrent.futures import ThreadPoolExecutor
+        t0 = time.time()
         self.cancel_all()
-        self.log.event("kill_switch", note="cancelled all orders; selling every position at market")
-        sold, failed = 0, 0
-        for r in pm.wallet_positions(self.cfg.funder):
-            if r["redeemable"] or r["size"] < 0.01:
-                continue
-            try:
-                info = pm.market_info(r["condition_id"])
-                asset = {"position_id": r["token_id"]} if info.protocol == "v2" \
-                    else {"token_id": r["token_id"]}
-                size = math.floor(r["size"] * 100) / 100
-                order = self.client.create_market_order(MarketOrderArgs(
-                    amount=size, side="SELL", order_type=OrderType.FAK, **asset))
-                resp = self.client.post_order(order, OrderType.FAK)
-                ok = bool(resp) and resp.get("success", True) and not resp.get("errorMsg")
-                sold += ok
-                failed += not ok
-                self.log.event("kill_sell", market=r["slug"], outcome=r["outcome"], size=size,
-                               price_before=r["price"], ok=ok,
-                               resp={k: resp.get(k) for k in ("status", "errorMsg", "orderID")}
-                               if isinstance(resp, dict) else str(resp)[:160])
-            except Exception as e:
-                failed += 1
-                self.log.event("kill_sell", market=r["slug"], outcome=r["outcome"], size=r["size"],
-                               ok=False, error=str(e)[:200])
-        self.log.event("kill_done", sold=sold, failed=failed)
+        rows = [r for r in pm.wallet_positions(self.cfg.funder)
+                if not r["redeemable"] and r["size"] >= 0.01]
+        self.log.event("kill_switch", positions=len(rows),
+                       note="cancelled all orders; selling every position at market")
+        protocols = {cid: i.protocol for cid, i in self.infos.items()}
+        with ThreadPoolExecutor(max_workers=max(1, min(8, len(rows)))) as ex:
+            results = list(ex.map(lambda r: self.kill_sell(r, protocols), rows))
+        sold, failed = sum(results), len(results) - sum(results)
+        self.log.event("kill_done", sold=sold, failed=failed, seconds=round(time.time() - t0, 2))
         self.write_status("stopped", note=f"kill switch: {sold} sold, {failed} failed")
         return {"sold": sold, "failed": failed}
+
+    def kill_sell(self, r: dict, protocols: dict) -> bool:
+        """One market sell of a whole position; logs what the book paid against its price before."""
+        from py_clob_client_v2 import MarketOrderArgs, OrderType
+        t0 = time.time()
+        size = math.floor(r["size"] * 100) / 100
+        try:
+            proto = protocols.get(r["condition_id"]) or pm.market_info(r["condition_id"]).protocol
+            asset = {"position_id": r["token_id"]} if proto == "v2" else {"token_id": r["token_id"]}
+            order = self.client.create_market_order(MarketOrderArgs(
+                amount=size, side="SELL", order_type=OrderType.FAK, **asset))
+            resp = self.client.post_order(order, OrderType.FAK)
+            ok = bool(resp) and resp.get("success", True) and not resp.get("errorMsg")
+            got = None
+            if isinstance(resp, dict):
+                try:      # USDC received / shares sold = the average price paid
+                    got = float(resp.get("takingAmount") or 0) / float(resp.get("makingAmount") or 0)
+                except (TypeError, ValueError, ZeroDivisionError):
+                    got = None
+            self.log.event("kill_sell", market=r["slug"], outcome=r["outcome"], size=size,
+                           price_before=r["price"], avg_price=round(got, 4) if got else None,
+                           ok=ok, seconds=round(time.time() - t0, 2),
+                           resp={k: resp.get(k) for k in ("status", "errorMsg", "orderID",
+                                                          "makingAmount", "takingAmount")}
+                           if isinstance(resp, dict) else str(resp)[:160])
+            return bool(ok)
+        except Exception as e:
+            self.log.event("kill_sell", market=r["slug"], outcome=r["outcome"], size=size,
+                           ok=False, error=str(e)[:200], seconds=round(time.time() - t0, 2))
+            return False
+
+    def run_kill_file(self):
+        """The Kill switch pressed while this bot runs: it is signed in already, so sell right
+        here instead of starting a new process (that took many seconds)."""
+        try:
+            self.kill_file.unlink()
+        except FileNotFoundError:
+            pass
+        if self.paper is not None or self.client is None:
+            self.log.event("kill_switch", note="not live: nothing to sell, stopping")
+        else:
+            try:
+                self.kill_switch()
+            except Exception as e:
+                self.log.event("kill_sell", ok=False, error=f"kill switch failed: {e!r}"[:200])
+        self.running = False
 
     def sleep_slice(self) -> float:
         """How long to sleep between looks at the clock: short enough that a 0.5 s fast check
@@ -774,10 +825,11 @@ class Bot:
         if self.state.stopped:
             self.write_status("stop_loss")
             raise SystemExit("Bot is stopped by the stop-loss. Delete state/state.json to start a new test.")
-        try:
-            self.stop_file.unlink()
-        except FileNotFoundError:
-            pass
+        for f in (self.stop_file, self.kill_file):     # a leftover from before must not act now
+            try:
+                f.unlink()
+            except FileNotFoundError:
+                pass
         self.log.event("start", mode="paper" if self.paper else ("dry" if self.cfg.dry_run else "live"), auto_markets=self.cfg.auto_markets,
                        markets=[] if self.cfg.auto_markets else
                        [m.get("name", m["condition_id"]) for m in self.cfg.markets])
@@ -789,6 +841,9 @@ class Bot:
         try:
             while self.running:
                 t0 = time.time()
+                if self.kill_file.exists():
+                    self.run_kill_file()
+                    break
                 if self.stop_file.exists():
                     self.log.event("stop_requested", note="stop file found")
                     break
@@ -814,7 +869,8 @@ class Bot:
                 end = t0 + max(1.0, self.cfg.loop_s)
                 self.last_fast = time.time()
                 while self.running and time.time() < end:
-                    if self.stop_file.exists() or self.pause_file.exists() != self.paused:
+                    if self.stop_file.exists() or self.kill_file.exists() \
+                            or self.pause_file.exists() != self.paused:
                         break
                     if self.cfg.fast_check_s > 0 and time.time() - self.last_fast >= self.cfg.fast_check_s \
                             and end - time.time() > 0.5:
@@ -840,7 +896,7 @@ class Bot:
 
 
 def _bot_version() -> str:
-    """The exe's version ("1.19") when packaged, "" from source."""
+    """The exe's version ("1.20") when packaged, "" from source."""
     try:
         import updater
         return updater.running_version()
