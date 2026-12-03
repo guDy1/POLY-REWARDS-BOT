@@ -1,0 +1,60 @@
+# Headless live rewards bot in Docker, with all of its traffic going through Mullvad (WireGuard) via Gluetun.
+# Settings and keys come from .env (never committed). The bot writes its state to
+# docker-data/live/state on the host, so you can read the numbers there.
+#
+#   docker compose up -d                        # VPN + live bot: real money, needs the keys in .env
+#   docker compose logs -f gluetun live
+#   docker compose stop live                    # cancels its orders and exits
+#
+# Kill switch: the bot has no network of its own (network_mode: service:gluetun). It uses
+# Gluetun's, and Gluetun's firewall drops everything that doesn't go through the WireGuard tunnel.
+# If the tunnel drops, the bot loses the internet; it never falls back to your normal connection.
+#
+# The bot keeps its location check, which now sees the Mullvad exit: pick a server
+# (MULLVAD_COUNTRIES / MULLVAD_CITIES) in a country where Polymarket allows trading.
+# Don't run this and the Windows panel's Live tab at the same time: two live bots on one
+# wallet cancel each other's orders.
+
+services:
+  gluetun:
+    image: qmcgaw/gluetun:v3.41.3
+    container_name: rewards-vpn
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    environment:
+      VPN_SERVICE_PROVIDER: mullvad
+      VPN_TYPE: wireguard
+      WIREGUARD_PRIVATE_KEY: ${MULLVAD_WG_PRIVATE_KEY:?set MULLVAD_WG_PRIVATE_KEY in .env}
+      WIREGUARD_ADDRESSES: ${MULLVAD_WG_ADDRESSES:?set MULLVAD_WG_ADDRESSES in .env}
+      SERVER_COUNTRIES: ${MULLVAD_COUNTRIES:?set MULLVAD_COUNTRIES in .env (the VPN exit country)}
+      SERVER_CITIES: ${MULLVAD_CITIES:-}
+      TZ: ${TZ:-UTC}
+      # Gluetun's firewall is always on: only the tunnel gets out. No ports are published,
+      # so nothing from outside can reach the bot either.
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+  live:
+    build: .
+    image: poly-rewards-bot:latest
+    container_name: rewards-live
+    network_mode: "service:gluetun"   # all traffic through the VPN container, nothing else
+    depends_on:
+      gluetun:
+        condition: service_healthy    # don't start before the tunnel is up
+        restart: true                 # restart the bot when Gluetun restarts (it would lose its network)
+    environment:
+      MODE: live
+      DRY_RUN: "false"
+    volumes:
+      # .env is mounted read-only rather than passed with env_file: docker's env_file doesn't
+      # understand the `# comments` after values, and this keeps the keys out of `docker inspect`.
+      - ./.env:/app/.env:ro
+      - ./docker-data/live/state:/app/state
+    restart: unless-stopped
+    stop_grace_period: 30s            # time to cancel orders on the way out
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}

@@ -240,3 +240,6 @@ dist/
 build_version.txt
 selftest.txt
 PolyRewardsBot.exe*
+
+# Docker bots (docker-compose.yml)
+docker-data/
