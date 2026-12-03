@@ -54,9 +54,30 @@ def test_500_settings(monkeypatch):
     assert "Live (REAL MONEY)" not in big.modes
 
 
-def test_only_the_25_tab_trades_live():
+def test_only_the_live_tab_trades_live():
     live = [p.key for p in cp.PROFILES if "Live (REAL MONEY)" in p.modes]
-    assert live == ["25"]
-    p40 = cp.profile_by_key("25")
-    env = p40.settings()
-    assert env["BANKROLL"] == "25" and env["MAX_LOSS"] == "2.5" and env["MAX_MARKETS"] == "4" and env["STATE_DIR"] == p40.state_dir
+    assert live == ["live"]
+    p = cp.profile_by_key("live")
+    assert p.sizable and p.settings()["STATE_DIR"] == p.state_dir
+
+
+def test_bankroll_choice_scales_the_settings():
+    p = cp.profile_by_key("live")
+    try:
+        p.chosen = {k.upper(): f"{v:g}" for k, v in cp.live_sizing(25).items()}
+        env = p.settings()
+        assert (env["BANKROLL"], env["RESERVE"], env["MAX_MARKETS"], env["MAX_MARKET_USD"],
+                env["MAX_LOSS"]) == ("25", "1", "4", "6", "2.5")
+        p.chosen = {k.upper(): f"{v:g}" for k, v in cp.live_sizing(100).items()}
+        env = p.settings()
+        assert (env["RESERVE"], env["MAX_MARKET_USD"], env["MAX_LOSS"]) == ("4", "24", "10")
+        p.chosen = {"BANKROLL": "all", "MAX_MARKETS": "4"}
+        assert "whole account balance" in p.summary()
+    finally:
+        p.chosen = {}
+
+
+def test_panel_and_bot_size_the_same_way():
+    from rewards_bot import config
+    for amount in (5, 25, 37.5, 500):
+        assert cp.live_sizing(amount) == config.live_sizing(amount)

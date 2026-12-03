@@ -12,6 +12,15 @@ except ImportError:  # optional
     load_dotenv = None
 
 
+def live_sizing(bankroll: float, markets: int = 4) -> dict:
+    """Settings that scale with the money the live bot may use: keep ~4% (at least $1) back,
+    split the rest evenly over `markets`, and stop at -10%. $25 -> $1 reserve, 4 x $6, -$2.50."""
+    reserve = round(max(1.0, 0.04 * bankroll), 2)
+    return {"bankroll": round(bankroll, 2), "reserve": reserve, "max_markets": markets,
+            "max_market_usd": round(max(0.0, bankroll - reserve) / markets, 2),
+            "max_loss": round(0.10 * bankroll, 2)}
+
+
 def _f(name: str, default: float) -> float:
     v = os.getenv(name)
     return float(v) if v not in (None, "") else default
@@ -29,6 +38,7 @@ class Config:
     api_passphrase: str = ""
 
     bankroll: float = 100.0         # total $ this bot may use
+    bankroll_all: bool = False      # BANKROLL=all: live, use the whole account balance (sized at start)
     reserve: float = 15.0           # $ never committed to orders
     max_loss: float = 10.0          # stop everything when equity falls this far below the start
     max_market_usd: float = 50.0    # cap on buy orders per market
@@ -73,7 +83,8 @@ def load(markets_path: str = "markets.json") -> Config:
         api_key=os.getenv("CLOB_API_KEY", ""),
         api_secret=os.getenv("CLOB_SECRET", ""),
         api_passphrase=os.getenv("CLOB_PASSPHRASE", ""),
-        bankroll=_f("BANKROLL", 100.0),
+        bankroll_all=os.getenv("BANKROLL", "").strip().lower() == "all",
+        bankroll=0.0 if os.getenv("BANKROLL", "").strip().lower() == "all" else _f("BANKROLL", 100.0),
         reserve=_f("RESERVE", 15.0),
         max_loss=_f("MAX_LOSS", 10.0),
         max_market_usd=_f("MAX_MARKET_USD", 50.0),
@@ -102,6 +113,9 @@ def load(markets_path: str = "markets.json") -> Config:
         state_dir=Path(os.getenv("STATE_DIR", "state")),
     )
     c.markets = [m for m in json.loads(Path(markets_path).read_text())["markets"] if m.get("enabled", True)]
+    if c.bankroll_all and c.dry_run:
+        raise SystemExit("BANKROLL=all (whole balance) only works in live mode; give an amount for "
+                         "paper or dry runs.")
     if not c.dry_run:
         missing = [n for n, v in (("PRIVATE_KEY", c.private_key), ("FUNDER_ADDRESS", c.funder)) if not v]
         if missing:

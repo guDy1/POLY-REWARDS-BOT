@@ -112,14 +112,15 @@ Yes+No pairs back to $1, and accrues the rewards our estimated share would earn 
 `python -m rewards_bot.bot report` prints the P&L so far (also written to `state/paper_report.json`). Reward estimates are
 optimistic (see below), so the report also shows P&L with rewards cut to 25%.
 
-### Live trading ($25 live tab)
+### Live trading (Live tab)
 
-Live trading is only offered in the panel's **$25 live** tab. Its files are in `live-25\`, and its settings are a $25
-bankroll, $1 reserve, up to 4 markets at $6 each, and a stop at -$2.50 (10%, like the paper tests). At $6 a market the bot
-can only afford one side of the book (a 20-share bid on the cheaper token), which earns about a third of a two-sided
-quote's reward, so the scanner only picks markets where that side fits the $6. Change any setting with `BOT25_...` lines
-in `.env`. Only one tab can trade live, because two live bots on one wallet would cancel each other's
-orders.
+Live trading is only offered in the panel's **Live** tab, and its files are in `live\`. Pick how much the bot may use
+in its **Bankroll** box: **Whole balance** (live only: the bot reads your Polymarket cash when it starts) or any amount
+you type, e.g. `25`. Everything else scales with it: about 4% (at least $1) is kept back, the rest is split over 4
+markets, and the stop-loss is -10%. For $25 that is $1 reserve, 4 x $6 and a stop at -$2.50. At about $6 a market the
+bot can only afford one side of the book (a 20-share bid on the cheaper token), which earns about a third of a two-sided
+quote's reward, so the scanner only picks markets where that side fits. Only one tab can trade live, because two live
+bots on one wallet would cancel each other's orders.
 
 Polymarket only accepts orders from permitted locations. Live mode asks Polymarket's own location check
 (`https://polymarket.com/api/geoblock`) before signing in and every `REGION_CHECK_MIN` minutes (30). If the answer is
@@ -128,14 +129,14 @@ its orders and retries every minute. There is no way to switch this off.
 
 Setting up with a Phantom wallet:
 
-1. Sign in to polymarket.com with Phantom, deposit about $25 (Polymarket trades in pUSD on Polygon), and make one small
+1. Sign in to polymarket.com with Phantom, deposit what you want to trade with (Polymarket trades in pUSD on Polygon), and make one small
    manual trade so the trading approvals are set.
 2. Put these in `.env` next to the exe. The file never leaves your PC, and the bot never logs the key.
    - `PRIVATE_KEY`: Phantom > Settings > your account > Show private key (the Ethereum/Polygon one).
    - `FUNDER_ADDRESS`: the account wallet address in Polymarket's profile menu (not your Phantom address).
    - `SIGNATURE_TYPE=3` for a Polymarket account created on or after May 4 2026 (deposit wallet), or `2` for an older
      account made with a browser wallet.
-3. In the $25 live tab, run **Dry run** first, then choose **Live** and press Start. Before the first order, the bot checks
+3. In the Live tab, run **Dry run** first, then choose **Live** and press Start. Before the first order, the bot checks
    your location, signs in, and reads the balance. If anything is wrong it stops and says why in the header, for example a
    wrong key or address, or no pUSD.
 4. Kill switch: **Stop**, which cancels all orders, or `python -m rewards_bot.bot cancel-all`. Orders also expire by

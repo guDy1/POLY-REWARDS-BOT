@@ -154,6 +154,13 @@ class Bot:
                         "SIGNATURE_TYPE. Check that PRIVATE_KEY is the key of the wallet you sign in to "
                         "polymarket.com with, and FUNDER_ADDRESS is the address in your Polymarket "
                         "profile menu. A deposit can take a few minutes to show.")
+        if self.cfg.bankroll_all:                 # "Whole balance": size everything from the cash
+            for k, v in config_mod.live_sizing(cash, self.cfg.max_markets).items():
+                setattr(self.cfg, k, v)
+            self.settings.max_market_usd = self.cfg.max_market_usd
+            self.log.event("bankroll_set", bankroll=self.cfg.bankroll, reserve=self.cfg.reserve,
+                           max_market_usd=self.cfg.max_market_usd, max_loss=self.cfg.max_loss,
+                           note="whole account balance")
         self.log.event("live_ready", cash=round(cash, 2), bankroll=self.cfg.bankroll,
                        signature_type=self.cfg.signature_type, funder=short)
 
@@ -530,7 +537,8 @@ class Bot:
         """state/bot_status.json, read by control_panel.py. Rewritten every loop."""
         data = {"state": state, "pid": os.getpid(), "mode": self.mode, "started": self.started_at,
                 "updated": time.time(), "duration": self.cfg.run_for_s, "loop_s": self.cfg.loop_s,
-                "cycles": self.cycles, "markets": len(self.infos), "error": self.last_error, **extra}
+                "cycles": self.cycles, "markets": len(self.infos), "error": self.last_error,
+                "bankroll": self.cfg.bankroll, "max_loss": self.cfg.max_loss, **extra}
         try:
             tmp = self.status_file.with_suffix(".tmp")
             tmp.write_text(json.dumps(data))

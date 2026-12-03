@@ -60,6 +60,15 @@ MODES = {                                        # label -> (MODE, DRY_RUN, shor
     "Live (REAL MONEY)": ("", "false", "live"),
 }
 MODE_NAMES = {"paper": "PAPER", "dry": "DRY RUN", "live": "LIVE"}
+WHOLE_BALANCE = "Whole balance"
+
+
+def live_sizing(bankroll, markets=4):
+    """Same rule as rewards_bot.config.live_sizing (kept here so the panel needs no bot import)."""
+    reserve = round(max(1.0, 0.04 * bankroll), 2)
+    return {"bankroll": round(bankroll, 2), "reserve": reserve, "max_markets": markets,
+            "max_market_usd": round(max(0.0, bankroll - reserve) / markets, 2),
+            "max_loss": round(0.10 * bankroll, 2)}
 QUIET_EVENTS = ("quote",)
 # Reward estimates are optimistic (our share of each pool is a guess), so the panel shows them
 # at 25% everywhere: rewards, total P&L, $/hour and ROI.
@@ -97,8 +106,10 @@ class BotProfile:
     bots (the $500 one) keep everything in a subfolder and get their settings on top of .env;
     any of them can be changed in .env with a BOT<key>_ prefix, e.g. BOT500_MAX_MARKETS=15."""
 
-    def __init__(self, key, title, folder, settings=None, modes=None):
+    def __init__(self, key, title, folder, settings=None, modes=None, sizable=False):
         self.key, self.title, self.dir = key, title, folder
+        self.sizable = sizable            # the panel shows a Bankroll box for this bot
+        self.chosen = {}                  # settings picked in that box (win over everything)
         self.main = key == "100"
         self.defaults = settings or {}
         self.modes = modes or list(MODES)
@@ -124,6 +135,7 @@ class BotProfile:
             for k, v in src.items():
                 if k.startswith(prefix) and v not in (None, ""):
                     out[k[len(prefix):]] = v
+        out.update(self.chosen)
         out["STATE_DIR"] = self.state_dir
         return out
 
@@ -138,6 +150,9 @@ class BotProfile:
 
     def summary(self):
         f = self.setting
+        if str(self.settings().get("BANKROLL", "")).lower() == "all":
+            return (f"whole account balance, split over {f('MAX_MARKETS', 4):g} markets with ~4% kept "
+                    "back, stop-loss at -10% (sized when it starts)")
         return (f"${f('BANKROLL', 100):g} bankroll, ${f('RESERVE', 15):g} kept in reserve, up to "
                 f"{f('MAX_MARKETS', 4):g} markets at ${f('MAX_MARKET_USD', 50):g} each, "
                 f"stop-loss at -${f('MAX_LOSS', 10):g}")
@@ -163,11 +178,12 @@ PROFILES = [
                modes=PAPER_MODES),
     # The only tab with live trading: two live bots on one wallet would cancel each other's
     # orders. Small caps for a first real test; the stop-loss is 10% like the others.
-    # $25 over 4 markets (about $6 each, one side of the book) to spread the risk.
-    BotProfile("25", "$25 live", os.path.join(BASE_DIR, "live-25"),
+    # The amount is picked in the tab (Bankroll box) and spread over 4 markets to keep the
+    # variance down; reserve, per-market cap and stop-loss scale with it (config.live_sizing).
+    BotProfile("live", "Live", os.path.join(BASE_DIR, "live"),
                settings={"BANKROLL": "25", "RESERVE": "1", "MAX_MARKETS": "4",
                          "MAX_MARKET_USD": "6", "MAX_LOSS": "2.5"},
-               modes=PAPER_MODES + ["Live (REAL MONEY)"]),
+               modes=PAPER_MODES + ["Live (REAL MONEY)"], sizable=True),
 ]
 
 
@@ -638,13 +654,24 @@ class Panel:
         ttk.Label(opts, text="Mode:").grid(row=0, column=0, sticky="e", padx=(0, 4))
         self.mode_var = tk.StringVar(value=profile.modes[0])
         self.mode_box = ttk.Combobox(opts, textvariable=self.mode_var, state="readonly",
-                                     values=profile.modes, width=24)
+                                     values=profile.modes, width=20)
         self.mode_box.grid(row=0, column=1, pady=(0, 4))
         ttk.Label(opts, text="Run for:").grid(row=1, column=0, sticky="e", padx=(0, 4))
         self.duration = tk.StringVar(value="Until I press Stop")
         self.duration_box = ttk.Combobox(opts, textvariable=self.duration, state="readonly",
-                                         values=list(DURATIONS), width=24)
+                                         values=list(DURATIONS), width=20)
         self.duration_box.grid(row=1, column=1)
+        self.bank_box = None
+        if profile.sizable:
+            ttk.Label(opts, text="Bankroll:").grid(row=2, column=0, sticky="e", padx=(0, 4))
+            self.bank_var = tk.StringVar(value=self.load_choice())
+            self.bank_box = ttk.Combobox(opts, textvariable=self.bank_var, width=20,
+                                         values=[WHOLE_BALANCE, "$25", "$50", "$100", "$200"])
+            self.bank_box.grid(row=2, column=1, pady=(4, 0))
+            ttk.Label(opts, text="or type any amount", foreground=self.GREY).grid(
+                row=2, column=2, sticky="w", padx=(6, 0))
+            self.bank_var.trace_add("write", lambda *_: self.apply_choice())
+            self.apply_choice()
         ttk.Button(btns, text="Open log", command=lambda: self.open_file(self.p.log)) \
             .pack(side="right")
         ttk.Button(btns, text="Open folder", command=self.open_folder) \
@@ -880,6 +907,8 @@ class Panel:
             detail = f"Error: {st.get('error', '?')}  (see Open log). Press Start to try again."
         else:
             detail = f"Press Start to begin. Settings: {self.p.summary()}."
+            if self.p.sizable and self.choice_error():
+                detail = f"Bankroll: {self.choice_error()}"
         self.detail_lbl.config(text=detail)
         if self.records:
             t, what, mkt, det = describe(self.records[-1])
@@ -892,7 +921,7 @@ class Panel:
         live = mode in ("running", "paused", "starting", "stale")
         idle = mode in ("stopped", "crashed")
         self.start_btn.state(["!disabled"] if idle else ["disabled"])
-        for box in (self.mode_box, self.duration_box):
+        for box in (self.mode_box, self.duration_box) + ((self.bank_box,) if self.bank_box else ()):
             box.state(["!disabled", "readonly"] if idle else ["disabled"])
         self.pause_btn.config(text="▶  Resume" if mode == "paused" else "❚❚  Pause")
         self.pause_btn.state(["!disabled"] if mode in ("running", "paused") else ["disabled"])
@@ -929,6 +958,9 @@ class Panel:
             except ValueError:
                 cash = equity = pnl = None
         max_loss = self.p.setting("MAX_LOSS", 10.0)
+        if self.managed_alive() and isinstance(self.status.get("max_loss"), (int, float)) \
+                and self.status["max_loss"] > 0:
+            max_loss = float(self.status["max_loss"])     # what the running bot actually uses
         paper = bool(rep) and self.bot_mode_name() in ("PAPER", "")
 
         def show(key, value, sub="", signed=True, color=None):
@@ -1147,13 +1179,18 @@ class Panel:
                 return
             if not self.archive_state():
                 return
+        if self.p.sizable:
+            err = self.choice_error(short)
+            if err:
+                messagebox.showerror("Bankroll", err)
+                return
+            self.save_choice()
         if short == "live":
             if not messagebox.askyesno(
                     "Trade with real money?",
-                    f"LIVE mode: the {self.p.title} places real orders on Polymarket with the "
-                    "wallet in .env.\n\n"
-                    f"Bankroll ${self.p.setting('BANKROLL', 100):g}, stop-loss at "
-                    f"-${self.p.setting('MAX_LOSS', 10):g}.\n\nStart live trading?", icon="warning"):
+                    f"LIVE mode: the {self.p.title} tab places real orders on Polymarket with the "
+                    f"wallet in .env.\n\nSettings: {self.p.summary()}.\n\nStart live trading?",
+                    icon="warning"):
                 return
         os.makedirs(self.p.state_dir, exist_ok=True)
         remove(self.p.pause_file)
@@ -1323,6 +1360,54 @@ class Panel:
     def tick_now(self):
         self.mode = self.compute_mode()
         self.render()
+
+    # ---- bankroll box (live tab) ----------------------------------------------
+    def choice_path(self):
+        return os.path.join(self.p.dir, "panel_settings.json")
+
+    def load_choice(self):
+        return str(read_json(self.choice_path()).get("bankroll") or WHOLE_BALANCE)
+
+    def save_choice(self):
+        try:
+            os.makedirs(self.p.dir, exist_ok=True)
+            with open(self.choice_path(), "w", encoding="utf-8") as f:
+                json.dump({"bankroll": self.bank_var.get().strip()}, f)
+        except OSError:
+            pass
+
+    def parse_choice(self):
+        """None for the whole balance, else the amount in dollars (ValueError if not a number)."""
+        txt = self.bank_var.get().strip()
+        if txt.lower() in (WHOLE_BALANCE.lower(), "all", ""):
+            return None
+        return float(txt.replace("$", "").replace(",", "."))
+
+    def choice_error(self, short=None):
+        try:
+            amount = self.parse_choice()
+        except ValueError:
+            return "type an amount in dollars, e.g. 25, or pick Whole balance."
+        if amount is None:
+            if short in ("paper", "dry"):
+                return ("Whole balance needs the real account, so it only works in Live mode. Type an "
+                        "amount (e.g. 25) for paper or dry runs.")
+            return None
+        if amount < 5:
+            return "use at least $5 (most markets need 20 shares, about $2-6 on one side)."
+        return None
+
+    def apply_choice(self):
+        """Turn the Bankroll box into the bot's settings (spread over 4 markets)."""
+        try:
+            amount = self.parse_choice()
+        except ValueError:
+            return
+        if amount is None:
+            self.p.chosen = {"BANKROLL": "all", "MAX_MARKETS": "4"}
+        else:
+            from_cfg = live_sizing(amount)
+            self.p.chosen = {k.upper(): f"{v:g}" for k, v in from_cfg.items()}
 
     def open_folder(self):
         os.makedirs(self.p.dir, exist_ok=True)

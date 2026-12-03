@@ -84,3 +84,21 @@ def test_wrong_signature_type_is_detected(tmp_path, monkeypatch):
     assert b.cfg.signature_type == 3 and b.client.sig == 3
     log = (tmp_path / "events.jsonl").read_text()
     assert "signature_type_detected" in log and '"cash": 24.98' in log
+
+
+def test_whole_balance_sizes_from_the_account(tmp_path, monkeypatch):
+    monkeypatch.setattr(pm, "geoblock", lambda: {"blocked": False, "country": "PT"})
+    monkeypatch.setattr(pm, "make_client", lambda cfg: SigClient(cfg.signature_type))
+    monkeypatch.setattr(bot_mod.Bot, "cash", lambda self: 24.98)
+    cfg = live_cfg(tmp_path)
+    cfg.bankroll_all, cfg.bankroll, cfg.max_markets = True, 0.0, 4
+    b = bot_mod.Bot(cfg)
+    assert (b.cfg.bankroll, b.cfg.reserve, b.cfg.max_market_usd, b.cfg.max_loss) == (24.98, 1.0, 6.0, 2.5)
+    assert b.settings.max_market_usd == 6.0
+
+
+def test_whole_balance_is_live_only(monkeypatch):
+    monkeypatch.setenv("BANKROLL", "all")
+    monkeypatch.setenv("DRY_RUN", "true")
+    with pytest.raises(SystemExit, match="only works in live mode"):
+        config_mod.load()
