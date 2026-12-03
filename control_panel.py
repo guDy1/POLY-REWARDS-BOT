@@ -158,6 +158,113 @@ def env_float(name, default):
         return default
 
 
+# ---- Rules tab: every rule the bot uses, with on/off and values (saved in <bot folder>\rules.json)
+# (env name, group, label, kind, default value, on by default, value when off, help)
+# kinds: flag (on/off only), terms (list of regexes), pct (typed 25 -> 0.25), cents (3 -> 0.03),
+# usd / num / price (as typed). "off" None: the rule can't be switched off, only changed.
+RULES = [
+    ("BLOCK_EVENTS", "Picking markets", "Skip sports / esports matches and short events", "flag", None, True,
+     None, "esports, matches, stages, tournaments, 'today' / 'this week' markets (G2 lost $4.60)"),
+    ("EVENT_TERMS", "Picking markets", "  keywords for that rule", "terms", "EVENT_TERMS", True, None,
+     "one regular expression per line, matched in the question and slug, any case"),
+    ("BLOCK_AVOID", "Picking markets", "Skip weather, sports lines, short-term crypto, one-day markets", "flag",
+     None, True, None, "prices that jump on news or ticks and pick off resting quotes"),
+    ("AVOID_TERMS", "Picking markets", "  keywords for that rule", "terms", "AVOID_TERMS", True, None,
+     "one regular expression per line"),
+    ("MIN_DAY_ROI", "Picking markets", "Min 1d ROI (est. $/day ÷ order cost)", "pct", 25, True, 0,
+     "%: under 25% fill losses ran 2-3x the rewards (research, Dec 3)"),
+    ("MAX_VOLUME_24H", "Picking markets", "Max 24h volume", "usd", 5000, True, 0,
+     "$/day: busy markets fill us ~10 times a day; losses 2.9x rewards over $5k"),
+    ("MIN_VOLUME_24H", "Picking markets", "Min 24h volume", "usd", 100, False, 0,
+     "$/day: skip markets that hardly trade"),
+    ("MIN_BOOK_DEPTH", "Picking markets", "Thin-book floor", "usd", 250, True, 0,
+     "$ of orders within 5c of the mid, both sides"),
+    ("MIN_DAILY_RATE", "Picking markets", "Min reward pool", "usd", 10, True, 0, "$/day paid to the whole market"),
+    ("SCAN_MAX_SPREAD", "Picking markets", "Max book spread", "cents", 3, True, None, "cents between bid and ask"),
+    ("SCAN_MIN_DAYS_TO_END", "Picking markets", "Min days to the market's end", "num", 3, True, 0, "days"),
+    ("SCAN_MAX_DAY_MOVE", "Picking markets", "Max price move in the last day", "cents", 10, True, 100, "cents"),
+    ("SCAN_EVERY_MIN", "Picking markets", "Rescan every", "num", 20, True, None, "minutes"),
+    ("MAX_MARKET_SHARE", "Money", "Max share of the bankroll in one market", "pct", 40, True, 100,
+     "%: the rest moves to the next best market"),
+    ("MAX_BUY_PRICE", "Money", "Never buy a token above", "price", 0.90, True, None, "price (0-1)"),
+    ("EXIT_EDGE", "Money", "Sell held shares at least this over their buy price", "cents", 1, True, None,
+     "cents (the resting sell)"),
+    ("JUMP_THRESHOLD", "Risk", "Jump guard: pull quotes when the mid moves", "cents", 3, True, 100, "cents ..."),
+    ("JUMP_WINDOW_S", "Risk", "  ... within", "num", 60, True, None, "seconds ..."),
+    ("JUMP_COOLDOWN_S", "Risk", "  ... then pause that market for", "num", 600, True, None, "seconds"),
+    ("HEDGE_COOLDOWN_MIN", "Risk", "No new buys in a market after a hedge", "num", 30, True, 0, "minutes"),
+    ("POS_STOP_PAUSE_MIN", "Risk", "No new buys in a market after a position stop", "num", 30, True, 0,
+     "minutes"),
+    ("MIN_HOURS_TO_END", "Risk", "Stop quoting before a market's end", "num", 48, True, 0, "hours"),
+    ("ORDER_TTL_S", "Risk", "Orders expire by themselves after", "num", 300, True, None,
+     "seconds (renewed while the bot runs)"),
+    ("FAST_CHECK_S", "Risk", "Fast price check every", "num", 0.5, True, 0, "seconds, between cycles"),
+    ("STREAM", "Risk", "Live websocket feeds (prices and our fills)", "flag", None, True, None,
+     "off: REST checks only"),
+]
+RULE_SCALE = {"pct": 100.0, "cents": 100.0}
+
+
+def rule_defaults():
+    from rewards_bot import scanner
+    out = {}
+    for env, _g, _l, kind, default, on, _off, _h in RULES:
+        if kind == "terms":
+            default = "\n".join(getattr(scanner, default))
+        out[env] = {"on": on, "value": default}
+    return out
+
+
+def rules_path(folder):
+    return os.path.join(folder, "rules.json")
+
+
+def load_rules(folder):
+    """The Rules tab's choices (defaults for anything not saved)."""
+    out = rule_defaults()
+    saved = read_json(rules_path(folder))
+    for env, rec in saved.items():
+        if env in out and isinstance(rec, dict):
+            out[env].update({k: rec[k] for k in ("on", "value") if k in rec})
+    return out
+
+
+def rules_env(rules):
+    """The rules as the bot's environment (what its config reads)."""
+    defaults = rule_defaults()
+    env = {}
+    for name, _g, _l, kind, _d, _on, off, _h in RULES:
+        r = rules.get(name, defaults[name])
+        on = bool(r.get("on", True))
+        if kind == "flag":
+            env[name] = "true" if on else "false"
+        elif kind == "terms":
+            lines = [x.strip() for x in str(r.get("value") or "").splitlines() if x.strip()]
+            same = lines == [x.strip() for x in str(defaults[name]["value"]).splitlines() if x.strip()]
+            env[name] = "" if same else ";;".join(lines)       # "" = the bot's built-in list
+            if name == "EVENT_TERMS" and not rules.get("BLOCK_EVENTS", {}).get("on", True):
+                env[name] = ""
+        else:
+            v = float(r.get("value")) if on or off is None else float(off)
+            env[name] = f"{v / RULE_SCALE.get(kind, 1.0):g}"
+    return env
+
+
+def check_rules(rules):
+    """Error text for a value that is not a number, or None."""
+    for name, _g, label, kind, _d, _on, _off, _h in RULES:
+        if kind in ("flag", "terms"):
+            continue
+        try:
+            v = float(str(rules[name]["value"]).replace(",", ".").replace("$", "").replace("%", ""))
+        except (KeyError, ValueError):
+            return f"{label.strip(' .')}: type a number."
+        if v < 0:
+            return f"{label.strip(' .')}: can't be negative."
+        rules[name]["value"] = v
+    return None
+
+
 class BotProfile:
     """One bot the panel runs: its own folder for state/, logs and archives, and its settings.
 
@@ -194,6 +301,8 @@ class BotProfile:
             for k, v in src.items():
                 if k.startswith(prefix) and v not in (None, ""):
                     out[k[len(prefix):]] = v
+        if self.sizable:                     # the Rules tab (live bot)
+            out.update(rules_env(load_rules(self.dir)))
         out.update(self.chosen)
         out["STATE_DIR"] = self.state_dir
         return out
@@ -1041,7 +1150,7 @@ def describe(rec):
         details = (f"{rec.get('token')} {rec.get('size')} bought at {rec.get('entry')} not sold at "
                    f"entry + 1c within {rec.get('held_min')} min: selling at the bid {rec.get('bid')} "
                    f"({money(rec.get('result'), True) if rec.get('result') is not None else '?'}), "
-                   f"no buys here for 30 min")
+                   f"then no new buys there for the hedge cooldown (Rules tab)")
     elif ev in ("kill_sell", "position_stop_sell", "hedge_sell"):
         if rec.get("ok"):
             avg = rec.get("avg_price")
@@ -1336,9 +1445,124 @@ class Panel:
         self.ev_tree.tag_configure("good", foreground=self.GREEN)
         self.ev_tree.tag_configure("quiet", foreground="#9aa0a6")
 
+        # rules
+        if profile.sizable:
+            ruf = ttk.Frame(nb, padding=(0, 6, 0, 0))
+            nb.add(ruf, text="  Rules  ")
+            self.build_rules(ruf)
+
         self.load_events()
         self.refresh_external(force=True)
         self.tick()
+
+    def build_rules(self, frame):
+        """Every rule the bot uses, with on/off and values. Saved in rules.json next to the bot's
+        files; the bot reads them when it starts."""
+        top = ttk.Frame(frame)
+        top.pack(fill="x", pady=(0, 4))
+        self.rules_lbl = ttk.Label(top, text="Changes apply the next time you press Start.",
+                                   foreground=self.GREY)
+        self.rules_lbl.pack(side="left")
+        ttk.Button(top, text="Reset to defaults", command=self.reset_rules).pack(side="right")
+        ttk.Button(top, text="Save", command=self.save_rules).pack(side="right", padx=(0, 8))
+        outer = ttk.Frame(frame)
+        outer.pack(fill="both", expand=True)
+        canvas = tk.Canvas(outer, highlightthickness=0)
+        sb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        inner = ttk.Frame(canvas)
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        canvas.bind("<Enter>", lambda e: canvas.bind_all(
+            "<MouseWheel>", lambda ev: canvas.yview_scroll(int(-ev.delta / 120) or (-1 if ev.delta > 0 else 1), "units")))
+        canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+        rules = load_rules(self.p.dir)
+        self.rule_vars = {}
+        row, group = 0, None
+        for name, g, label, kind, _d, _on, off, hint in RULES:
+            if g != group:
+                group = g
+                ttk.Label(inner, text=g, font=(self.font, 11, "bold")).grid(
+                    row=row, column=0, columnspan=4, sticky="w", pady=(10 if row else 0, 2))
+                row += 1
+            r = rules[name]
+            on = tk.BooleanVar(value=bool(r.get("on", True)))
+            val = None
+            if kind == "flag" or (off is not None and kind != "terms"):
+                ttk.Checkbutton(inner, variable=on).grid(row=row, column=0, sticky="w")
+            ttk.Label(inner, text=label).grid(row=row, column=1, sticky="w", padx=(0, 10))
+            if kind == "terms":
+                val = tk.Text(inner, height=5, width=44, font=("Consolas" if WINDOWS else "TkFixedFont", 9),
+                              wrap="none")
+                val.insert("1.0", str(r.get("value") or ""))
+                val.grid(row=row, column=2, sticky="w", pady=2)
+            elif kind != "flag":
+                val = tk.StringVar(value=f"{float(r.get('value')):g}")
+                ttk.Entry(inner, textvariable=val, width=10).grid(row=row, column=2, sticky="w")
+            ttk.Label(inner, text=hint, foreground=self.GREY, wraplength=300, justify="left").grid(
+                row=row, column=3, sticky="w", padx=(10, 0))
+            self.rule_vars[name] = (on, val, kind)
+            row += 1
+        ttk.Label(inner, text="Set in the boxes above the cards", font=(self.font, 11, "bold")).grid(
+            row=row, column=0, columnspan=4, sticky="w", pady=(10, 2))
+        row += 1
+        self.rules_fixed = ttk.Label(inner, text="", justify="left")
+        self.rules_fixed.grid(row=row, column=0, columnspan=4, sticky="w")
+        self.show_fixed_rules()
+
+    def show_fixed_rules(self):
+        if not getattr(self, "rules_fixed", None) or not self.p.sizable:
+            return
+        self.rules_fixed.config(text=(
+            f"Bankroll {self.bank_var.get()} · Stop-loss {self.stop_var.get()} · Position stop "
+            f"{self.pstop_var.get()} · Max markets {self.markets_var.get()} · Hedge after "
+            f"{self.hedge_var.get()} · Back off {self.back_var.get()} · Run for {self.duration.get()}"))
+
+    def read_rule_vars(self):
+        out = {}
+        for name, (on, val, kind) in self.rule_vars.items():
+            rec = {"on": bool(on.get())}
+            if kind == "terms":
+                rec["value"] = val.get("1.0", "end").strip()
+            elif kind != "flag":
+                rec["value"] = val.get().strip()
+            out[name] = rec
+        return out
+
+    def save_rules(self):
+        rules = load_rules(self.p.dir)
+        for k, v in self.read_rule_vars().items():
+            rules[k].update(v)
+        err = check_rules(rules)
+        if err:
+            self.rules_lbl.config(text=err, foreground=self.RED)
+            return
+        try:
+            os.makedirs(self.p.dir, exist_ok=True)
+            with open(rules_path(self.p.dir), "w", encoding="utf-8") as f:
+                json.dump(rules, f, indent=1)
+        except OSError as e:
+            self.rules_lbl.config(text=f"Could not save: {e}", foreground=self.RED)
+            return
+        running = self.mode in ("running", "paused", "stale", "external")
+        self.rules_lbl.config(foreground=self.GREEN, text="Saved." + (
+            " The running bot keeps its rules until you press Stop and then Start." if running
+            else " They apply when you press Start."))
+
+    def reset_rules(self):
+        if not messagebox.askyesno("Reset the rules?", "Put every rule back to its default value?"):
+            return
+        d = rule_defaults()
+        for name, (on, val, kind) in self.rule_vars.items():
+            on.set(bool(d[name]["on"]))
+            if kind == "terms":
+                val.delete("1.0", "end")
+                val.insert("1.0", d[name]["value"])
+            elif kind != "flag":
+                val.set(f"{float(d[name]['value']):g}")
+        self.save_rules()
 
     def widths_path(self):
         return os.path.join(self.p.dir, "column_widths.json")
@@ -1625,6 +1849,7 @@ class Panel:
                 self.refresh_external(force=True)
 
     def render_cards(self):
+        self.show_fixed_rules()
         eq_line = tail_lines(self.p.equity)
         cash = equity = pnl = None
         if eq_line and not eq_line[0].startswith("ts"):

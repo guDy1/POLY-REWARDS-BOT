@@ -76,6 +76,15 @@ class Config:
     stop_loss: str = ""             # with BANKROLL=all: "10%" of the balance or a dollar amount
     min_book_depth: float = 250.0   # scanner skips books with less than this ($) within 5c of the mid
     min_volume_24h: float = 0.0     # ...and markets trading less than this ($/day); 0 = off
+    max_volume_24h: float = 5000.0  # ...and markets trading more than this ($/day): they fill us most; 0 = off
+    min_day_roi: float = 0.25       # ...and markets whose est. $/day is under this share of the order cost; 0 = off
+    block_events: bool = True       # skip esports / sports matches and short events (EVENT_TERMS)
+    event_terms: str = ""           # ";;"-separated regexes; "" = the built-in list in scanner.py
+    block_avoid: bool = True        # skip weather / sports lines / short-term crypto / one-day markets
+    avoid_terms: str = ""           # ";;"-separated regexes; "" = the built-in list in scanner.py
+    max_market_share: float = 0.40  # no market gets more than this share of the bankroll
+    hedge_cooldown_s: float = 1800.0   # after a hedge: no new buys in that market for this long
+    pos_stop_pause_s: float = 1800.0   # after a position stop: the same
     hedge_after_s: float = 180.0    # after a fill: sell at entry + 1c for this long, then at market (0 = off)
     size_by_pool: bool = True       # split the money over markets by reward pool, bigger orders in better pools
     position_stop: str = ""         # sell one position at market this far under its entry ("5c", "30%"); "" = off
@@ -130,6 +139,15 @@ def load(markets_path: str = "markets.json") -> Config:
         position_stop=os.getenv("POSITION_STOP", "").strip(),
         min_book_depth=_f("MIN_BOOK_DEPTH", 250.0),
         min_volume_24h=_f("MIN_VOLUME_24H", 0.0),
+        max_volume_24h=_f("MAX_VOLUME_24H", 5000.0),
+        min_day_roi=_f("MIN_DAY_ROI", 0.25),
+        block_events=os.getenv("BLOCK_EVENTS", "true").strip().lower() not in ("0", "false", "no", "off"),
+        event_terms=os.getenv("EVENT_TERMS", "").strip(),
+        block_avoid=os.getenv("BLOCK_AVOID", "true").strip().lower() not in ("0", "false", "no", "off"),
+        avoid_terms=os.getenv("AVOID_TERMS", "").strip(),
+        max_market_share=_f("MAX_MARKET_SHARE", 0.40),
+        hedge_cooldown_s=_f("HEDGE_COOLDOWN_MIN", 30.0) * 60,
+        pos_stop_pause_s=_f("POS_STOP_PAUSE_MIN", 30.0) * 60,
         hedge_after_s=_f("HEDGE_AFTER_MIN", 3.0) * 60,
         size_by_pool=os.getenv("SIZE_BY_POOL", "true").strip().lower() not in ("0", "false", "no", "off"),
         reserve=_f("RESERVE", 15.0),

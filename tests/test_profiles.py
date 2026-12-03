@@ -294,3 +294,28 @@ def test_wallet_trading_pnl_counts_closed_and_open():
     markets = {"m": {"quote": {"mid": 0.6}}}                  # NO at 0.4
     assert cp.hist_trading(h, markets) == pytest.approx(-4.8 - 1.0)
     assert cp.hist_trading(h, {}) is None
+
+
+def test_rules_become_the_bots_settings(tmp_path):
+    env = cp.rules_env(cp.rule_defaults())
+    assert env["MIN_DAY_ROI"] == "0.25" and env["MAX_VOLUME_24H"] == "5000"
+    assert env["MIN_VOLUME_24H"] == "0"                     # off by default
+    assert env["JUMP_THRESHOLD"] == "0.03" and env["MAX_MARKET_SHARE"] == "0.4"
+    assert env["BLOCK_EVENTS"] == "true" and env["EVENT_TERMS"] == ""   # built-in list
+    r = cp.rule_defaults()
+    r["MAX_VOLUME_24H"]["on"] = False
+    r["MIN_DAY_ROI"]["value"] = "30%"
+    r["EVENT_TERMS"]["value"] = "cs2\nvalorant"
+    assert cp.check_rules(r) is None
+    env = cp.rules_env(r)
+    assert env["MAX_VOLUME_24H"] == "0" and env["MIN_DAY_ROI"] == "0.3"
+    assert env["EVENT_TERMS"] == "cs2;;valorant"
+    r["MIN_DAY_ROI"]["value"] = "lots"
+    assert "number" in cp.check_rules(r)
+    # saved choices reach the live bot's environment
+    p = cp.BotProfile("live", "Live", str(tmp_path), settings={"FAST_CHECK_S": "0.5"}, sizable=True)
+    import json as _j
+    saved = cp.rule_defaults()
+    saved["HEDGE_COOLDOWN_MIN"]["value"] = 45
+    (tmp_path / "rules.json").write_text(_j.dumps(saved))
+    assert p.settings()["HEDGE_COOLDOWN_MIN"] == "45"

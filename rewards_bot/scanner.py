@@ -27,30 +27,57 @@ from . import polymarket as pm
 from .strategy import Book, QuoteSettings, RewardParams, desired_quotes, estimate_share, our_q
 
 # Markets the research says to avoid: fast, news/tick-driven prices that pick off resting quotes.
-AVOID = re.compile(
-    r"temperature|weather|rain|snow|hurricane|"                       # weather
-    r"up[- ]or[- ]down|price[- ]of[- ](bitcoin|btc|eth|sol|xrp)|"      # short-term crypto
-    r"\bvs\.?\b|\bo/u\b|over/under|spread|moneyline|"                  # sports lines
-    r"\b(nba|nfl|nhl|mlb|ncaa|ufc|atp|wta|epl|premier[- ]league|champions[- ]league)\b|"
-    r"\b(win|beat|score)\b.*\b(on|tonight|game|match)\b|"
+# Each entry is one regular expression (case-insensitive); the panel's Rules tab can edit both lists
+# (AVOID_TERMS / EVENT_TERMS, entries separated by ";;").
+AVOID_TERMS = [
+    r"temperature", r"weather", r"rain", r"snow", r"hurricane",                         # weather
+    r"up[- ]or[- ]down", r"price[- ]of[- ](bitcoin|btc|eth|sol|xrp)",                    # short-term crypto
+    r"\bvs\.?\b", r"\bo/u\b", r"over/under", r"spread", r"moneyline",                    # sports lines
+    r"\b(nba|nfl|nhl|mlb|ncaa|ufc|atp|wta|epl|premier[- ]league|champions[- ]league)\b",
+    r"\b(win|beat|score)\b.*\b(on|tonight|game|match)\b",
     # "... on December 7": one-day event markets jump to 0 or 1 during that day
     r"\bon[- ](jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sep(tember)?|"
     r"oct(ober)?|nov(ember)?|dec(ember)?)[- ]\d{1,2}\b",
-    re.IGNORECASE)
+]
 
 # Short-lived event markets: esports / sports matches, stages and tournaments, results like "3-0",
 # and "today / tonight / this weekend". A G2 "go 3-0 in stage 3 of the PGL Major" market resolved
 # to 0 within hours on Dec 3 and cost $4.60, 53% of that day's trading loss.
-EVENTS = re.compile(
-    r"\b\d-\d\b|\bstage[- ]\d|\bround[- ]of[- ]\d+|\bmatchday|\bweek[- ]\d+\b|\bgame[- ]\d\b|"
-    r"\bmap[- ]\d\b|grand[- ]final|play-?offs?|\bgroup[- ]stage|quarter-?finals?|semi-?finals?|"
+EVENT_TERMS = [
+    r"\b\d-\d\b", r"\bstage[- ]\d", r"\bround[- ]of[- ]\d+", r"\bmatchday", r"\bweek[- ]\d+\b",
+    r"\bgame[- ]\d\b", r"\bmap[- ]\d\b", r"grand[- ]final", r"play-?offs?", r"\bgroup[- ]stage",
+    r"quarter-?finals?", r"semi-?finals?",
     r"\b(pgl|iem|esl|blast|cs2|csgo|counter[- ]strike|dota|valorant|league[- ]of[- ]legends|lol[- ]worlds|"
-    r"overwatch|rocket[- ]league|esports?)\b|"
+    r"overwatch|rocket[- ]league|esports?)\b",
     r"\b(la[- ]liga|serie[- ]a|bundesliga|ligue[- ]1|mls|formula[- ]1|f1|grand[- ]prix|wimbledon|"
     r"us[- ]open|french[- ]open|australian[- ]open|olympics?|world[- ]cup|super[- ]bowl|stanley[- ]cup|"
-    r"world[- ]series|fifa|uefa|boxing|fight)\b|"
+    r"world[- ]series|fifa|uefa|boxing|fight)\b",
     r"\b(today|tonight|this[- ]week(end)?)\b",
-    re.IGNORECASE)
+]
+TERM_SEP = ";;"
+_COMPILED: dict[str, re.Pattern | None] = {}
+
+
+def terms_regex(text: str | None, default: list[str]) -> re.Pattern | None:
+    """One regex from a ";;"-separated list ("" = the built-in list). Entries that are not valid
+    regular expressions are matched as plain text. None for an empty list."""
+    key = text if text else TERM_SEP.join(default)
+    if key not in _COMPILED:
+        parts = []
+        for t in (x.strip() for x in key.split(TERM_SEP)):
+            if not t:
+                continue
+            try:
+                re.compile(t)
+                parts.append(f"(?:{t})")
+            except re.error:
+                parts.append(re.escape(t))
+        _COMPILED[key] = re.compile("|".join(parts), re.IGNORECASE) if parts else None
+    return _COMPILED[key]
+
+
+AVOID = terms_regex("", AVOID_TERMS)
+EVENTS = terms_regex("", EVENT_TERMS)
 SHORT_EVENT = "sports / esports match or short event"
 
 
@@ -90,9 +117,11 @@ def prefilter(m: dict, cfg, now: dt.datetime) -> str | None:
     if rate < cfg.min_daily_rate:
         return "pool too small"
     text = f"{m.get('question', '')} {m.get('market_slug', '')} {m.get('event_slug', '')}"
-    if AVOID.search(text):
+    avoid = terms_regex(getattr(cfg, "avoid_terms", ""), AVOID_TERMS) if getattr(cfg, "block_avoid", True) else None
+    if avoid is not None and avoid.search(text):
         return "weather / sports / short-term"
-    if EVENTS.search(text):
+    events = terms_regex(getattr(cfg, "event_terms", ""), EVENT_TERMS) if getattr(cfg, "block_events", True) else None
+    if events is not None and events.search(text):
         return SHORT_EVENT
     toks = m.get("tokens") or []
     if len(toks) != 2:
@@ -143,6 +172,15 @@ def thin(r: dict, cfg) -> str | None:
         return f"thin book (${r.get('depth', 0):.0f} near the mid)"
     if r.get("volume_24h", 0) < cfg.min_volume_24h:
         return f"little trading (${r.get('volume_24h', 0):.0f}/day)"
+    # research (Dec 3): busy markets fill us 3-10x more often, and their fill losses run 2-3x
+    # their rewards; markets earning under 25% of their order cost a day lose the same way
+    vmax = getattr(cfg, "max_volume_24h", 0)
+    if vmax and r.get("volume_24h", 0) > vmax:
+        return f"busy market (${r.get('volume_24h', 0):,.0f}/day traded, max ${vmax:,.0f})"
+    roi_min = getattr(cfg, "min_day_roi", 0)
+    cost = r.get("cost") or 0
+    if roi_min and cost > 0 and r.get("est_day", 0) / cost < roi_min:
+        return f"1d ROI {r.get('est_day', 0) / cost:.0%} under {roi_min:.0%}"
     return None
 
 
@@ -256,7 +294,8 @@ def scan(cfg, log=None, max_books: int = 250, exclude=()) -> dict:
         r["picked"] = True
         picks.append(r)
         budget -= r["cost"]
-    budgets = allocate(picks, max(0.0, cfg.bankroll - cfg.reserve))
+    budgets = allocate(picks, max(0.0, cfg.bankroll - cfg.reserve),
+                       getattr(cfg, "max_market_share", MAX_MARKET_SHARE) or 1.0)
     for r in picks:
         r["budget"] = budgets[r["condition_id"]]
     out = {"scanned_at": time.time(), "took_s": round(time.time() - t0, 1),

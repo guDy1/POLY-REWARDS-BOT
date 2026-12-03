@@ -94,6 +94,18 @@ Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's 
   what the wallet holds now.
 - Columns can be dragged to any width (a scrollbar appears when they don't fit); the widths are remembered in
   `live\column_widths.json`.
+- A **Rules** tab lists every rule the bot uses, with an on/off box and its value where that makes sense, saved in
+  `live\rules.json` and given to the bot when you press Start (a running bot keeps its rules until Stop + Start):
+  - Picking markets: skip sports / esports matches and short events, and weather / sports lines / short-term crypto /
+    one-day markets (both keyword lists editable, one regular expression per line); **min 1d ROI 25%** and **max 24h
+    volume $5,000** (on by default: in the Dec 3 research those markets lost 2-3x their rewards in fills); min 24h
+    volume (off); thin-book floor $250; min pool $10/day; max spread 3c; min 3 days to the end; max 10c move in a day;
+    rescan every 20 min.
+  - Money: max 40% of the bankroll in one market; never buy above 0.90; sell held shares at least 1c over cost.
+  - Risk: jump guard (3c within 60 s, then 10 min pause); 30 min without buys after a hedge or a position stop; stop
+    quoting 48 h before the end; orders expire after 300 s; fast price check every 0.5 s; live websocket feeds.
+  - The boxes above the cards (bankroll, stop-loss, position stop, max markets, hedge after, back off, run for) are
+    listed there too.
 - Market names open their Polymarket page on a click; right-click (or Ctrl+C on selected rows) copies the link.
 - The **Markets** tab shows each market's **Order cost** (shares x price of our open orders) and **Min shares**: the
   fewest shares that earn rewards there.

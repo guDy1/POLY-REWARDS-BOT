@@ -174,3 +174,23 @@ def test_drops_esports_and_short_events():
     assert prefilter(market(question="Arsenal matchday 15: most corners", market_slug="x"), cfg(),
                      NOW) == "sports / esports match or short event"
     assert prefilter(market(question="Will the Fed cut rates in March 2027?"), cfg(), NOW) is None
+
+
+def test_research_filters_and_editable_keywords():
+    from rewards_bot.scanner import thin
+    c = config_mod.Config(min_book_depth=0)
+    assert thin({"depth": 500, "volume_24h": 8000, "cost": 2, "est_day": 2}, c).startswith("busy market")
+    assert thin({"depth": 500, "volume_24h": 300, "cost": 2.4, "est_day": 0.4}, c).startswith("1d ROI 17%")
+    assert thin({"depth": 500, "volume_24h": 300, "cost": 2.4, "est_day": 1.2}, c) is None
+    c.max_volume_24h = 0
+    c.min_day_roi = 0
+    assert thin({"depth": 500, "volume_24h": 8000, "cost": 2.4, "est_day": 0.1}, c) is None
+    m = market(question="Will the Fed cut rates in March 2027?")
+    c2 = cfg()
+    c2.event_terms = "fed;;[bad"
+    assert prefilter(m, c2, NOW) == "sports / esports match or short event"
+    c2.block_events = False
+    assert prefilter(m, c2, NOW) is None
+    c3 = cfg()
+    c3.block_avoid = False
+    assert prefilter(market(question="Highest temperature in Paris?"), c3, NOW) is None

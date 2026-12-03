@@ -643,7 +643,7 @@ class Bot:
                 if stop is None or bid > stop + 1e-9:
                     continue
                 self.pos_stop_fired[token] = now
-                self.pos_stop_until[cid] = now + self.POS_STOP_PAUSE_S
+                self.pos_stop_until[cid] = now + self.cfg.pos_stop_pause_s
                 self.cancel_market(info, "position stop-loss")
                 self.quoting.discard(cid)
                 self.log.event("position_stop", market=info.slug, token=name, size=round(size, 4),
@@ -781,14 +781,14 @@ class Bot:
                 self.pos_stop_fired[token] = now
                 # like a position stop: no new buys in this market for 30 min (on Dec 3 the bot
                 # bid again in the SpaceX market seconds after hedging out of it)
-                self.pos_stop_until[cid] = now + self.POS_STOP_PAUSE_S
+                self.pos_stop_until[cid] = now + self.cfg.hedge_cooldown_s
                 self.cancel_market(info, "hedge after fill")
                 self.log.event("hedge", market=info.slug, token=name, size=round(size, 4),
                                entry=round(entry, 4) if entry else None, bid=round(bid, 4),
                                held_min=round((now - since) / 60, 1),
                                result=round((bid - entry) * size, 2) if entry else None,
                                note="not sold at entry + 1c in time: selling at market; "
-                                    "no buys here for 30 min")
+                                    f"no buys here for {self.cfg.hedge_cooldown_s / 60:g} min")
                 if self.client is not None:
                     row = {"token_id": token, "condition_id": cid, "slug": info.slug, "outcome": name,
                            "size": size, "price": bid}
