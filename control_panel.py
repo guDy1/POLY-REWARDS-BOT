@@ -462,6 +462,7 @@ class EventFeed:
         self.offset = 0
         self.partial = b""
         self.markets = {}          # slug -> {"quote": rec, "status": (kind, why, epoch), "seen": epoch}
+        self.paid = {}             # live: date -> reward $ Polymarket reports for that day
         self.fills = []
         self.last_start = None
         self.last_epoch = 0.0
@@ -519,11 +520,25 @@ class EventFeed:
             m["exiting"] = True
         elif ev == "paper_fill":
             self.fills.append(rec)
+        elif ev == "rewards":
+            self.paid[rec.get("date", "?")] = paid_total(rec.get("data"))
         elif ev == "start":
             self.last_start = rec
             self.stop_loss = None
         elif ev == "STOP_LOSS":
             self.stop_loss = rec
+
+
+def paid_total(data):
+    """Sum of "earnings" in Polymarket's rewards answer for one day (a list of entries)."""
+    rows = data if isinstance(data, list) else (data or {}).get("data", []) if isinstance(data, dict) else []
+    total = 0.0
+    for r in rows:
+        try:
+            total += float(r.get("earnings") or 0)
+        except (AttributeError, TypeError, ValueError):
+            pass
+    return total
 
 
 class RunClock:
@@ -1023,6 +1038,19 @@ class Panel:
             show("total", rep.get("total_pnl_if_rewards_25pct"),
                  f"trading + 25% of rewards, {nf} fill{'s' * (nf != 1)}")
             show("total25", rep.get("total_pnl"), "raw estimate, likely too high", color=self.GREY)
+        elif self.bot_mode_name() == "LIVE" or self.p.key == "live":
+            # Live: what Polymarket says it paid (yesterday + today), and the estimate for the
+            # orders resting now, at 25% like everywhere else.
+            paid = sum(self.feed.paid.values()) if self.feed.paid else None
+            est = sum(REWARD_FACTOR * (m["quote"] or {}).get("est_reward_day", 0)
+                      for m in self.feed.markets.values()
+                      if (m["status"] or ("",))[0] == "quoting" and m["quote"])
+            show("rewards", paid if paid is not None else "-",
+                 f"paid by Polymarket · est. {money(est)}/day now (25%)", signed=False,
+                 color=self.GREEN if paid else self.GREY)
+            total = (pnl or 0) + (paid or 0) if pnl is not None else None
+            show("total", total, "trading + rewards paid")
+            show("total25", "-", "live: only real payouts count", signed=False, color=self.GREY)
         else:
             for k in ("rewards", "total", "total25"):
                 show(k, "-", "paper mode only", signed=False,
@@ -1121,11 +1149,16 @@ class Panel:
             elif kind == "quoting" and now - ep > 300:
                 label, tag = f"No quote for {human_duration(now - ep)}", "old"
             quotes = q.get("quotes") or []
+            if "on_book" in q and kind == "quoting":      # live: the orders Polymarket really has
+                quotes = q["on_book"]
+                if not quotes and q.get("quotes") and tag == "quoting":
+                    label, tag = "Not on the book (see Event log)", "pulled"
             row = (pretty_market(slug), label,
                    f"{q['mid']:.3f}" if isinstance(q.get("mid"), (int, float)) else "-",
                    f"{q.get('pos_yes', 0):g}" if q else "-",
                    f"{q.get('pos_no', 0):g}" if q else "-",
-                   ",  ".join(quotes) if (quotes and kind == "quoting") else "-",
+                   ",  ".join(quotes) if (quotes and kind == "quoting") else
+                   ("none" if "on_book" in q and kind == "quoting" else "-"),
                    f"{q['est_share']:.1%}" if isinstance(q.get("est_share"), (int, float))
                    and kind == "quoting" else "-",
                    money(REWARD_FACTOR * q["est_reward_day"]) if kind == "quoting"

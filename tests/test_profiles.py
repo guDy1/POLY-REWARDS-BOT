@@ -117,3 +117,9 @@ def test_panel_and_bot_stop_loss_agree():
     from rewards_bot import config
     for spec in ("10%", "$2", "7.5", "", "25%"):
         assert cp.stop_loss_usd(spec, 40) == config.stop_loss_usd(spec, 40)
+
+
+def test_paid_rewards_are_summed():
+    assert cp.paid_total([{"earnings": 0.12}, {"earnings": "0.08"}, {"x": 1}]) == pytest.approx(0.2)
+    assert cp.paid_total({"data": [{"earnings": 1}]}) == 1
+    assert cp.paid_total(None) == 0

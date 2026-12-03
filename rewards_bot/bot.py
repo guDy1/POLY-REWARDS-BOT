@@ -561,6 +561,14 @@ class Bot:
                 self.quoting.add(cid)
             else:
                 self.quoting.discard(cid)
+            on_book = None
+            if self.paper is None and self.client is not None:
+                # What Polymarket really has for us in this market after this cycle, so the panel
+                # shows real orders rather than the ones the bot wanted.
+                try:
+                    on_book = [describe_order(o, tokens) for o in self.open_orders(cid)]
+                except Exception as e:
+                    self.log.event("open_orders_error", market=info.slug, error=str(e)[:160])
             q_ours = our_q(book, wanted, params)
             share = estimate_share(book, params, q_ours)
             if self.paper is not None and elapsed:
@@ -569,6 +577,7 @@ class Bot:
                            quotes=[f"{q.side} {q.token} {q.size:g}@{q.price:g}" for q in wanted],
                            cancelled=len(cancel), posted=len(post), ok=sum(1 for p in posted if p),
                            est_share=round(share, 3), est_reward_day=round(share * info.daily_rate, 2),
+                           **({"on_book": on_book} if on_book is not None else {}),
                            mode="paper" if self.paper else ("dry" if self.cfg.dry_run else "live"))
 
         if self.client is not None and time.time() - self.last_rewards > 3600:
@@ -677,6 +686,19 @@ class Bot:
                 self.log.event("shutdown", note="cancelled all open orders")
             if self.paper is not None:
                 self.paper.save()
+
+
+def describe_order(o: dict, tokens: dict) -> str:
+    """'BUY YES 20@0.15' for an open order from the CLOB (size still open)."""
+    side = str(o.get("side", "?")).upper()
+    names = {v: k for k, v in tokens.items()}
+    outcome = names.get(str(o.get("asset_id"))) or str(o.get("outcome", "?")).upper()
+    try:
+        left = float(o.get("original_size", 0)) - float(o.get("size_matched", 0) or 0)
+        price = float(o.get("price", 0))
+        return f"{side} {outcome} {left:g}@{price:g}"
+    except (TypeError, ValueError):
+        return f"{side} {outcome}"
 
 
 def scan(cfg: config_mod.Config, top: int = 25, budget: float = 50.0):
