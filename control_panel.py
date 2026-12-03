@@ -747,6 +747,61 @@ def session_summary(state_dir):
             "per_h": total / (secs / 3600) if secs >= 180 else None}
 
 
+HISTORY_EVENTS = ("hedge_sell", "kill_sell", "position_stop_sell", "fill", "paper_fill", "paper_merge")
+
+
+def history_events(profile):
+    """The events that say how a position was closed, from every session (archived and current)."""
+    files = []
+    if os.path.isdir(profile.archive):
+        files = [os.path.join(profile.archive, d, "events.jsonl") for d in sorted(os.listdir(profile.archive))]
+    files.append(profile.events)
+    out = []
+    for path in files:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if not any(f'"event": "{k}"' in line for k in HISTORY_EVENTS):
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    rec["_epoch"] = to_epoch(rec.get("ts"))
+                    out.append(rec)
+        except OSError:
+            continue
+    return out
+
+
+def wallet_address(profile):
+    """The live wallet's public address, written by the bot when it starts live (wallet.json)."""
+    addr = str(read_json(os.path.join(profile.dir, "wallet.json")).get("address") or "")
+    return addr if addr.startswith("0x") and len(addr) == 42 else ""
+
+
+def build_history(profile, paper):
+    """Closed trades and open positions for the Trade history tab (runs off the UI thread)."""
+    from rewards_bot import history as th
+    out = {"at": time.time(), "closed": [], "open": [], "error": "", "source": ""}
+    try:
+        events = history_events(profile)
+        if paper:
+            out["closed"], out["open"] = th.round_trips(th.paper_trades(events), None, events)
+            out["source"] = "from the paper bot's fills"
+            return out
+        addr = wallet_address(profile)
+        if not addr:
+            out["error"] = "Start the live bot once so the panel learns the wallet address."
+            return out
+        trades = th.wallet_trades(th.fetch_activity(addr))
+        out["closed"], out["open"] = th.round_trips(trades, th.fetch_positions(addr), events)
+        out["source"] = "from Polymarket's record of the wallet (trades by hand count too)"
+    except Exception as e:
+        out["error"] = f"could not load the trade history: {e}"[:200]
+    return out
+
+
 def all_sessions(profile):
     """Every session of a bot: the archived ones (oldest first) and the current one."""
     dirs = []
@@ -1083,9 +1138,10 @@ class Panel:
         nb.add(fl, text="  Fills  ")
         cols = [("time", "Time", 130), ("market", "Market", 380), ("token", "Token", 60),
                 ("side", "Side", 60), ("price", "Price", 70), ("size", "Shares", 80),
-                ("value", "Value", 90)]
+                ("value", "Value", 90), ("now", "Now", 300)]
         self.fill_tree = self.make_tree(fl, cols, right=("price", "size", "value"),
-                                        stretch=("market",))
+                                        stretch=("market", "now"))
+        self.fill_recs = {}
         self.fill_tree.tag_configure("BUY", foreground=self.GREEN)
         self.fill_tree.tag_configure("SELL", foreground=self.RED)
         self.fill_empty = ttk.Label(self.fill_tree, text="No fills yet. Fills only happen when a "
@@ -1107,6 +1163,25 @@ class Panel:
         self.scan_empty = ttk.Label(self.scan_tree, text="No scan yet. The bot scans when it starts "
                                     "and then every SCAN_EVERY_MIN minutes.", foreground=self.GREY)
         self.scan_mtime = None
+
+        # trade history
+        thf = ttk.Frame(nb, padding=(0, 6, 0, 0))
+        nb.add(thf, text="  Trade history  ")
+        self.hist_lbl = ttk.Label(thf, text="Loading...", anchor="w")
+        self.hist_lbl.pack(fill="x", pady=(0, 4))
+        cols = [("closed", "Closed", 120), ("market", "Market", 320), ("token", "Token", 55),
+                ("shares", "Shares", 65), ("buy", "Bought at", 70), ("sell", "Sold at", 70),
+                ("how", "How it closed", 190), ("held", "Held for", 80), ("pnl", "P&L", 80)]
+        self.hist_tree = self.make_tree(thf, cols, right=("shares", "buy", "sell", "held", "pnl"),
+                                        stretch=("market", "how"))
+        self.hist_tree.tag_configure("win", foreground=self.GREEN)
+        self.hist_tree.tag_configure("loss", foreground=self.RED)
+        self.hist_tree.tag_configure("open", foreground="#2563eb")
+        self.hist_empty = ttk.Label(self.hist_tree, text="No closed trades yet.", foreground=self.GREY)
+        self.hist = None
+        self.hist_new = None
+        self.hist_busy = False
+        self.hist_at = 0.0
 
         # events
         evf = ttk.Frame(nb, padding=(0, 6, 0, 0))
@@ -1162,9 +1237,34 @@ class Panel:
         def hover(event):
             tree.configure(cursor="hand2" if slug_at(event) else "")
 
+        def menu(event):
+            slug = slug_at(event)
+            if not slug:
+                return
+            m = tk.Menu(tree, tearoff=0)
+            m.add_command(label="Open on Polymarket", command=lambda: __import__("webbrowser").open(market_url(slug)))
+            m.add_command(label="Copy link", command=lambda: copy(market_url(slug)))
+            try:
+                m.tk_popup(event.x_root, event.y_root)
+            finally:
+                m.grab_release()
+
+        def copy(text):
+            tree.clipboard_clear()
+            tree.clipboard_append(text)
+
+        def copy_selected(_event=None):
+            slugs = [slug_of_iid(i) for i in tree.selection()]
+            links = [market_url(sl) for sl in slugs if sl]
+            if links:
+                copy("\n".join(links))
+
         tree.bind("<Button-1>", click, add="+")
         tree.bind("<Motion>", hover, add="+")
-        tree.heading("market", text=tree.heading("market", "text") + "  (click to open)")
+        tree.bind("<Button-3>", menu, add="+")
+        tree.bind("<Button-2>", menu, add="+")          # macOS right click
+        tree.bind("<Control-c>", copy_selected, add="+")
+        tree.heading("market", text=tree.heading("market", "text") + "  (click to open, right-click to copy link)")
 
     # ---- state ---------------------------------------------------------------
     def managed_alive(self):
@@ -1328,6 +1428,7 @@ class Panel:
         self.render_cards()
         self.render_markets()
         self.render_scanner()
+        self.render_history()
 
         # a polite stop that is taking too long -> offer to force it
         if mode == "stopping" and self.stop_requested_at \
@@ -1399,6 +1500,12 @@ class Panel:
                 show(k, "-", "paper mode only", signed=False,
                      color=self.GREY)
         value, opnl, n, unknown = self.open_positions()
+        if self.hist is not None and not self.hist["error"] and not self.managed_alive():
+            # Bot stopped: the last quotes are stale, so show what the wallet / paper record holds now.
+            rows = [r for r in self.hist["open"] if r.get("pnl") is not None]
+            n, unknown = len(self.hist["open"]), len(self.hist["open"]) - len(rows)
+            value = sum(r["value"] for r in rows)
+            opnl = sum(r["pnl"] for r in rows)
         if n and unknown == n:
             show("open", "?", f"{n} position{'s' * (n != 1)} worth {money(value)} at mid; buy price "
                  "not known yet", signed=False, color=self.GREY)
@@ -1459,6 +1566,78 @@ class Panel:
         show("hourly", f"{money(per_h, True)}/h",
              f"ROI {sign}{roi:.2f}% ({sign}{roi / hours * 24:.2f}%/day) on ${base:,.0f}, {what}",
              signed=False, color=color)
+
+    def fill_now(self, f):
+        """The Fills tab's Now cell: what became of a buy (still held, or how it closed and its P&L)."""
+        if self.hist is None or str(f.get("side", "")).upper() != "BUY":
+            return ""
+        from rewards_bot import history as th
+        return th.fill_status(f.get("market", ""), f.get("token", ""), f.get("_epoch") or 0,
+                              self.hist["closed"], self.hist["open"])
+
+    def render_history(self):
+        """Trade history tab: reloaded in the background every minute (Polymarket's record of the
+        wallet in live, the paper fills in paper), so closes made while the bot is off show too."""
+        paper = "Live (REAL MONEY)" not in self.p.modes
+        if not self.hist_busy and time.time() - self.hist_at > 60:
+            self.hist_busy, self.hist_at = True, time.time()
+
+            def work():
+                try:
+                    self.hist_new = build_history(self.p, paper)
+                finally:
+                    self.hist_busy = False
+            threading.Thread(target=work, daemon=True).start()
+        if self.hist_new is None:
+            return
+        self.hist, self.hist_new = self.hist_new, None
+        h = self.hist
+        tree = self.hist_tree
+        tree.delete(*tree.get_children())
+        mids = {slug: (m.get("quote") or {}).get("mid") for slug, m in self.feed.markets.items()}
+        i = 0
+        unreal = value = 0.0
+        for r in h["open"]:
+            px = r.get("now_price")
+            if px is None and isinstance(mids.get(r["slug"]), (int, float)):
+                px = mids[r["slug"]] if r["token"] == "YES" else 1 - mids[r["slug"]]
+            pnl = r["size"] * (px - r["buy"]) if px is not None else None
+            if pnl is not None:
+                unreal += pnl
+                value += r["size"] * px
+            tree.insert("", "end", iid=f"h{i}|{r['slug']}", tags=("open",), values=(
+                "open", pretty_market(r["slug"]), r["token"], f"{r['size']:g}", f"{r['buy']:g}",
+                f"now {px:g}" if px is not None else "-", "still held",
+                human_duration(time.time() - r["opened"]), money(pnl, True) if pnl is not None else "-"))
+            i += 1
+        total = wins = 0
+        for r in h["closed"]:
+            total += r["pnl"]
+            wins += r["pnl"] > 0.004
+            tree.insert("", "end", iid=f"h{i}|{r['slug']}",
+                        tags=("win" if r["pnl"] > 0.004 else "loss" if r["pnl"] < -0.004 else "",),
+                        values=(fmt_time(r["closed"], "%d %b %H:%M"), pretty_market(r["slug"]), r["token"],
+                                f"{r['size']:g}", f"{r['buy']:g}", f"{r['sell']:g}", r["how"],
+                                human_duration((r["closed"] or 0) - (r["opened"] or 0)),
+                                money(r["pnl"], True)))
+            i += 1
+        n = len(h["closed"])
+        txt = (f"{n} closed trade{'s' * (n != 1)}: {wins} won, {n - wins} lost or flat, total "
+               f"{money(total, True)}")
+        if h["open"]:
+            txt += f"  ·  {len(h['open'])} open, worth {money(value)} ({money(unreal, True)} so far)"
+        txt += f"  ·  {h['source']}, updated {fmt_time(h['at'], '%H:%M')}" if h["source"] else ""
+        if h["error"]:
+            txt = h["error"] + (f"  (last loaded {fmt_time(h['at'], '%H:%M')})" if n else "")
+        self.hist_lbl.config(text=txt)
+        self.hist_empty.config(text=h["error"] or "No closed trades yet.")
+        self.place_empty(tree, self.hist_empty)
+        for iid, f in self.fill_recs.items():          # the Fills tab's Now column
+            if self.fill_tree.exists(iid):
+                vals = list(self.fill_tree.item(iid, "values"))
+                if len(vals) == 8:
+                    vals[7] = self.fill_now(f)
+                    self.fill_tree.item(iid, values=vals)
 
     def render_scanner(self):
         path = os.path.join(self.p.state_dir, "scanner.json")
@@ -1563,6 +1742,7 @@ class Panel:
             self.ev_tree.delete(*self.ev_tree.get_children())
             self.fill_tree.delete(*self.fill_tree.get_children())
             self.fills_shown = 0
+            self.fill_recs = {}
         self.records.extend(recs)
         for rec in recs:
             self.add_event_row(rec)
@@ -1572,10 +1752,12 @@ class Panel:
         for f in self.feed.fills[self.fills_shown:]:
             p, s = f.get("price"), f.get("size")
             val = p * s if isinstance(p, (int, float)) and isinstance(s, (int, float)) else None
-            self.fill_tree.insert("", 0, iid=f"f{self.fills_shown}-{id(f)}|{f.get('market', '')}",
+            iid = f"f{self.fills_shown}-{id(f)}|{f.get('market', '')}"
+            self.fill_recs[iid] = f
+            self.fill_tree.insert("", 0, iid=iid,
                                   values=(fmt_time(f["_epoch"]), pretty_market(
                 f.get("market")), f.get("token", ""), f.get("side", ""), f"{p:g}" if p else "",
-                f"{s:g}" if s else "", money(val)), tags=(f.get("side", ""),))
+                f"{s:g}" if s else "", money(val), self.fill_now(f)), tags=(f.get("side", ""),))
         self.fills_shown = len(self.feed.fills)
         self.place_empty(self.fill_tree, self.fill_empty)
         self.nb.tab(1, text=f"  Fills ({len(self.feed.fills)})  ")
@@ -1786,6 +1968,8 @@ class Panel:
         for t in (self.ev_tree, self.fill_tree, self.mk_tree):
             t.delete(*t.get_children())
         self.fills_shown = 0
+        self.fill_recs = {}
+        self.hist_at = 0.0                     # reload the trade history
         return True
 
     def kill_switch(self):
