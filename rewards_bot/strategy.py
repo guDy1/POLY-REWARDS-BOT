@@ -95,6 +95,35 @@ def order_score(max_spread_c: float, spread_c: float) -> float:
     return ((max_spread_c - spread_c) / max_spread_c) ** 2
 
 
+def spend_budget(budget: float, size: int, mid: float, bid: float, ask: float, max_spread_c: float,
+                 buy_yes: bool, buy_no: bool):
+    """How to spend one market's budget on buy orders: (buy_yes, buy_no, yes_size, no_size), or None
+    when no choice scores (then the minimum-size orders are left as they are).
+
+    Only sides whose minimum order fits are considered, so money is never kept for a side that
+    can't be bought (a 20-share NO at 88c is $17.60). With both sides affordable it compares:
+    YES only, NO only (each scored at 1/3 when the mid is 10-90c, as Polymarket does, and zero
+    outside it), and both sides with equal shares (scored by the smaller side)."""
+    yes_px, no_px = bid, round(1 - ask, 6)
+    s_yes = order_score(max_spread_c, abs(mid - bid) * 100)
+    s_no = order_score(max_spread_c, abs(ask - mid) * 100)
+    one_sided = 1 / 3 if 0.10 <= mid <= 0.90 else 0.0
+    options = []                       # (score, buy_yes, buy_no, yes_size, no_size)
+    if buy_yes and size * yes_px <= budget + EPS:
+        n = max(size, math.floor(budget / yes_px + EPS))
+        options.append((n * s_yes * one_sided, True, False, n, size))
+    if buy_no and size * no_px <= budget + EPS:
+        n = max(size, math.floor(budget / no_px + EPS))
+        options.append((n * s_no * one_sided, False, True, size, n))
+    if buy_yes and buy_no and size * (yes_px + no_px) <= budget + EPS:
+        n = max(size, math.floor(budget / (yes_px + no_px) + EPS))
+        options.append((n * min(s_yes, s_no), True, True, n, n))
+    best = max(options, key=lambda o: o[0], default=None)
+    if best is None or best[0] <= 0:
+        return None
+    return best[1:]
+
+
 def desired_quotes(book: Book, params: RewardParams, tick: float, yes_pos: float, no_pos: float,
                    settings: QuoteSettings, min_order: float = 5.0,
                    yes_entry: float | None = None, no_entry: float | None = None) -> list[Quote]:
@@ -136,12 +165,10 @@ def desired_quotes(book: Book, params: RewardParams, tick: float, yes_pos: float
         and 1 - ask <= settings.max_buy_price + EPS
     yes_size = no_size = size
     if settings.fill_budget and (buy_yes or buy_no):
-        # Spend this market's budget: split it over the buy sides, never below the minimum size.
-        per_side = budget / (int(buy_yes) + int(buy_no))
-        if buy_yes:
-            yes_size = max(size, math.floor(per_side / bid + EPS))
-        if buy_no:
-            no_size = max(size, math.floor(per_side / round(1 - ask, 6) + EPS))
+        # Spend this market's whole budget on the buys that score best per dollar.
+        pick = spend_budget(budget, size, mid, bid, ask, params.max_spread, buy_yes, buy_no)
+        if pick is not None:
+            buy_yes, buy_no, yes_size, no_size = pick
 
     # Bid side.
     if no_pos >= min_order:

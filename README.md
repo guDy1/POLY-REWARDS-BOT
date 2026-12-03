@@ -273,7 +273,7 @@ was used, e.g. 20 G2 Yes at 13c and then 20 more at 10c.)
 
 **Money goes where it earns most.** **Max markets** (default 4, no upper limit) sets how many markets the scanner picks. Markets where we still hold shares from an earlier pick are sold off on top of that (shown as "Selling held shares, no buys" and "selling N held" in the title); they place no buy orders. Each pick first
 gets what its minimum order costs, then the rest of the bankroll goes to the markets with the best estimated $/day per $
-of order cost, with no market above 40% of the bankroll (the rest moves on to the next best), and orders grow to use it (bigger orders earn a bigger share of the pool). `SIZE_BY_POOL=false` goes back to
+of order cost, with no market above 40% of the bankroll (the rest moves on to the next best), and orders grow to use it (bigger orders earn a bigger share of the pool). A market's budget goes only to the sides whose minimum order fits it, and to whichever scores more per dollar: one side (Polymarket counts a one-sided order at 1/3 when the price is 10-90c) or both sides with equal shares. At 11c that is all on YES; near 50c it is both. `SIZE_BY_POOL=false` goes back to
 minimum-size orders and an equal split. All the boxes (Run for, Bankroll, Stop-loss, Position stop, Max markets, Hedge after, Back off) are
 saved as the defaults for next time on every change, and updates keep them (`panel_settings.json`).
 
