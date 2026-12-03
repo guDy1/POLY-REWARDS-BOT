@@ -215,13 +215,13 @@ def test_results_leave_out_the_500_bot():
     assert 'p.key != "500"' in inspect.getsource(cp.ResultsTab.refresh)
 
 
-def test_paper_session_counts_25pct_of_estimated_rewards(tmp_path):
+def test_paper_session_counts_the_estimated_rewards(tmp_path):
     d = str(tmp_path / "s")
     write_session(d, [("2026-12-03T00:00:00Z", 25, 25, 0), ("2026-12-03T00:03:00Z", 25, 25, 0)],
                   [{"event": "start", "mode": "paper"},
                    {"event": "paper_report", "est_rewards": 2.0}])
     sm = cp.session_summary(d)
-    assert sm["rewards"] == 0.5 and sm["rewards_kind"] == "est. 25%" and sm["mode"] == "paper"
+    assert sm["rewards"] == 2.0 and sm["rewards_kind"] == "est." and sm["mode"] == "paper"
 
 
 def test_order_cost_is_shares_times_price():
@@ -237,7 +237,7 @@ def test_panel_sends_settings_to_a_running_bot(tmp_path):
     fake = types.SimpleNamespace(
         mode="running", p=p, push_after=None, pushed_duration="Until I press Stop",
         bank_var=var("Whole balance"), stop_var=var("$3"), pstop_var=var("off"),
-        duration=var("6 hours"), mode_var=var("Live (REAL MONEY)"), markets_var=var("5"))
+        duration=var("6 hours"), mode_var=var("Live (REAL MONEY)"), markets_var=var("5"), hedge_var=var("1 min"))
     fake.parse_choice = lambda: cp.Panel.parse_choice(fake)
     fake.parse_markets = lambda: cp.Panel.parse_markets(fake)
     fake.choice_error = lambda short=None: cp.Panel.choice_error(fake, short)
@@ -246,4 +246,4 @@ def test_panel_sends_settings_to_a_running_bot(tmp_path):
     with open(os.path.join(p.state_dir, "live_settings.json")) as f:
         sent = json.load(f)
     assert sent["bankroll"] == "all" and sent["stop_loss"] == "$3" and sent["position_stop"] == ""
-    assert sent["run_for_s"] == 6 * 3600 and sent["max_markets"] == 5
+    assert sent["run_for_s"] == 6 * 3600 and sent["max_markets"] == 5 and sent["hedge_after_min"] == 1

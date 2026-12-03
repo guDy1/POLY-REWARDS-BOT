@@ -75,6 +75,9 @@ class Config:
     bankroll_all: bool = False      # BANKROLL=all: live, use the whole account balance (sized at start)
     kill: bool = False              # the panel's Kill switch: sell everything, then exit
     stop_loss: str = ""             # with BANKROLL=all: "10%" of the balance or a dollar amount
+    min_book_depth: float = 250.0   # scanner skips books with less than this ($) within 5c of the mid
+    min_volume_24h: float = 0.0     # ...and markets trading less than this ($/day); 0 = off
+    hedge_after_s: float = 180.0    # after a fill: sell at entry + 1c for this long, then at market (0 = off)
     size_by_pool: bool = True       # split the money over markets by reward pool, bigger orders in better pools
     position_stop: str = ""         # sell one position at market this far under its entry ("5c", "30%"); "" = off
     reserve: float = 15.0           # $ never committed to orders
@@ -125,6 +128,9 @@ def load(markets_path: str = "markets.json") -> Config:
         bankroll=0.0 if os.getenv("BANKROLL", "").strip().lower() == "all" else _f("BANKROLL", 100.0),
         stop_loss=os.getenv("STOP_LOSS", "").strip(),
         position_stop=os.getenv("POSITION_STOP", "").strip(),
+        min_book_depth=_f("MIN_BOOK_DEPTH", 250.0),
+        min_volume_24h=_f("MIN_VOLUME_24H", 0.0),
+        hedge_after_s=_f("HEDGE_AFTER_MIN", 3.0) * 60,
         size_by_pool=os.getenv("SIZE_BY_POOL", "true").strip().lower() not in ("0", "false", "no", "off"),
         reserve=_f("RESERVE", 15.0),
         max_loss=_f("MAX_LOSS", 10.0),
