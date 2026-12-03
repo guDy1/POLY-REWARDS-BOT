@@ -1,5 +1,6 @@
 """Live mode must refuse to trade where Polymarket's own location check says no."""
 import json
+import types
 
 import pytest
 
@@ -102,3 +103,119 @@ def test_whole_balance_is_live_only(monkeypatch):
     monkeypatch.setenv("DRY_RUN", "true")
     with pytest.raises(SystemExit, match="only works in live mode"):
         config_mod.load()
+
+
+def test_whole_balance_uses_the_typed_stop_loss(tmp_path, monkeypatch):
+    monkeypatch.setattr(pm, "geoblock", lambda: {"blocked": False, "country": "PT"})
+    monkeypatch.setattr(pm, "make_client", lambda cfg: SigClient(cfg.signature_type))
+    monkeypatch.setattr(bot_mod.Bot, "cash", lambda self: 24.98)
+    cfg = live_cfg(tmp_path)
+    cfg.bankroll_all, cfg.bankroll, cfg.max_markets, cfg.stop_loss = True, 0.0, 4, "$3"
+    assert bot_mod.Bot(cfg).cfg.max_loss == 3.0
+
+
+def test_bad_stop_loss_is_refused(monkeypatch):
+    monkeypatch.setenv("STOP_LOSS", "ten")
+    with pytest.raises(SystemExit, match="STOP_LOSS"):
+        config_mod.load()
+
+
+class RejectingClient(FakeClient):
+    def create_order(self, args):
+        return types.SimpleNamespace(signature="0x00")
+
+    def post_order(self, order, kind, post_only=False):
+        raise RuntimeError("PolyApiException[status_code=400, error_message={'error': 'invalid "
+                           "POLY_1271 signature: signature does not match order hash'}]")
+
+
+def test_repeated_signature_rejections_stop_the_bot(tmp_path, monkeypatch):
+    monkeypatch.setattr(pm, "geoblock", lambda: {"blocked": False, "country": "PT"})
+    client = RejectingClient()
+    monkeypatch.setattr(pm, "make_client", lambda cfg: client)
+    monkeypatch.setattr(bot_mod.Bot, "cash", lambda self: 25.0)
+    b = bot_mod.Bot(live_cfg(tmp_path))
+    info = types.SimpleNamespace(yes_token="1", no_token="2", condition_id="c", slug="m")
+    q = types.SimpleNamespace(token="YES", side="BUY", price=0.5, size=20)
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            b.post(info, q)
+    with pytest.raises(SystemExit, match="rejected 3 orders in a row"):
+        b.post(info, q)
+    assert client.cancelled == 1
+    status = json.loads((tmp_path / "bot_status.json").read_text())
+    assert status["state"] == "crashed"
+
+
+# ----- deposit wallet (SIGNATURE_TYPE=3) checks on Polygon, with a fake chain -----
+from rewards_bot import wallet  # noqa: E402
+
+KEY = "0x" + "3" * 64
+
+
+def signed_order(signature_type=3):
+    from eth_account import Account
+    from py_clob_client_v2.order_utils.exchange_order_builder_v2 import ExchangeOrderBuilderV2
+    from py_clob_client_v2.order_utils.model.order_data_v2 import OrderDataV2
+    from py_clob_client_v2.signer import Signer
+    wallet.install_hooks()
+    w = "0x" + "4" * 40
+    b = ExchangeOrderBuilderV2("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa", 137, Signer(KEY, 137),
+                               domain_version="3")
+    od = OrderDataV2(maker=w, signer=w, tokenId="123", makerAmount="1000000", takerAmount="2000000",
+                     side=0, signatureType=signature_type, timestamp="1", builder="0x" + "0" * 64)
+    order = b.build_signed_order(od)
+    return w, Account.from_key(KEY).address, wallet.last_typed, order.signature
+
+
+def fake_chain(monkeypatch, code="0x6080", accepts=(), owner=None):
+    def rpc(method, params):
+        if method == "eth_getCode":
+            return code
+        data = params[0]["data"]
+        if data == wallet.OWNER:
+            return "0x" + (owner or "0" * 40)[-40:].rjust(64, "0")
+        sig = data[10 + 128:]
+        ok = any(s[2:].lower() in sig.lower() for s in accepts)
+        return "0x" + (wallet.MAGIC if ok else "ffffffff") + "0" * 56
+    monkeypatch.setattr(wallet, "rpc", rpc)
+
+
+def test_wallet_accepting_the_library_signature(monkeypatch):
+    w, me, typed, sig = signed_order()
+    fake_chain(monkeypatch, accepts=[sig])
+    assert wallet.diagnose(w, me, typed, sig, KEY)["verdict"] == "ok"
+
+
+def test_wallet_taking_only_a_plain_signature_switches_format(monkeypatch):
+    w, me, typed, sig = signed_order()
+    plain = wallet.plain_signature(typed, KEY)
+    fake_chain(monkeypatch, accepts=[plain])
+    assert wallet.diagnose(w, me, typed, sig, KEY)["verdict"] == "plain"
+    try:
+        wallet.plain_signatures = True
+        assert signed_order()[3] != sig and len(signed_order()[3]) == 132
+    finally:
+        wallet.plain_signatures = False
+
+
+def test_wallet_problems_are_named(monkeypatch):
+    w, me, typed, sig = signed_order()
+    fake_chain(monkeypatch, code="0x")
+    res = wallet.diagnose(w, me, typed, sig, KEY)
+    assert res["why"] == "not_deployed" and "Enable trading" in wallet.explain(res, w, me)
+    fake_chain(monkeypatch, code="0xef0100" + "5" * 40)
+    assert wallet.diagnose(w, me, typed, sig, KEY)["why"] == "eip7702"
+    other = "0x" + "6" * 40
+    fake_chain(monkeypatch, owner=other)
+    res = wallet.diagnose(w, me, typed, sig, KEY)
+    assert res["why"] == "wrong_owner" and "0x6666" in wallet.explain(res, w, me)
+
+
+def test_no_rpc_does_not_block(monkeypatch):
+    w, me, typed, sig = signed_order()
+
+    def down(method, params):
+        raise RuntimeError("no Polygon RPC answered")
+    monkeypatch.setattr(wallet, "rpc", down)
+    assert wallet.diagnose(w, me, typed, sig, KEY)["verdict"] == "unknown"

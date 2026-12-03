@@ -81,3 +81,39 @@ def test_panel_and_bot_size_the_same_way():
     from rewards_bot import config
     for amount in (5, 25, 37.5, 500):
         assert cp.live_sizing(amount) == config.live_sizing(amount)
+
+
+def test_live_tab_only_trades_live():
+    assert cp.profile_by_key("live").modes == ["Live (REAL MONEY)"]
+
+
+def test_stop_loss_can_be_typed():
+    assert cp.stop_loss_usd("10%", 25) == 2.5
+    assert cp.stop_loss_usd("$3", 25) == 3.0
+    assert cp.stop_loss_usd("4,5", 25) == 4.5
+    assert cp.stop_loss_usd("", 25) == 2.5
+    assert cp.live_sizing(30, stop_loss="20%")["max_loss"] == 6.0
+    p = cp.profile_by_key("live")
+    try:
+        p.chosen = {"BANKROLL": "all", "MAX_MARKETS": "4", "STOP_LOSS": "$3"}
+        assert "stop-loss at -$3" in p.summary()
+        p.chosen["STOP_LOSS"] = "15%"
+        assert "stop-loss at -15%" in p.summary()
+    finally:
+        p.chosen = {}
+
+
+def test_bot_process_keeps_the_panel_choice():
+    """Before v1.14 the bot process put the tab defaults back over the choice, so
+    "Whole balance" ran as the $25 default."""
+    p = cp.profile_by_key("live")
+    env = {"BANKROLL": "all", "STOP_LOSS": "$3"}
+    cp.fill_env(p, env)
+    assert env["BANKROLL"] == "all" and env["STOP_LOSS"] == "$3"
+    assert env["MAX_MARKETS"] == "4" and env["STATE_DIR"] == p.state_dir
+
+
+def test_panel_and_bot_stop_loss_agree():
+    from rewards_bot import config
+    for spec in ("10%", "$2", "7.5", "", "25%"):
+        assert cp.stop_loss_usd(spec, 40) == config.stop_loss_usd(spec, 40)
