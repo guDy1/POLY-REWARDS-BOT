@@ -285,9 +285,14 @@ class Bot:
             return None
         from py_clob_client_v2 import OrderArgs, OrderType
 
+        # Protocol V2 markets (CLOB "version": "v2") take the outcome's position id, which the
+        # library signs for Exchange V3. Signing them with token_id gives a valid signature for
+        # the wrong exchange, and Polymarket answers "signature does not match order hash".
+        asset = {"position_id": token_id} if info.protocol == "v2" else {"token_id": token_id}
+
         def build():
-            return self.client.create_order(OrderArgs(token_id=token_id, price=q.price, size=q.size,
-                                                      side=q.side, expiration=expiration))
+            return self.client.create_order(OrderArgs(price=q.price, size=q.size, side=q.side,
+                                                      expiration=expiration, **asset))
         order = build()
         if int(self.cfg.signature_type) == 3 and not self.sig_checked:
             if self.check_wallet_signature(order):

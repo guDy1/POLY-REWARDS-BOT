@@ -135,7 +135,7 @@ def test_repeated_signature_rejections_stop_the_bot(tmp_path, monkeypatch):
     monkeypatch.setattr(pm, "make_client", lambda cfg: client)
     monkeypatch.setattr(bot_mod.Bot, "cash", lambda self: 25.0)
     b = bot_mod.Bot(live_cfg(tmp_path))
-    info = types.SimpleNamespace(yes_token="1", no_token="2", condition_id="c", slug="m")
+    info = types.SimpleNamespace(yes_token="1", no_token="2", condition_id="c", slug="m", protocol="v1")
     q = types.SimpleNamespace(token="YES", side="BUY", price=0.5, size=20)
     for _ in range(2):
         with pytest.raises(RuntimeError):
@@ -219,3 +219,40 @@ def test_no_rpc_does_not_block(monkeypatch):
         raise RuntimeError("no Polygon RPC answered")
     monkeypatch.setattr(wallet, "rpc", down)
     assert wallet.diagnose(w, me, typed, sig, KEY)["verdict"] == "unknown"
+
+
+class RecordingClient(FakeClient):
+    def __init__(self):
+        super().__init__()
+        self.args = []
+
+    def create_order(self, args):
+        self.args.append(args)
+        return types.SimpleNamespace(signature="0x00")
+
+    def post_order(self, order, kind, post_only=False):
+        return {"success": True, "orderID": "o1"}
+
+
+def test_protocol_v2_markets_are_ordered_by_position_id(tmp_path, monkeypatch):
+    monkeypatch.setattr(pm, "geoblock", lambda: {"blocked": False, "country": "PT"})
+    client = RecordingClient()
+    monkeypatch.setattr(pm, "make_client", lambda cfg: client)
+    monkeypatch.setattr(bot_mod.Bot, "cash", lambda self: 25.0)
+    b = bot_mod.Bot(live_cfg(tmp_path))
+    q = types.SimpleNamespace(token="YES", side="BUY", price=0.5, size=20)
+    v1 = types.SimpleNamespace(yes_token="11", no_token="12", condition_id="c", slug="m", protocol="v1")
+    v2 = types.SimpleNamespace(yes_token="21", no_token="22", condition_id="d", slug="n", protocol="v2")
+    assert b.post(v1, q) == "o1" and b.post(v2, q) == "o1"
+    first, second = client.args
+    assert (first.token_id, first.position_id) == ("11", None)
+    assert (second.token_id, second.position_id) == (None, "21")
+
+
+def test_market_info_reads_the_protocol(monkeypatch):
+    m = {"tokens": [{"outcome": "Yes", "token_id": "1"}, {"outcome": "No", "token_id": "2"}],
+         "version": "v2", "accepting_orders": True}
+    monkeypatch.setattr(pm, "_get", lambda url, params=None: m)
+    assert pm.market_info("c").protocol == "v2"
+    m.pop("version")
+    assert pm.market_info("c").protocol == "v1"
