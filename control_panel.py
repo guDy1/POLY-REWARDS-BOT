@@ -163,9 +163,10 @@ PROFILES = [
                modes=PAPER_MODES),
     # The only tab with live trading: two live bots on one wallet would cancel each other's
     # orders. Small caps for a first real test; the stop-loss is 10% like the others.
-    BotProfile("40", "$40 live", os.path.join(BASE_DIR, "live-40"),
-               settings={"BANKROLL": "40", "RESERVE": "5", "MAX_MARKETS": "2",
-                         "MAX_MARKET_USD": "20", "MAX_LOSS": "4"},
+    # $25 over 4 markets (about $6 each, one side of the book) to spread the risk.
+    BotProfile("25", "$25 live", os.path.join(BASE_DIR, "live-25"),
+               settings={"BANKROLL": "25", "RESERVE": "1", "MAX_MARKETS": "4",
+                         "MAX_MARKET_USD": "6", "MAX_LOSS": "2.5"},
                modes=PAPER_MODES + ["Live (REAL MONEY)"]),
 ]
 

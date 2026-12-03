@@ -79,3 +79,16 @@ def test_evaluate_caps_the_share(monkeypatch):
     monkeypatch.setattr(scanner.pm, "order_book", lambda t: _book([(0.40, 10)], [(0.42, 10)]))
     r = scanner.evaluate(market(condition_id="0xabc"), _scan_cfg())
     assert r is not None and r["share"] == 0.5 and r["est_day"] == 50.0
+
+
+def test_small_budget_keeps_markets_whose_cheap_side_fits():
+    small = config_mod.Config(min_daily_rate=10, max_market_usd=6, scan_min_days_to_end=3,
+                              scan_max_day_move=0.10)
+    # 20 shares of the 0.25 side cost $5: one side fits in $6
+    m = market(rewards_min_size=20, tokens=[{"token_id": "1", "outcome": "Yes", "price": 0.25},
+                                            {"token_id": "2", "outcome": "No", "price": 0.75}])
+    assert prefilter(m, small, NOW) is None
+    # at 0.5 both sides cost $10
+    m = market(rewards_min_size=20, tokens=[{"token_id": "1", "outcome": "Yes", "price": 0.5},
+                                            {"token_id": "2", "outcome": "No", "price": 0.5}])
+    assert prefilter(m, small, NOW) == "minimum size too big for our budget"

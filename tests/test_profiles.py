@@ -54,9 +54,9 @@ def test_500_settings(monkeypatch):
     assert "Live (REAL MONEY)" not in big.modes
 
 
-def test_only_the_40_tab_trades_live():
+def test_only_the_25_tab_trades_live():
     live = [p.key for p in cp.PROFILES if "Live (REAL MONEY)" in p.modes]
-    assert live == ["40"]
-    p40 = cp.profile_by_key("40")
+    assert live == ["25"]
+    p40 = cp.profile_by_key("25")
     env = p40.settings()
-    assert env["BANKROLL"] == "40" and env["MAX_LOSS"] == "4" and env["STATE_DIR"] == p40.state_dir
+    assert env["BANKROLL"] == "25" and env["MAX_LOSS"] == "2.5" and env["MAX_MARKETS"] == "4" and env["STATE_DIR"] == p40.state_dir

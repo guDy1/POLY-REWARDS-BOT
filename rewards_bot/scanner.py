@@ -75,7 +75,7 @@ def prefilter(m: dict, cfg, now: dt.datetime) -> str | None:
         return "bad data"
     if not (0.04 <= price <= 0.96):
         return "price near 0 or 1"
-    if min_size * 0.5 > cfg.max_market_usd:          # even the cheaper side won't fit
+    if min_size * min(price, 1 - price) > cfg.max_market_usd:   # even the cheaper side won't fit
         return "minimum size too big for our budget"
     if abs(float(m.get("one_day_price_change") or 0)) > cfg.scan_max_day_move:
         return "moved too much in the last day"
