@@ -1,6 +1,6 @@
 """Trade history: every buy matched with what closed it (a sale, a merge, or the market resolving),
 with its P&L. Live data comes from Polymarket's own record of the wallet (data API, no keys), so
-trades made by hand or while the bot was off count too. Paper uses the paper bot's fills.
+trades made by hand or while the bot was off count too.
 
 Standard library only: the control panel imports this without the bot's packages.
 """
@@ -74,24 +74,6 @@ def wallet_trades(activity: list[dict]) -> list[dict]:
     return out
 
 
-def paper_trades(events: list[dict]) -> list[dict]:
-    """The paper bot's fills and merges, in the same shape as wallet_trades."""
-    out = []
-    for e in events:
-        ev = e.get("event")
-        ts = int(_f(e.get("_epoch") or e.get("ts")))
-        if ev == "paper_fill":
-            out.append({"ts": ts, "slug": e.get("market") or "", "token": str(e.get("token", "")).upper(),
-                        "token_id": f"{e.get('market')}:{str(e.get('token', '')).upper()}",
-                        "cid": e.get("market") or "", "kind": "trade", "side": str(e.get("side", "")).upper(),
-                        "size": _f(e.get("size")), "price": _f(e.get("price")), "usdc": 0.0})
-        elif ev == "paper_merge":
-            out.append({"ts": ts, "slug": e.get("market") or "", "token": "", "token_id": "",
-                        "cid": e.get("market") or "", "kind": "merge", "side": "",
-                        "size": _f(e.get("pairs")), "price": 0.0, "usdc": _f(e.get("pairs"))})
-    return out
-
-
 def sale_label(trade: dict, events: list[dict] | None) -> str:
     """How a sale was made: the bot's hedge / kill switch / position stop, its own resting sell,
     or outside the bot (by hand, or while the bot was off)."""
@@ -104,7 +86,7 @@ def sale_label(trade: dict, events: list[dict] | None) -> str:
         ev = e.get("event")
         if ev in SALE_EVENTS:
             return SALE_EVENTS[ev]
-        if ev in ("fill", "paper_fill") and str(e.get("side", "")).upper() == "SELL":
+        if ev == "fill" and str(e.get("side", "")).upper() == "SELL":
             return "bot sale (resting sell)"
     return "outside the bot"
 

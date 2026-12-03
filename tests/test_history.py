@@ -59,12 +59,13 @@ def test_fill_status():
     assert th.fill_status("x", "YES", 100, closed, []) == ""
 
 
-def test_paper_fills_and_merges():
-    events = [{"event": "paper_fill", "market": "m", "token": "YES", "side": "BUY", "size": 10, "price": 0.4,
-               "_epoch": 100},
-              {"event": "paper_fill", "market": "m", "token": "YES", "side": "SELL", "size": 10, "price": 0.41,
-               "_epoch": 200}]
-    closed, _ = th.round_trips(th.paper_trades(events), None, events)
+def test_bot_sale_label_from_its_own_fill():
+    events = [{"event": "fill", "market": "m", "token": "YES", "side": "SELL", "_epoch": 200}]
+    trades = [{"ts": 100, "slug": "m", "token": "YES", "token_id": "1", "cid": "c", "kind": "trade",
+               "side": "BUY", "size": 10, "price": 0.4, "usdc": 4},
+              {"ts": 200, "slug": "m", "token": "YES", "token_id": "1", "cid": "c", "kind": "trade",
+               "side": "SELL", "size": 10, "price": 0.41, "usdc": 4.1}]
+    closed, _ = th.round_trips(trades, None, events)
     assert closed[0]["how"] == "bot sale (resting sell)" and abs(closed[0]["pnl"] - 0.1) < 1e-9
 
 

@@ -175,3 +175,16 @@ def test_rest_check_stays_on_until_the_feed_has_every_book(tmp_path, monkeypatch
     assert b.feed_covers_quotes() is True
     b.feed.last_msg["market"] = time.time() - 60       # gone quiet: back to REST
     assert b.feed_covers_quotes() is False
+
+
+def test_a_fill_is_reported_even_if_matched_never_arrives():
+    creds = types.SimpleNamespace(api_key="me", api_secret="s", api_passphrase="p")
+    f = feed(creds)
+    trade = {"event_type": "trade", "id": "tr1", "status": "MINED", "market": "sx", "asset_id": "Y",
+             "side": "SELL", "size": "20", "price": "0.10", "taker_order_id": "t9", "trader_side": "MAKER",
+             "maker_orders": [{"order_id": "o7", "owner": "me", "asset_id": "Y", "matched_amount": "20",
+                               "price": "0.10", "side": "BUY"}]}
+    f.handle("user", trade)
+    f.handle("user", dict(trade, status="CONFIRMED"))
+    f.handle("user", dict(trade, id="tr2", status="FAILED"))
+    assert [(x["order_id"], x["size"]) for x in f.pop_fills()] == [("o7", 20.0)]

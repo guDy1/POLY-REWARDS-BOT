@@ -77,6 +77,7 @@ class Feed:
         self.threads: list[threading.Thread] = []
         self.socks: dict[str, object] = {}
         self.wake = threading.Event()        # set on a fill or a book change in a token we quote
+        self.seen_trades: dict[str, float] = {}   # trade id -> when first seen (each reported once)
 
     # ----- what the bot reads -----
     def ok(self, which: str = "market") -> bool:
@@ -263,8 +264,24 @@ class Feed:
         if et != "trade":
             return
         status = str(msg.get("status", "")).upper()
-        if status not in ("MATCHED", ""):
-            return                                 # MINED / CONFIRMED repeat the same trade
+        if status == "FAILED":
+            return
+        # A trade comes as MATCHED, then MINED / CONFIRMED. Take whichever arrives first and skip
+        # the repeats: if the MATCHED message is lost, the next one still reports the fill (a
+        # 20-share buy on Dec 3 never showed on the feed).
+        tid = str(msg.get("id") or msg.get("trade_id") or "")
+        if not tid:
+            tid = "|".join(str(msg.get(k, "")) for k in ("taker_order_id", "asset_id", "size", "price",
+                                                           "match_time"))
+            tid += "|" + ",".join(str(m.get("order_id")) for m in msg.get("maker_orders") or [])
+        now = time.time()
+        with self.lock:
+            if tid in self.seen_trades:
+                return
+            self.seen_trades[tid] = now
+            if len(self.seen_trades) > 2000:
+                for k in [k for k, t in self.seen_trades.items() if now - t > 3600]:
+                    self.seen_trades.pop(k, None)
         owner = self.creds.api_key if self.creds is not None else None
         fills = []
         makers = msg.get("maker_orders") or []
