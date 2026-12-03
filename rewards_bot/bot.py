@@ -12,6 +12,7 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import json
+import math
 import os
 import signal
 import sys
@@ -146,7 +147,8 @@ class Bot:
         except Exception as e:
             self.refuse(f"Polymarket did not accept the wallet settings in .env: {type(e).__name__}: "
                         f"{str(e)[:200]}")
-        if cash < 1:
+        killing = getattr(self.cfg, "kill", False)
+        if cash < 1 and not killing:
             # Polymarket finds the wallet from the signing key plus SIGNATURE_TYPE. A wrong type
             # points it at another (empty) wallet, so look at the other types before giving up.
             found = self.probe_signature_types()
@@ -157,17 +159,24 @@ class Bot:
                                note=f"set SIGNATURE_TYPE={sig} in .env to skip this check")
                 self.cfg.signature_type = sig
                 self.client = pm.make_client(self.cfg)
-        if cash < 1:
+        if cash < 1 and not killing:
             self.refuse(f"Polymarket reports $0 for the account wallet ({short}) with every "
                         "SIGNATURE_TYPE. Check that PRIVATE_KEY is the key of the wallet you sign in to "
                         "polymarket.com with, and FUNDER_ADDRESS is the address in your Polymarket "
                         "profile menu. A deposit can take a few minutes to show.")
-        if self.cfg.bankroll_all:                 # "Whole balance": size everything from the cash
-            for k, v in config_mod.live_sizing(cash, self.cfg.max_markets,
+        if self.cfg.bankroll_all and not killing:  # "Whole balance": cash + what the shares held are worth
+            try:
+                held = sum(r["value"] for r in pm.wallet_positions(self.cfg.funder)
+                           if not r["redeemable"])
+            except Exception as e:
+                held = 0.0
+                self.log.event("positions_error", error=str(e)[:160])
+            for k, v in config_mod.live_sizing(cash + held, self.cfg.max_markets,
                                                         self.cfg.stop_loss or "10%").items():
                 setattr(self.cfg, k, v)
             self.settings.max_market_usd = self.cfg.max_market_usd
-            self.log.event("bankroll_set", bankroll=self.cfg.bankroll, reserve=self.cfg.reserve,
+            self.log.event("bankroll_set", bankroll=self.cfg.bankroll, cash=round(cash, 2),
+                           positions=round(held, 2), reserve=self.cfg.reserve,
                            max_market_usd=self.cfg.max_market_usd, max_loss=self.cfg.max_loss,
                            note="whole account balance")
         self.log.event("live_ready", cash=round(cash, 2), bankroll=self.cfg.bankroll,
@@ -435,7 +444,16 @@ class Bot:
         # Also look at markets from before a restart (saved in state.json) so shares bought there
         # are still marked for the stop-loss and sold off.
         previous = dict(self.infos)
-        for cid in self.state.data.get("markets", []):
+        held_cids = list(self.state.data.get("markets", []))
+        if self.paper is None and self.client is not None:
+            # Live: every market the wallet holds shares in, also ones bought before a reset or
+            # by hand, so they are marked in equity and get their exit sells.
+            try:
+                held_cids += [r["condition_id"] for r in pm.wallet_positions(self.cfg.funder)
+                              if r["condition_id"] and not r["redeemable"] and r["size"] >= 0.01]
+            except Exception as e:
+                self.log.event("positions_error", error=str(e)[:160])
+        for cid in dict.fromkeys(held_cids):
             if cid not in previous and cid not in infos:
                 try:
                     previous[cid] = pm.market_info(cid)
@@ -515,6 +533,39 @@ class Bot:
                            size=round(abs(delta), 4),
                            price=round(price, 4) if price is not None and 0 < price < 1 else None,
                            held=round(new, 4))
+
+    def kill_switch(self) -> dict:
+        """Cancel every open order, then sell every share the wallet holds at the market (FAK:
+        whatever the book takes now, at any price). Used by the panel's Kill switch."""
+        from py_clob_client_v2 import MarketOrderArgs, OrderType
+        self.cancel_all()
+        self.log.event("kill_switch", note="cancelled all orders; selling every position at market")
+        sold, failed = 0, 0
+        for r in pm.wallet_positions(self.cfg.funder):
+            if r["redeemable"] or r["size"] < 0.01:
+                continue
+            try:
+                info = pm.market_info(r["condition_id"])
+                asset = {"position_id": r["token_id"]} if info.protocol == "v2" \
+                    else {"token_id": r["token_id"]}
+                size = math.floor(r["size"] * 100) / 100
+                order = self.client.create_market_order(MarketOrderArgs(
+                    amount=size, side="SELL", order_type=OrderType.FAK, **asset))
+                resp = self.client.post_order(order, OrderType.FAK)
+                ok = bool(resp) and resp.get("success", True) and not resp.get("errorMsg")
+                sold += ok
+                failed += not ok
+                self.log.event("kill_sell", market=r["slug"], outcome=r["outcome"], size=size,
+                               price_before=r["price"], ok=ok,
+                               resp={k: resp.get(k) for k in ("status", "errorMsg", "orderID")}
+                               if isinstance(resp, dict) else str(resp)[:160])
+            except Exception as e:
+                failed += 1
+                self.log.event("kill_sell", market=r["slug"], outcome=r["outcome"], size=r["size"],
+                               ok=False, error=str(e)[:200])
+        self.log.event("kill_done", sold=sold, failed=failed)
+        self.write_status("stopped", note=f"kill switch: {sold} sold, {failed} failed")
+        return {"sold": sold, "failed": failed}
 
     def sleep_slice(self) -> float:
         """How long to sleep between looks at the clock: short enough that a 0.5 s fast check
@@ -789,7 +840,7 @@ class Bot:
 
 
 def _bot_version() -> str:
-    """The exe's version ("1.18") when packaged, "" from source."""
+    """The exe's version ("1.19") when packaged, "" from source."""
     try:
         import updater
         return updater.running_version()
@@ -874,6 +925,11 @@ def main(argv=None):
         print(path.read_text() if path.exists() else "No paper report yet. Run with MODE=paper first.")
     elif cmd == "status":
         status(cfg)
+    elif cmd == "kill":
+        if cfg.dry_run or cfg.paper:
+            raise SystemExit("The kill switch sells real positions: it needs live mode (DRY_RUN=false).")
+        cfg.kill = True
+        Bot(cfg).kill_switch()
     elif cmd == "cancel-all":
         if cfg.dry_run:
             raise SystemExit("Set DRY_RUN=false (with keys) to cancel real orders.")

@@ -66,8 +66,11 @@ Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's 
   and how much room is left before the `MAX_LOSS` stop-loss.
 - Tabs for **Markets** (quoting / skipped / pulled and why, mid, position, our orders, estimated share and $/day, rewards so
   far), **Fills**, and an **Event log**. Everything refreshes every second from the files in `state/`.
-- **New test…** (when stopped) moves `state/` to `state_archive/<date>/` so the next run starts from zero, e.g. after the
-  stop-loss fired or when switching from paper to live.
+- **Reset session…** (when stopped) moves `state/` to `state_archive/<date>/` so the next run starts from zero, e.g. after the
+  stop-loss fired or when the bankroll changed. Archived sessions still count in the Results tab.
+- The **Markets** tab shows each market's **Order cost** (shares x price of our open orders).
+- A **Results** tab adds up every session of each bot (current and archived): run time, trading P&L, rewards (paid, or
+  estimated at 25% in paper), total, ROI, $/hour, fills, and sessions won / lost.
 
 **Two tabs: Live and Paper.** Both run the same code with the same settings, side by side:
 
@@ -150,8 +153,12 @@ Setting up with a Phantom wallet:
    key that owns it. If the wallet takes the owner's plain signature instead, the bot signs that way. If Polymarket
    rejects 3 orders in a row for their signature, the bot cancels everything and stops. If anything is wrong it stops
    and says why in the header. `POLYGON_RPC` in `.env` can point the check at your own Polygon node.
-4. Kill switch: **Stop**, which cancels all orders, or `python -m rewards_bot.bot cancel-all`. Orders also expire by
-   themselves 5 minutes after the last renewal.
+4. **Kill switch** (red button in the Live tab): after one confirmation it stops the bot, cancels every order and sells
+   every position in the wallet at market (`python -m rewards_bot.bot kill`). **Stop** only cancels orders and keeps the
+   positions; `python -m rewards_bot.bot cancel-all` does the same. Orders also expire by themselves 5 minutes after the
+   last renewal.
+5. On start the bot reads the positions already in the wallet: they count in the whole-balance bankroll and equity, and
+   their markets are loaded so the bot keeps offering those shares for sale at entry + 1c or better.
 
 Live trading keeps every paper-test rule: the jump guard, selling filled shares at entry + 1c or better, no buys
 above 0.90, the share cap, and the stop-loss.

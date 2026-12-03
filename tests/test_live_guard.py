@@ -351,3 +351,57 @@ def test_our_own_cancel_is_not_a_fill(tmp_path, monkeypatch):
     b.my_orders["o2"] = {"cid": "c", "side": "BUY", "until": time.time() + 360}
     b.cancel(["o2"])
     assert b.check_buy_fills("c", [], {}, info) is True
+
+
+def test_markets_the_wallet_holds_are_loaded_after_a_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr(pm, "geoblock", lambda: {"blocked": False, "country": "PT"})
+    monkeypatch.setattr(pm, "make_client", lambda cfg: FakeClient())
+    monkeypatch.setattr(bot_mod.Bot, "cash", lambda self: 9.73)
+    monkeypatch.setattr(pm, "wallet_positions", lambda w: [
+        {"token_id": "N1", "condition_id": "isr", "size": 100.0, "value": 10.5, "price": 0.105,
+         "outcome": "No", "slug": "isr", "redeemable": False}])
+    cfg = live_cfg(tmp_path)
+    cfg.bankroll_all, cfg.bankroll, cfg.max_markets, cfg.auto_markets = True, 0.0, 4, False
+    b = bot_mod.Bot(cfg)
+    assert b.cfg.bankroll == 20.23                       # cash + the 100 NO, not just the cash
+    info = pm.MarketInfo("isr", "isr", "q", "Y1", "N1", 0.001, 5, 50, 4.5, 10, True, None)
+    monkeypatch.setattr(pm, "market_info", lambda cid: info)
+    monkeypatch.setattr(bot_mod.Bot, "positions", lambda self: {"N1": 100.0})
+    monkeypatch.setattr(bot_mod.Bot, "active_ids", lambda self: [])
+    monkeypatch.setattr(bot_mod.Bot, "open_orders", lambda self, cid: [])
+    b.refresh_infos()
+    assert "isr" in b.infos and "isr" in b.exiting       # loaded, sell-only
+
+
+class KillClient(FakeClient):
+    def __init__(self):
+        super().__init__()
+        self.sold = []
+
+    def create_market_order(self, args):
+        self.sold.append((args.token_id, args.position_id, args.amount, args.side))
+        return "order"
+
+    def post_order(self, order, kind, post_only=False):
+        return {"success": True, "status": "matched", "orderID": "k"}
+
+
+def test_kill_switch_cancels_and_sells_everything(tmp_path, monkeypatch):
+    monkeypatch.setattr(pm, "geoblock", lambda: {"blocked": False, "country": "PT"})
+    client = KillClient()
+    monkeypatch.setattr(pm, "make_client", lambda cfg: client)
+    monkeypatch.setattr(bot_mod.Bot, "cash", lambda self: 0.0)      # all in positions: still allowed
+    monkeypatch.setattr(pm, "wallet_positions", lambda w: [
+        {"token_id": "N1", "condition_id": "isr", "size": 100.0, "value": 10, "price": 0.1,
+         "outcome": "No", "slug": "isr", "redeemable": False},
+        {"token_id": "Y2", "condition_id": "apd", "size": 20.004, "value": 3.7, "price": 0.185,
+         "outcome": "Yes", "slug": "apd", "redeemable": False},
+        {"token_id": "Z", "condition_id": "old", "size": 5, "value": 5, "price": 1,
+         "outcome": "Yes", "slug": "old", "redeemable": True}])
+    monkeypatch.setattr(pm, "market_info", lambda cid: types.SimpleNamespace(
+        protocol="v2" if cid == "apd" else "v1"))
+    cfg = live_cfg(tmp_path)
+    cfg.kill = True
+    res = bot_mod.Bot(cfg).kill_switch()
+    assert client.cancelled == 1 and res == {"sold": 2, "failed": 0}
+    assert client.sold == [("N1", None, 100.0, "SELL"), (None, "Y2", 20.0, "SELL")]

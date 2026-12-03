@@ -121,6 +121,30 @@ def positions_detail(wallet: str) -> tuple[dict[str, float], dict[str, float]]:
         cursor = pg.get("next_cursor")
 
 
+def wallet_positions(wallet: str) -> list[dict]:
+    """Every open position of the wallet: {token_id, condition_id, size, value, price, outcome,
+    slug, redeemable}, from Polymarket's data API (it can lag a fill by a minute or so)."""
+    rows, cursor = [], None
+    while True:
+        p = {"user": wallet, "limit": 500}
+        if cursor:
+            p["cursor"] = cursor
+        d = _get(f"{DATA}/v2/positions", p)
+        for x in d.get("data", []):
+            size = float(x.get("current_size") or 0)
+            if size <= 0:
+                continue
+            rows.append({"token_id": x["token_id"], "condition_id": x.get("condition_id", ""),
+                         "size": size, "value": float(x.get("current_value") or 0),
+                         "price": float(x.get("current_price") or 0),
+                         "outcome": x.get("outcome", ""), "slug": x.get("slug", ""),
+                         "redeemable": bool(x.get("redeemable"))})
+        pg = d.get("pagination") or {}
+        if not pg.get("has_more"):
+            return rows
+        cursor = pg.get("next_cursor")
+
+
 def rewards_markets(pages: int = 4) -> list[dict]:
     """Rewarded markets, highest daily rate first."""
     out, cur = [], None

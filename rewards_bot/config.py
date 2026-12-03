@@ -51,6 +51,7 @@ class Config:
 
     bankroll: float = 100.0         # total $ this bot may use
     bankroll_all: bool = False      # BANKROLL=all: live, use the whole account balance (sized at start)
+    kill: bool = False              # the panel's Kill switch: sell everything, then exit
     stop_loss: str = ""             # with BANKROLL=all: "10%" of the balance or a dollar amount
     reserve: float = 15.0           # $ never committed to orders
     max_loss: float = 10.0          # stop everything when equity falls this far below the start
