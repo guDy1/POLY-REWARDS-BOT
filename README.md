@@ -74,6 +74,14 @@ Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's 
 - **Reset session…**, **Open folder** and **Open log** sit in the top bar next to Update… and act on the open tab.
 - **Reset session…** (when stopped) moves `state/` to `state_archive/<date>/` so the next run starts from zero, e.g. after the
   stop-loss fired or when the bankroll changed. Archived sessions still count in the Results tab.
+- **Trade history** tab (after Scanner): every buy matched with what closed it, first in first out: a sale (the bot's
+  resting sell, the hedge, the kill switch, a position stop, or outside the bot: by hand or while it was off), a
+  Yes+No merge, or the market resolving, with the hold time and P&L, plus what is still held. Live reads Polymarket's
+  own record of the wallet (its public address is saved in `live\wallet.json` when the live bot starts; no keys),
+  so it is right even for trades made outside the bot; paper uses the paper fills. It reloads every minute, also
+  while the bot is stopped. The **Fills** tab's **Now** column says what became of each buy, and when the bot is
+  stopped the Open positions card shows what the wallet holds now.
+- Market names open their Polymarket page on a click; right-click (or Ctrl+C on selected rows) copies the link.
 - The **Markets** tab shows each market's **Order cost** (shares x price of our open orders) and **Min order**: the
   fewest shares that earn rewards there and what they cost on the cheaper side.
 - The **Scanner** tab shows each candidate's **Min cost**, and in orange the best pools it left out because their

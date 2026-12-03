@@ -192,6 +192,10 @@ class Bot:
                            positions=round(held, 2), reserve=self.cfg.reserve,
                            max_market_usd=self.cfg.max_market_usd, max_loss=self.cfg.max_loss,
                            note="whole account balance")
+        try:          # the wallet's public address, for the panel's Trade history (no keys)
+            (self.cfg.state_dir.parent / "wallet.json").write_text(json.dumps({"address": self.cfg.funder}))
+        except OSError:
+            pass
         self.log.event("live_ready", cash=round(cash, 2), bankroll=self.cfg.bankroll,
                        signature_type=self.cfg.signature_type, funder=short)
 
@@ -1220,7 +1224,7 @@ class Bot:
 
 
 def _bot_version() -> str:
-    """The exe's version ("1.28") when packaged, "" from source."""
+    """The exe's version ("1.29") when packaged, "" from source."""
     try:
         import updater
         return updater.running_version()
