@@ -572,6 +572,7 @@ def test_hedge_sells_at_market_after_the_wait(tmp_path, monkeypatch):
     b.held_since["N1"] -= 2                         # 3 min passed, still held: sell at market
     b.check_hedges(pos, book)
     assert client.sold == [("N1", None, 20.0, "SELL")] and pos["N1"] == 0.0
+    assert b.pos_stop_until["isr"] > time.time() + 1700    # no buys there for 30 min
     b.check_hedges({}, book)                        # gone: forgotten
     assert "N1" not in b.held_since
 

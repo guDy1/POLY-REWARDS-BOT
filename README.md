@@ -235,7 +235,8 @@ them off). They only read; orders still go through the REST API.
   (0.06 for the SpaceX hedge on Dec 3, not the 0.075 mid), and a buy that shows up before Polymarket's average price
   does is logged at our order's price.
 - *Hedge:* when the hedge time comes the bot runs a cycle at once, reads the book and sells at market (live: a
-  fill-and-kill sell into the bids).
+  fill-and-kill sell into the bids). Like a position stop, the market then gets no new buys for 30 minutes (on Dec 3
+  the bot bid again in the SpaceX market seconds after hedging out of it).
 - If a feed drops it reconnects by itself ("Live feed" in the Event log) and the 2 s REST check covers the gap.
 
 **Back off** (default off): quote this many ticks behind the best bid and ask (`BACK_TICKS`), never outside the

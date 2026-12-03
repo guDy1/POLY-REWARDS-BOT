@@ -972,7 +972,8 @@ def describe(rec):
     elif ev == "hedge":
         details = (f"{rec.get('token')} {rec.get('size')} bought at {rec.get('entry')} not sold at "
                    f"entry + 1c within {rec.get('held_min')} min: selling at the bid {rec.get('bid')} "
-                   f"({money(rec.get('result'), True) if rec.get('result') is not None else '?'})")
+                   f"({money(rec.get('result'), True) if rec.get('result') is not None else '?'}), "
+                   f"no buys here for 30 min")
     elif ev in ("kill_sell", "position_stop_sell", "hedge_sell"):
         if rec.get("ok"):
             avg = rec.get("avg_price")

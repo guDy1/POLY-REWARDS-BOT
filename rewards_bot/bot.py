@@ -88,7 +88,7 @@ class Bot:
         self.exiting: set[str] = set()
         self.budgets: dict[str, float] = {}       # market -> its share of the money (by est. $/day per $, max 40% each)
         self.excluded: dict[str, float] = {}      # picks the bot can't quote -> left out of scans until
-        self.pos_stop_until: dict[str, float] = {}    # market -> no buying there until (after a position stop)
+        self.pos_stop_until: dict[str, float] = {}    # market -> no buying there until (after a position stop or hedge)
         self.pos_stop_fired: dict[str, float] = {}    # token -> when its position stop last sold
         self.held_since: dict[str, float] = {}        # token -> when the bot first saw shares held
         self.fill_time: dict[str, float] = {}         # token -> when the live feed saw our last buy fill
@@ -779,12 +779,16 @@ class Bot:
                     continue
                 entry = self.entry.get(token)
                 self.pos_stop_fired[token] = now
+                # like a position stop: no new buys in this market for 30 min (on Dec 3 the bot
+                # bid again in the SpaceX market seconds after hedging out of it)
+                self.pos_stop_until[cid] = now + self.POS_STOP_PAUSE_S
                 self.cancel_market(info, "hedge after fill")
                 self.log.event("hedge", market=info.slug, token=name, size=round(size, 4),
                                entry=round(entry, 4) if entry else None, bid=round(bid, 4),
                                held_min=round((now - since) / 60, 1),
                                result=round((bid - entry) * size, 2) if entry else None,
-                               note="not sold at entry + 1c in time: selling at market")
+                               note="not sold at entry + 1c in time: selling at market; "
+                                    "no buys here for 30 min")
                 if self.client is not None:
                     row = {"token_id": token, "condition_id": cid, "slug": info.slug, "outcome": name,
                            "size": size, "price": bid}
