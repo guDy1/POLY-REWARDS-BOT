@@ -1,5 +1,6 @@
 """Live mode must refuse to trade where Polymarket's own location check says no."""
 import json
+import time
 import types
 
 import pytest
@@ -300,3 +301,53 @@ def test_held_shares_use_up_the_market_budget():
     s = QuoteSettings(max_market_usd=6.0 - 3.8)
     q = desired_quotes(book, RewardParams(20, 3.5, 5), 0.01, 20, 0, s, 5, yes_entry=0.19)
     assert [(x.side, x.token, x.price, x.size) for x in q] == [("SELL", "YES", 0.2, 20)]   # no new bid
+
+
+class FillingClient(FakeClient):
+    """Every bid we post is matched at once; the position feed shows it only later."""
+    def __init__(self):
+        super().__init__()
+        self.n = 0
+
+    def create_order(self, args):
+        return types.SimpleNamespace(signature="0x00")
+
+    def post_order(self, order, kind, post_only=False):
+        self.n += 1
+        return {"success": True, "orderID": f"o{self.n}"}
+
+
+def test_a_matched_buy_is_not_bought_again_while_the_feed_lags(tmp_path, monkeypatch):
+    monkeypatch.setattr(pm, "geoblock", lambda: {"blocked": False, "country": "PT"})
+    client = FillingClient()
+    monkeypatch.setattr(pm, "make_client", lambda cfg: client)
+    monkeypatch.setattr(bot_mod.Bot, "cash", lambda self: 25.0)
+    b = bot_mod.Bot(live_cfg(tmp_path))
+    info = types.SimpleNamespace(yes_token="Y", no_token="N", condition_id="c", slug="isr", protocol="v1")
+    q = types.SimpleNamespace(token="NO", side="BUY", price=0.103, size=50)
+    oid = b.post(info, q)
+    b.my_orders[oid] = {"cid": "c", "side": "BUY", "until": time.time() + 360}
+    # next cycle: the order is gone from the book (matched), the feed still shows 0 shares
+    assert b.check_buy_fills("c", [], {}, info) is True
+    assert b.check_buy_fills("c", [], {}, info) is True           # still waiting
+    # the shares show up: buys are decided by the budget again (held shares count there)
+    assert b.check_buy_fills("c", [], {"N": 50.0}, info) is False
+    assert "buy_filled_wait" in (tmp_path / "events.jsonl").read_text()
+
+
+def test_our_own_cancel_is_not_a_fill(tmp_path, monkeypatch):
+    monkeypatch.setattr(pm, "geoblock", lambda: {"blocked": False, "country": "PT"})
+    client = FillingClient()
+    client.cancel_orders = lambda ids: {"canceled": ids, "not_canceled": {}}
+    monkeypatch.setattr(pm, "make_client", lambda cfg: client)
+    monkeypatch.setattr(bot_mod.Bot, "cash", lambda self: 25.0)
+    b = bot_mod.Bot(live_cfg(tmp_path))
+    info = types.SimpleNamespace(yes_token="Y", no_token="N", condition_id="c", slug="isr")
+    b.my_orders["o1"] = {"cid": "c", "side": "BUY", "until": time.time() + 360}
+    b.cancel(["o1"])
+    assert b.check_buy_fills("c", [], {}, info) is False
+    # a cancel Polymarket refused because the order was already matched does count
+    client.cancel_orders = lambda ids: {"canceled": [], "not_canceled": {"o2": "matched"}}
+    b.my_orders["o2"] = {"cid": "c", "side": "BUY", "until": time.time() + 360}
+    b.cancel(["o2"])
+    assert b.check_buy_fills("c", [], {}, info) is True

@@ -944,6 +944,10 @@ class Panel:
             if mode == "stale":
                 parts.append(f"no update for {human_duration(time.time() - st['updated'])}"
                              " (was the PC asleep?)")
+            mine = getattr(self.app, "version", "")
+            if mine and st.get("version", "") != mine:
+                parts.insert(0, f"⚠ this bot still runs v{st.get('version') or 'older'} (panel is "
+                                f"v{mine}): press Stop, then Start, to use the new version")
             detail = "   ·   ".join(parts)
         elif mode == "starting":
             detail = "Fetching the reward markets from Polymarket..."
@@ -1536,6 +1540,7 @@ class App:
                 ver = updater.running_version()
             except Exception:
                 pass
+        self.version = ver
         root.title("Polymarket Rewards Bot - Control Panel" + (f"  v{ver}" if ver else ""))
         root.geometry("1200x800")
         root.minsize(900, 600)
