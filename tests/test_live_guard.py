@@ -263,3 +263,40 @@ def test_open_orders_are_described_from_the_clob():
     assert bot_mod.describe_order(o, {"YES": "21", "NO": "22"}) == "BUY YES 15@0.15"
     assert bot_mod.describe_order({"side": "SELL", "outcome": "No", "original_size": "10", "price": "0.9"},
                                   {"YES": "1", "NO": "2"}) == "SELL NO 10@0.9"
+
+
+def test_fast_check_slice_follows_the_interval(tmp_path):
+    cfg = config_mod.Config(dry_run=True, paper=True, state_dir=tmp_path)
+    b = bot_mod.Bot.__new__(bot_mod.Bot)
+    b.cfg = cfg
+    for f, want in ((2.0, 0.4), (0.5, 0.1), (0.0, 0.5), (0.1, 0.05), (10, 0.5)):
+        cfg.fast_check_s = f
+        assert b.sleep_slice() == pytest.approx(want)
+
+
+def test_live_fills_are_logged_from_position_changes(tmp_path, monkeypatch):
+    monkeypatch.setattr(pm, "geoblock", lambda: {"blocked": False, "country": "PT"})
+    monkeypatch.setattr(pm, "make_client", lambda cfg: FakeClient())
+    monkeypatch.setattr(bot_mod.Bot, "cash", lambda self: 25.0)
+    b = bot_mod.Bot(live_cfg(tmp_path))
+    b.infos = {"c": types.SimpleNamespace(yes_token="Y", no_token="N", slug="applied")}
+    b.entry = {}
+    b.note_live_fills({}, {"c": 0.2})                       # first look: baseline, no fill
+    b.entry = {"Y": 0.19}
+    b.note_live_fills({"Y": 20.0}, {"c": 0.185})            # bid filled
+    b.note_live_fills({"Y": 20.0}, {"c": 0.185})            # nothing new
+    b.note_live_fills({"Y": 0.0}, {"c": 0.21})              # sold
+    fills = [json.loads(x) for x in (tmp_path / "events.jsonl").read_text().splitlines()
+             if '"fill"' in x]
+    assert [(f["side"], f["size"], f["price"], f["held"]) for f in fills] == [
+        ("BUY", 20.0, 0.19, 20.0), ("SELL", 20.0, 0.21, 0.0)]
+
+
+def test_held_shares_use_up_the_market_budget():
+    from rewards_bot.strategy import Book, QuoteSettings, RewardParams, desired_quotes
+    assert bot_mod.held_value(20, 0, 0.19, None, 0.185) == pytest.approx(3.8)
+    assert bot_mod.held_value(0, 10, None, None, 0.3) == pytest.approx(7.0)
+    book = Book(bids=[(0.18, 500)], asks=[(0.19, 500)])
+    s = QuoteSettings(max_market_usd=6.0 - 3.8)
+    q = desired_quotes(book, RewardParams(20, 3.5, 5), 0.01, 20, 0, s, 5, yes_entry=0.19)
+    assert [(x.side, x.token, x.price, x.size) for x in q] == [("SELL", "YES", 0.2, 20)]   # no new bid

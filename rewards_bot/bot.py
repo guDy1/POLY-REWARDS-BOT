@@ -100,6 +100,8 @@ class Bot:
         self.last_region = 0.0
         self.region_ok = True
         self.refused = False
+        self.held = None              # live: shares per token at the last cycle (fill detection)
+        self.held_entry = {}
         self.sig_checked = False      # deposit wallet: signature format checked on Polygon
         self.sig_rejects = 0          # orders Polymarket rejected for their signature, in a row
         if not cfg.dry_run:
@@ -438,6 +440,45 @@ class Bot:
             val += pos.get(info.yes_token, 0) * mid + pos.get(info.no_token, 0) * (1 - mid)
         return val
 
+    def note_live_fills(self, pos: dict[str, float], mids: dict[str, float]):
+        """Live: log a "fill" whenever the shares held in one of our markets change, so the panel's
+        Fills tab and the event log show real fills (paper mode logs its own). Buys are priced
+        from the change in Polymarket's average price; sells, which do not move it, at the mid."""
+        tokens = {}
+        for cid, info in self.infos.items():
+            tokens[info.yes_token] = (info, "YES", cid)
+            tokens[info.no_token] = (info, "NO", cid)
+        prev, prev_entry = self.held, self.held_entry
+        self.held = {t: pos.get(t, 0.0) for t in tokens}
+        self.held_entry = {t: self.entry.get(t) for t in tokens}
+        if prev is None:                       # first look: what we hold now is the starting point
+            return
+        for t, (info, outcome, cid) in tokens.items():
+            if t not in prev:                  # a market that just joined: nothing to compare yet
+                continue
+            new, old = self.held[t], prev[t]
+            delta = new - old
+            if abs(delta) < 0.01:
+                continue
+            price = None
+            if delta > 0:
+                a_new, a_old = self.held_entry.get(t), prev_entry.get(t) or 0.0
+                if a_new:
+                    price = (a_new * new - a_old * old) / delta
+            elif cid in mids:
+                mid = mids[cid]
+                price = mid if outcome == "YES" else 1 - mid
+            self.log.event("fill", market=info.slug, token=outcome, side="BUY" if delta > 0 else "SELL",
+                           size=round(abs(delta), 4),
+                           price=round(price, 4) if price is not None and 0 < price < 1 else None,
+                           held=round(new, 4))
+
+    def sleep_slice(self) -> float:
+        """How long to sleep between looks at the clock: short enough that a 0.5 s fast check
+        really runs every ~0.5 s, and never longer than 0.5 s so Stop / Pause act quickly."""
+        f = self.cfg.fast_check_s
+        return 0.5 if f <= 0 else min(0.5, max(0.05, f / 5))
+
     def fast_check(self):
         """Between cycles: read the books of the markets we have buy quotes in (one batched request) and
         pull a market's quotes as soon as its mid jumps by more than JUMP_THRESHOLD, instead of waiting up
@@ -496,6 +537,9 @@ class Bot:
             except Exception as e:
                 self.log.event("book_error", market=info.slug, error=str(e))
 
+        if self.paper is None and self.client is not None:
+            self.note_live_fills(pos, mids)
+
         # Stop-loss on marked equity (rewards are tracked separately and not counted here).
         eq = self.equity(cash, pos, mids)
         if not self.cfg.dry_run or self.paper is not None:
@@ -545,7 +589,11 @@ class Bot:
 
             params = RewardParams(info.min_size, info.max_spread, info.daily_rate)
             yes_pos, no_pos = pos.get(info.yes_token, 0.0), pos.get(info.no_token, 0.0)
-            self.settings.max_market_usd = max(0.0, min(self.cfg.max_market_usd, available))
+            # Shares already held use up this market's budget: after a fill the bot sells them off
+            # but doesn't buy more there, so a market never holds more than MAX_MARKET_USD.
+            held_cost = held_value(yes_pos, no_pos, self.entry.get(info.yes_token),
+                                   self.entry.get(info.no_token), book.mid)
+            self.settings.max_market_usd = max(0.0, min(self.cfg.max_market_usd - held_cost, available))
             wanted = desired_quotes(book, params, info.tick, yes_pos, no_pos, self.settings, info.min_order,
                                     yes_entry=self.entry.get(info.yes_token), no_entry=self.entry.get(info.no_token))
             if cid in self.exiting:
@@ -671,7 +719,7 @@ class Bot:
                             self.fast_check()
                         except Exception as e:
                             self.log.event("fast_check_error", error=repr(e))
-                    time.sleep(min(0.5, max(0.0, end - time.time())))
+                    time.sleep(min(self.sleep_slice(), max(0.0, end - time.time())))
         finally:
             if self.refused:
                 self.write_status("crashed", error=self.last_error)
@@ -686,6 +734,12 @@ class Bot:
                 self.log.event("shutdown", note="cancelled all open orders")
             if self.paper is not None:
                 self.paper.save()
+
+
+def held_value(yes_pos: float, no_pos: float, yes_entry, no_entry, mid: float) -> float:
+    """What the shares held in one market cost (average buy price; the mid if unknown)."""
+    return (yes_pos * (yes_entry if yes_entry else mid)
+            + no_pos * (no_entry if no_entry else 1 - mid))
 
 
 def describe_order(o: dict, tokens: dict) -> str:

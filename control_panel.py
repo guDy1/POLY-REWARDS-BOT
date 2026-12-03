@@ -183,27 +183,34 @@ class BotProfile:
 
 MAIN_KEY = "100"
 PAPER_MODES = ["Paper trading (no money)", "Dry run (log only)"]
+# The settings both tabs share, so a paper run with the same Bankroll / Stop-loss as the live one
+# is a like-for-like comparison. The Bankroll / Stop-loss boxes set the money-related ones.
+SHARED = {"BANKROLL": "25", "RESERVE": "1", "MAX_MARKETS": "4", "MAX_MARKET_USD": "6",
+          "MAX_LOSS": "2.5",
+          # look for price jumps every 0.5 s instead of 2 s (one batched book read per look)
+          "FAST_CHECK_S": "0.5"}
 PROFILES = [
+    # Live first: it is the one that matters. The only tab with live trading, and it only
+    # trades live: two live bots on one wallet would cancel each other's orders.
+    BotProfile("live", "Live", os.path.join(BASE_DIR, "live"), settings=dict(SHARED),
+               modes=["Live (REAL MONEY)"], sizable=True),
+    # The same bot on paper, with its own typed bankroll, to compare with the live run.
+    BotProfile("paper", "Paper", os.path.join(BASE_DIR, "paper"), settings=dict(SHARED),
+               modes=["Paper trading (no money)"], sizable=True),
+]
+# Tabs before v1.17. No longer shown, but a bot still running from one of them is found and can
+# be stopped (see App.check_old_bots), and their files stay where they are.
+OLD_PROFILES = [
     BotProfile(MAIN_KEY, "$100 bot", BASE_DIR, modes=PAPER_MODES),
-    # Same software, a bigger paper test. Its folder is the paper-500 folder used before v1.4,
-    # so a run started there shows up here.
     BotProfile("500", "$500 bot", os.path.join(BASE_DIR, "paper-500"),
                settings={"BANKROLL": "500", "RESERVE": "50", "MAX_MARKETS": "20",
                          "MAX_MARKET_USD": "50", "MAX_LOSS": "50"},
                modes=PAPER_MODES),
-    # The only tab with live trading, and it only trades live (paper tests run in the other
-    # tabs): two live bots on one wallet would cancel each other's orders. Small caps for a first real test; the stop-loss is 10% like the others.
-    # The amount is picked in the tab (Bankroll box) and spread over 4 markets to keep the
-    # variance down; reserve, per-market cap and stop-loss scale with it (config.live_sizing).
-    BotProfile("live", "Live", os.path.join(BASE_DIR, "live"),
-               settings={"BANKROLL": "25", "RESERVE": "1", "MAX_MARKETS": "4",
-                         "MAX_MARKET_USD": "6", "MAX_LOSS": "2.5"},
-               modes=["Live (REAL MONEY)"], sizable=True),
 ]
 
 
 def profile_by_key(key):
-    return next((p for p in PROFILES if p.key == key), PROFILES[0])
+    return next((p for p in PROFILES + OLD_PROFILES if p.key == key), OLD_PROFILES[0])
 
 
 def bot_key(args):
@@ -503,7 +510,8 @@ class EventFeed:
         self.last_epoch = max(self.last_epoch, ep)
         slug = rec.get("market")
         m = self.markets.setdefault(slug, {"quote": None, "status": None, "seen": 0.0}) if slug \
-            and ev in ("quote", "skip", "pulled", "paper_fill", "paper_merge", "dropped", "exit_only") \
+            and ev in ("quote", "skip", "pulled", "paper_fill", "fill", "paper_merge", "dropped",
+                       "exit_only") \
             else None
         if m is not None:
             m["seen"] = max(m["seen"], ep)
@@ -518,7 +526,7 @@ class EventFeed:
             m["status"] = ("dropped", "", ep)
         elif ev == "exit_only":
             m["exiting"] = True
-        elif ev == "paper_fill":
+        elif ev in ("paper_fill", "fill"):
             self.fills.append(rec)
         elif ev == "rewards":
             self.paid[rec.get("date", "?")] = paid_total(rec.get("data"))
@@ -618,11 +626,14 @@ def describe(rec):
     if ev == "quote":
         details = ", ".join(rec.get("quotes") or []) or "no quotes"
         details += f"   (mid {rec.get('mid')}, est. ${rec.get('est_reward_day', 0)}/day)"
-    elif ev == "paper_fill":
-        details = (f"{rec.get('side')} {rec.get('size')} {rec.get('token')} @ {rec.get('price')}")
+    elif ev in ("paper_fill", "fill"):
+        details = (f"{rec.get('side')} {rec.get('size')} {rec.get('token')} @ "
+                   f"{rec.get('price') if rec.get('price') is not None else '?'}")
+        if ev == "fill" and rec.get("held") is not None:
+            details += f"   (now holding {rec['held']:g})"
     else:
         details = ", ".join(f"{k}={v}" for k, v in rec.items() if k not in skip)
-    names = {"skip": "Skipped", "pulled": "Orders pulled", "paper_fill": "Fill (paper)",
+    names = {"skip": "Skipped", "pulled": "Orders pulled", "paper_fill": "Fill (paper)", "fill": "Fill",
              "paper_merge": "Merged Yes+No", "STOP_LOSS": "STOP-LOSS", "baseline": "Baseline set",
              "step_error": "Error", "book_error": "Book error", "info_error": "Info error",
              "paused": "Paused", "resumed": "Resumed", "stop_requested": "Stop requested",
@@ -701,7 +712,9 @@ class Panel:
             self.bank_var = tk.StringVar(value=saved["bankroll"])
             self.stop_var = tk.StringVar(value=saved["stop_loss"])
             for i, (label, var, values, hint) in enumerate([
-                    ("Bankroll:", self.bank_var, [WHOLE_BALANCE, "$25", "$50", "$100", "$200"],
+                    ("Bankroll:", self.bank_var,
+                     ([WHOLE_BALANCE] if "Live (REAL MONEY)" in profile.modes else [])
+                     + ["$25", "$50", "$100", "$200"],
                      "or type an amount"),
                     ("Stop-loss:", self.stop_var, ["10%", "5%", "15%", "20%", "$2", "$5"],
                      "type % or $")]):
@@ -1213,7 +1226,7 @@ class Panel:
         if ev in QUIET_EVENTS and not self.show_quotes.get():
             return
         tag = "bad" if ev in ("STOP_LOSS", "step_error", "post_failed", "book_error",
-                              "info_error") else "good" if ev in ("paper_fill", "start",
+                              "info_error") else "good" if ev in ("paper_fill", "fill", "start",
                                                                   "resumed") \
             else "quiet" if ev in QUIET_EVENTS else ""
         self.ev_tree.insert("", 0, values=describe(rec), tags=(tag,))
@@ -1433,7 +1446,8 @@ class Panel:
 
     def load_choice(self):
         d = read_json(self.choice_path())
-        return {"bankroll": str(d.get("bankroll") or WHOLE_BALANCE),
+        default = WHOLE_BALANCE if "Live (REAL MONEY)" in self.p.modes else "25"
+        return {"bankroll": str(d.get("bankroll") or default),
                 "stop_loss": str(d.get("stop_loss") or DEFAULT_STOP)}
 
     def save_choice(self):
@@ -1458,6 +1472,8 @@ class Panel:
             amount = self.parse_choice()
         except ValueError:
             return "Bankroll: type an amount in dollars, e.g. 25, or pick Whole balance."
+        if short is None:
+            short = MODES[self.mode_var.get()][2]
         if amount is None and short in ("paper", "dry"):
             return ("Bankroll: Whole balance needs the real account, so it only works in Live "
                     "mode. Type an amount (e.g. 25) for paper or dry runs.")
@@ -1538,6 +1554,16 @@ class App:
         self.update_btn = ttk.Button(bar, text="Update…", command=self.run_update)
         self.update_btn.pack(side="right")
 
+        # Shown only while a bot from a tab that no longer exists ($100 / $500, before v1.17)
+        # is still running, so it can be stopped from here.
+        self.old_bar = ttk.Frame(root, padding=(16, 6, 16, 0))
+        self.old_lbl = ttk.Label(self.old_bar, text="", foreground="#b45309")
+        self.old_lbl.pack(side="left")
+        ttk.Button(self.old_bar, text="Stop them", command=self.stop_old_bots).pack(side="left",
+                                                                                   padx=(10, 0))
+        self.old_running = []
+        self.root.after(2000, self.check_old_bots)
+
         self.tabs = ttk.Notebook(root, style="Bot.TNotebook", padding=(8, 6, 8, 0))
         self.tabs.pack(fill="both", expand=True)
         self.panels = []
@@ -1545,6 +1571,41 @@ class App:
             frame = ttk.Frame(self.tabs)
             self.tabs.add(frame, text=f"  {prof.title}  ")
             self.panels.append(Panel(self, frame, prof))
+
+    def check_old_bots(self, again=True):
+        """Look (in the background, every minute) for bots of the old $100 / $500 tabs."""
+        def work():
+            found = []
+            try:
+                for _, args in find_bot_processes():
+                    key = bot_key(args)
+                    if in_this_folder(args) and any(p.key == key for p in OLD_PROFILES):
+                        found.append(profile_by_key(key))
+            except Exception:
+                pass
+            self.root.after(0, lambda: self._show_old_bots(found))
+        threading.Thread(target=work, daemon=True).start()
+        if again:
+            self.root.after(60000, self.check_old_bots)
+
+    def _show_old_bots(self, found):
+        self.old_running = found
+        if found:
+            names = " and ".join(p.title for p in found)
+            self.old_lbl.config(text=f"The old {names} (tabs removed in v1.17) is still running "
+                                     "in the background. Its files stay where they are.")
+            if not self.old_bar.winfo_ismapped():
+                self.old_bar.pack(fill="x", before=self.tabs)
+        elif self.old_bar.winfo_ismapped():
+            self.old_bar.pack_forget()
+
+    def stop_old_bots(self):
+        """Ask the old bots to stop the same way their tab's Stop button did."""
+        for p in self.old_running:
+            touch(p.stop_file)
+            remove(p.pause_file)
+        self.old_lbl.config(text="Asked the old bots to stop; this note goes away once they have.")
+        self.root.after(15000, lambda: self.check_old_bots(again=False))
 
     def show_tab_state(self, panel, mode):
         dot = self.DOTS.get(mode, "")
