@@ -113,11 +113,11 @@ def test_scan_lists_good_pools_whose_minimum_does_not_fit(monkeypatch):
     assert out["picks"] == [] and out["per_market"] == 6
 
 
-def test_min_order_text():
+def test_day_roi_text():
     import pytest
     cp = pytest.importorskip("control_panel")
-    assert cp.min_order_text(20, 0.24) == "20 sh · $4.80"
-    assert cp.min_order_text(None, 0.5) == "-"
+    assert cp.day_roi_text(1.2, 2.4) == "50%"
+    assert cp.day_roi_text(None, 2.4) == "-" and cp.day_roi_text(1.0, 0) == "-"
 
 
 def test_scan_rechecks_the_pool_on_the_market_page_and_skips_excluded(monkeypatch):

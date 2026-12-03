@@ -64,6 +64,8 @@ MODE_NAMES = {"dry": "DRY RUN", "live": "LIVE"}
 WHOLE_BALANCE = "Whole balance"
 
 
+HIST_EVERY_S = 15           # Trade history and the lifetime cards reload this often
+TRADE_EVENTS = ("fill", "fill_seen", "hedge_sell", "kill_sell", "position_stop_sell", "rewards")
 DEFAULT_STOP = "10%"
 DEFAULT_MARKETS = "4"
 DEFAULT_HEDGE = "3 min"
@@ -587,13 +589,15 @@ class EventFeed:
             self.stop_loss = rec
 
 
-def min_order_text(min_size, mid):
-    """The smallest order that earns rewards in a market: shares, and dollars on the cheaper side."""
-    if not isinstance(min_size, (int, float)) or min_size <= 0:
+def pool_text(v):
+    return f"${v:,.0f}" if isinstance(v, (int, float)) else "-"
+
+
+def day_roi_text(est_day, cost):
+    """1-day ROI of a market's orders: estimated rewards a day / what the orders cost."""
+    if not isinstance(est_day, (int, float)) or not isinstance(cost, (int, float)) or cost <= 0:
         return "-"
-    if isinstance(mid, (int, float)) and 0 < mid < 1:
-        return f"{min_size:g} sh · {money(min_size * min(mid, 1 - mid))}"
-    return f"{min_size:g} sh"
+    return f"{est_day / cost:.0%}"
 
 
 def open_pnl(q, buys=None):
@@ -675,6 +679,9 @@ def paid_total(data):
     return total
 
 
+SESSION_KEYS = ('"event": "start"', '"event": "fill"', '"event": "rewards"', '"event": "bankroll_set"')
+
+
 def session_summary(state_dir):
     """One session (a state folder, current or archived): run time, P&L, rewards, fills.
     None if the bot never ran there."""
@@ -697,6 +704,8 @@ def session_summary(state_dir):
     try:
         with open(os.path.join(state_dir, "events.jsonl"), encoding="utf-8", errors="replace") as f:
             for line in f:
+                if not any(k in line for k in SESSION_KEYS):
+                    continue
                 try:
                     r = json.loads(line)
                 except ValueError:
@@ -738,16 +747,20 @@ def session_summary(state_dir):
             "start_equity": start_eq, "end_equity": rows[-1][2], "pnl": pnl, "rewards": rewards,
             "start_cash": rows[0][1], "end_cash": rows[-1][1],
             "rewards_kind": "paid" if paid else "-",
-            "total": total, "fills": fills, "buys": buys,
+            "total": total, "fills": fills, "buys": buys, "paid_days": paid,
             "roi": total / start_eq if start_eq > 0 else None,
             "per_h": total / (secs / 3600) if secs >= 180 else None}
 
 
-HISTORY_EVENTS = ("hedge_sell", "kill_sell", "position_stop_sell", "fill")
+HISTORY_EVENTS = ("hedge_sell", "kill_sell", "position_stop_sell", "fill", "quote", "rewards")
+
+
+_EVENT_CACHE = {}          # events file -> (bytes read, records): each reload reads only what is new
 
 
 def history_events(profile):
-    """The events that say how a position was closed, from every session (archived and current)."""
+    """The events the history and the lifetime cards use (how positions closed, quotes for the
+    reward estimates, rewards paid), from every session (archived and current)."""
     files = []
     if os.path.isdir(profile.archive):
         files = [os.path.join(profile.archive, d, "events.jsonl") for d in sorted(os.listdir(profile.archive))]
@@ -755,18 +768,36 @@ def history_events(profile):
     out = []
     for path in files:
         try:
-            with open(path, encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if not any(f'"event": "{k}"' in line for k in HISTORY_EVENTS):
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except ValueError:
-                        continue
-                    rec["_epoch"] = to_epoch(rec.get("ts"))
-                    out.append(rec)
+            size = os.path.getsize(path)
         except OSError:
             continue
+        done, recs = _EVENT_CACHE.get(path, (0, []))
+        if size < done:                       # a new session in the same folder: start over
+            done, recs = 0, []
+        if size > done:
+            recs = list(recs)
+            try:
+                with open(path, "rb") as f:
+                    f.seek(done)
+                    chunk = f.read(size - done)
+            except OSError:
+                chunk = b""
+            end = chunk.rfind(b"\n") + 1          # leave a half-written last line for next time
+            for raw in chunk[:end].decode("utf-8", errors="replace").splitlines():
+                if not any(f'"event": "{k}"' in raw for k in HISTORY_EVENTS):
+                    continue
+                try:
+                    rec = json.loads(raw)
+                except ValueError:
+                    continue
+                if rec.get("event") == "quote":    # only what the reward estimate needs
+                    rec = {"event": "quote", "market": rec.get("market"), "ts": rec.get("ts"),
+                           "est_reward_day": rec.get("est_reward_day")}
+                rec["_epoch"] = to_epoch(rec.get("ts"))
+                recs.append(rec)
+            done += end
+            _EVENT_CACHE[path] = (done, recs)
+        out.extend(recs)
     return out
 
 
@@ -776,18 +807,38 @@ def wallet_address(profile):
     return addr if addr.startswith("0x") and len(addr) == 42 else ""
 
 
+def lifetime_paid(events):
+    """Rewards Polymarket paid, per day, from every session's "rewards" events. Each event holds
+    that day's total so far, so the latest one per day counts (the same day logged by two
+    sessions is counted once)."""
+    paid = {}
+    for e in sorted((e for e in events if e.get("event") == "rewards"), key=lambda e: e.get("_epoch") or 0):
+        paid[e.get("date", "?")] = paid_total(e.get("data"))
+    return paid
+
+
 def build_history(profile):
-    """Closed trades and open positions for the Trade history tab (runs off the UI thread)."""
+    """Closed trades and open positions for the Trade history tab, plus the lifetime numbers for
+    the cards: rewards paid (all sessions) and run time / starting money (all sessions). Runs off
+    the UI thread, when the panel opens and then every HIST_EVERY_S."""
     from rewards_bot import history as th
-    out = {"at": time.time(), "closed": [], "open": [], "error": "", "source": ""}
+    out = {"at": time.time(), "closed": [], "open": [], "error": "", "source": "", "paid": {},
+           "sessions": []}
     try:
         events = history_events(profile)
+        out["paid"] = lifetime_paid(events)
+        try:
+            out["sessions"] = all_sessions(profile)
+        except Exception:
+            pass
         addr = wallet_address(profile)
         if not addr:
             out["error"] = "Start the live bot once so the panel learns the wallet address."
             return out
         trades = th.wallet_trades(th.fetch_activity(addr))
-        out["closed"], out["open"] = th.round_trips(trades, th.fetch_positions(addr), events)
+        sales = [e for e in events if e.get("event") != "quote"]
+        out["closed"], out["open"] = th.round_trips(trades, th.fetch_positions(addr), sales)
+        th.reward_windows([e for e in events if e.get("event") == "quote"], out["closed"], out["open"])
         out["source"] = "from Polymarket's record of the wallet (trades by hand count too)"
     except Exception as e:
         out["error"] = f"could not load the trade history: {e}"[:200]
@@ -866,6 +917,23 @@ def open_buy_fills(fills, wallet_open=None):
             out.append((f, round(n, 4), now))
     out.sort(key=lambda x: x[0].get("_epoch") or 0, reverse=True)
     return out
+
+
+def hist_trading(h, markets=None):
+    """Trading P&L of the whole wallet from the Trade history: closed trades plus what the open
+    positions would make at their price now (Polymarket's, else our last mid). None if a
+    position has no price yet."""
+    total = sum(r["pnl"] for r in h["closed"])
+    for r in h["open"]:
+        px = r.get("now_price")
+        if px is None and markets:
+            mid = ((markets.get(r["slug"]) or {}).get("quote") or {}).get("mid")
+            if isinstance(mid, (int, float)):
+                px = mid if r["token"] == "YES" else 1 - mid
+        if px is None:
+            return None
+        total += r["size"] * (px - r["buy"])
+    return total
 
 
 def roi_rates(profit, equity, pnl, secs, bankroll):
@@ -1187,11 +1255,12 @@ class Panel:
         nb.add(mk, text="  Markets  ")
         cols = [("market", "Market", 250), ("status", "Status", 170), ("mid", "Mid", 50),
                 ("yes", "Yes held", 62), ("no", "No held", 62), ("orders", "Our orders", 200),
-                ("cost", "Order cost", 80), ("min", "Min order", 100), ("share", "Est. share", 72),
-                ("day", "Est. $/day", 80),
-                ("exitdepth", "Exit depth ±2c", 95), ("updated", "Updated", 70)]
-        self.mk_tree = self.make_tree(mk, cols, right=("mid", "yes", "no", "cost", "min", "share", "day",
-                                                       "exitdepth"), stretch=("market", "orders"))
+                ("cost", "Order cost", 80), ("min", "Min shares", 75), ("share", "Est. share", 72),
+                ("day", "Est$/day", 70), ("roi", "1d ROI%", 62), ("pool", "Pool $/day", 78),
+                ("exit2", "Exit ±2c", 70), ("exit1", "Exit ±1c", 70)]
+        self.mk_tree = self.make_tree("markets", mk, cols, right=("mid", "yes", "no", "cost", "min", "share", "day",
+                                                                  "roi", "pool", "exit2", "exit1"),
+                                      stretch=("orders", "market"))
         self.mk_tree.tag_configure("quoting", foreground=self.GREEN)
         self.mk_tree.tag_configure("skipped", foreground=self.GREY)
         self.mk_tree.tag_configure("pulled", foreground="#d97706")
@@ -1205,7 +1274,7 @@ class Panel:
         cols = [("time", "Bought", 130), ("market", "Market", 380), ("token", "Token", 60),
                 ("price", "Buy price", 70), ("size", "Shares held", 85),
                 ("value", "Cost", 90), ("now", "Now", 260)]
-        self.fill_tree = self.make_tree(fl, cols, right=("price", "size", "value"),
+        self.fill_tree = self.make_tree("fills", fl, cols, right=("price", "size", "value"),
                                         stretch=("market", "now"))
         self.fill_recs = {}
         self.fill_tree.tag_configure("BUY", foreground=self.GREEN)
@@ -1222,7 +1291,7 @@ class Panel:
                 ("cost", "Order cost", 80), ("share", "Est. share", 75), ("pool", "Pool $/day", 80),
                 ("min", "Min shares", 75), ("mincost", "Min cost", 70), ("mid", "Mid", 55),
                 ("vol", "Vol 24h", 80), ("end", "Ends", 90)]
-        self.scan_tree = self.make_tree(scf, cols, right=("day", "cost", "share", "pool", "min",
+        self.scan_tree = self.make_tree("scanner", scf, cols, right=("day", "cost", "share", "pool", "min",
                                                           "mincost", "mid", "vol"), stretch=("market",))
         self.scan_tree.tag_configure("picked", foreground=self.GREEN)
         self.scan_tree.tag_configure("toobig", foreground="#d97706")
@@ -1237,8 +1306,10 @@ class Panel:
         self.hist_lbl.pack(fill="x", pady=(0, 4))
         cols = [("closed", "Closed", 120), ("market", "Market", 320), ("token", "Token", 55),
                 ("shares", "Shares", 65), ("buy", "Bought at", 70), ("sell", "Sold at", 70),
-                ("how", "How it closed", 190), ("held", "Held for", 80), ("pnl", "P&L", 80)]
-        self.hist_tree = self.make_tree(thf, cols, right=("shares", "buy", "sell", "held", "pnl"),
+                ("how", "How it closed", 190), ("held", "Held for", 80), ("pnl", "P&L", 80),
+                ("rew", "Est. rewards", 85)]
+        self.hist_tree = self.make_tree("history", thf, cols, right=("shares", "buy", "sell", "held", "pnl",
+                                                                     "rew"),
                                         stretch=("market", "how"))
         self.hist_tree.tag_configure("win", foreground=self.GREEN)
         self.hist_tree.tag_configure("loss", foreground=self.RED)
@@ -1260,7 +1331,7 @@ class Panel:
                         command=self.rebuild_events).pack(side="right")
         cols = [("time", "Time", 130), ("event", "Event", 130), ("market", "Market", 300),
                 ("details", "Details", 520)]
-        self.ev_tree = self.make_tree(evf, cols, right=(), stretch=("details",))
+        self.ev_tree = self.make_tree("events", evf, cols, right=(), stretch=("details",))
         self.ev_tree.tag_configure("bad", foreground=self.RED)
         self.ev_tree.tag_configure("good", foreground=self.GREEN)
         self.ev_tree.tag_configure("quiet", foreground="#9aa0a6")
@@ -1269,18 +1340,53 @@ class Panel:
         self.refresh_external(force=True)
         self.tick()
 
-    def make_tree(self, parent, cols, right, stretch):
+    def widths_path(self):
+        return os.path.join(self.p.dir, "column_widths.json")
+
+    def make_tree(self, name, parent, cols, right, stretch):
+        """A table whose columns can be dragged to any width (down to 30 px; a horizontal
+        scrollbar shows when they don't fit). Widths are remembered per table in
+        column_widths.json. Only the last listed stretch column fills spare room."""
         frame = ttk.Frame(parent)
         frame.pack(fill="both", expand=True)
         tree = ttk.Treeview(frame, columns=[c[0] for c in cols], show="headings")
+        saved = read_json(self.widths_path()).get(name) or {}
+        fill = [k for k in stretch][-1:]
         for key, title, width in cols:
             tree.heading(key, text=title)
-            tree.column(key, width=width, anchor="e" if key in right else "w",
-                        stretch=(key in stretch))
+            w = saved.get(key)
+            tree.column(key, width=int(w) if isinstance(w, (int, float)) and w >= 30 else width,
+                        minwidth=30, anchor="e" if key in right else "w",
+                        stretch=(key in fill and not saved))
         sb = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=sb.set)
+        hb = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=sb.set, xscrollcommand=hb.set)
+        hb.pack(side="bottom", fill="x")
         tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+
+        def remember(_e=None):
+            data = read_json(self.widths_path())
+            data[name] = {k: tree.column(k, "width") for k in tree["columns"]}
+            try:
+                os.makedirs(self.p.dir, exist_ok=True)
+                with open(self.widths_path(), "w", encoding="utf-8") as f:
+                    json.dump(data, f)
+            except OSError:
+                pass
+            for k in tree["columns"]:             # the user sizes them now: no auto-fill
+                tree.column(k, stretch=False)
+
+        def release(e):
+            if tree.identify_region(e.x, e.y) in ("separator", "heading") and \
+                    any(tree.column(k, "width") != w for k, w in widths.items()):
+                remember()
+            widths.update({k: tree.column(k, "width") for k in tree["columns"]})
+
+        widths = {}
+        tree.bind("<ButtonPress-1>", lambda e: widths.update(
+            {k: tree.column(k, "width") for k in tree["columns"]}), add="+")
+        tree.bind("<ButtonRelease-1>", release, add="+")
         if "market" in [c[0] for c in cols]:
             self.link_market_column(tree)
         return tree
@@ -1548,24 +1654,33 @@ class Panel:
 
         show("equity", equity, f"cash {money(cash)}" if cash is not None else "no data yet",
              signed=False)
-        show("trading", pnl, "positions at mid, no rewards")
-        total = None
-        if self.bot_mode_name() == "LIVE" or self.p.key == "live":
-            # Live: what Polymarket says it paid (yesterday + today), and the estimate for the
-            # orders resting now.
-            paid = sum(self.feed.paid.values()) if self.feed.paid else None
-            est = sum(REWARD_FACTOR * (m["quote"] or {}).get("est_reward_day", 0)
-                      for m in self.feed.markets.values()
-                      if (m["status"] or ("",))[0] == "quoting" and m["quote"])
-            show("rewards", paid if paid is not None else "-",
-                 f"paid by Polymarket · est. {money(est)}/day now", signed=False,
-                 color=self.GREEN if paid else self.GREY)
-            total = (pnl or 0) + (paid or 0) if pnl is not None else None
-            show("total", total, "trading + rewards paid")
+        # Trading P&L, rewards and total cover every trade and payout of the wallet so far (all
+        # sessions), read when the panel opens, so they don't depend on the bot running or on
+        # when this session started. The stop-loss card below is still this session's.
+        h = self.hist if self.hist is not None and not self.hist["error"] else None
+        session = f"this session {money(pnl, True)}" if pnl is not None else "no session yet"
+        trading = hist_trading(h, self.feed.markets) if h is not None else None
+        if trading is not None:
+            show("trading", trading, f"all trades in the wallet · {session}")
+        elif self.hist is None:
+            show("trading", "-", "loading from Polymarket…", signed=False, color=self.GREY)
+        else:                                   # no wallet record: this session's equity
+            show("trading", pnl, f"{session} (positions at mid); wallet record not available")
+            trading = pnl
+        paid_days = dict(self.hist["paid"]) if self.hist is not None else {}
+        paid_days.update(self.feed.paid)        # this session's newest reading of each day
+        paid = sum(paid_days.values()) if paid_days else None
+        est = sum(REWARD_FACTOR * (m["quote"] or {}).get("est_reward_day", 0)
+                  for m in self.feed.markets.values()
+                  if (m["status"] or ("",))[0] == "quoting" and m["quote"])
+        show("rewards", paid if paid is not None else ("-" if self.hist is not None else "…"),
+             f"paid, {len(paid_days)} day{'s' * (len(paid_days) != 1)} · "
+             f"est. {money(est)}/day now", signed=False, color=self.GREEN if paid else self.GREY)
+        total = trading + (paid or 0) if isinstance(trading, (int, float)) else None
+        if total is not None:
+            show("total", total, "trading + rewards paid, all sessions")
         else:
-            for k in ("rewards", "total"):
-                show(k, "-", "live mode only", signed=False,
-                     color=self.GREY)
+            show("total", "-", "loading…", signed=False, color=self.GREY)
         value, opnl, n, unknown = self.open_positions()
         if self.hist is not None and not self.hist["error"] and not self.managed_alive():
             # Bot stopped: the last quotes are stale, so show what the wallet holds now.
@@ -1581,7 +1696,7 @@ class Panel:
                  + (f" ({unknown} without a buy price)" if unknown else ""))
         else:
             show("open", "-", "no shares held", signed=False, color=self.GREY)
-        self.render_rate(total, pnl, equity)
+        self.render_rate(total, pnl, equity, self.hist["sessions"] if self.hist is not None else None)
         if pnl is not None:
             room = max(0.0, max_loss + pnl)
             pct = 100 * room / max_loss if max_loss else 0
@@ -1606,22 +1721,29 @@ class Panel:
             value, pnl, n, unknown = value + v, pnl + p_, n + k, unknown + u
         return value, pnl, n, unknown
 
-    def render_rate(self, total, pnl, equity):
-        """Beside the buttons: total run time, and ROI per day and per month on the money the bot
-        started with. Profit = trading P&L + rewards paid, scaled from the time it has run; the
-        month is a straight 30-day projection of the daily rate, so only an estimate."""
+    def render_rate(self, total, pnl, equity, sessions=None):
+        """Beside the buttons: run time and ROI per day / per month over all sessions. Profit =
+        trading P&L + rewards paid (all sessions), on the money the first session started with,
+        scaled from the total run time; the month is a straight 30-day projection, so only an
+        estimate."""
         self.clock.update()
-        secs, runs = self.clock.secs, self.clock.runs
         live = self.mode in ("running", "paused", "stale", "stopping", "external")
-        if runs:
-            this = f"this run {human_duration(self.clock.current_run())}" if live else "not running now"
+        here = os.path.normcase(os.path.abspath(self.p.state_dir))
+        past = [x for x in sessions or [] if os.path.normcase(os.path.abspath(x.get("dir", ""))) != here]
+        secs = sum(x["secs"] for x in past) + self.clock.secs
+        if secs > 0:
+            now_txt = f"this session {human_duration(self.clock.secs)}" + (" · running" if live else "")
             self.rt_val.config(text=human_duration(secs), fg=self.GREEN if live else "black")
-            self.rt_sub.config(text=f"{runs} run{'s' * (runs != 1)} · {this}"[:34])
+            self.rt_sub.config(text=now_txt[:34])
         else:
             self.rt_val.config(text="-", fg=self.GREY)
             self.rt_sub.config(text="starts with the first cycle")
-        rate = roi_rates(total if total is not None else pnl, equity, pnl, secs,
-                         self.p.setting("BANKROLL", 100))
+        bank = self.p.setting("BANKROLL", 100)
+        first = (sessions or [{}])[0].get("start_equity") if sessions else None
+        if isinstance(first, (int, float)) and first > 0:
+            rate = roi_rates(total, first, 0.0, secs, bank)
+        else:
+            rate = roi_rates(total, equity, pnl, secs, bank)
         if rate is None:
             for lbl in (self.roi_day, self.roi_month):
                 lbl.config(text="-", fg=self.GREY)
@@ -1634,9 +1756,10 @@ class Panel:
         self.roi_sub.config(text=f"{money(profit, True)} P&L + rewards on {money(base)}")
 
     def render_history(self):
-        """Trade history tab: reloaded in the background every minute from Polymarket's record of
-        the wallet, so closes made while the bot is off show too."""
-        if not self.hist_busy and time.time() - self.hist_at > 60:
+        """Trade history tab: loaded in the background when the panel opens, then every
+        HIST_EVERY_S (and a few seconds after a fill or sale) from Polymarket's record of the
+        wallet, so closes made while the bot is off show too."""
+        if not self.hist_busy and time.time() - self.hist_at > HIST_EVERY_S:
             self.hist_busy, self.hist_at = True, time.time()
 
             def work():
@@ -1665,7 +1788,8 @@ class Panel:
             tree.insert("", "end", iid=f"h{i}|{r['slug']}", tags=("open",), values=(
                 "open", pretty_market(r["slug"]), r["token"], f"{r['size']:g}", f"{r['buy']:g}",
                 f"now {px:g}" if px is not None else "-", "still held",
-                human_duration(time.time() - r["opened"]), money(pnl, True) if pnl is not None else "-"))
+                human_duration(time.time() - r["opened"]), money(pnl, True) if pnl is not None else "-",
+                money(r.get("est_rewards"))))
             i += 1
         total = wins = 0
         for r in h["closed"]:
@@ -1676,11 +1800,12 @@ class Panel:
                         values=(fmt_time(r["closed"], "%d %b %H:%M"), pretty_market(r["slug"]), r["token"],
                                 f"{r['size']:g}", f"{r['buy']:g}", f"{r['sell']:g}", r["how"],
                                 human_duration((r["closed"] or 0) - (r["opened"] or 0)),
-                                money(r["pnl"], True)))
+                                money(r["pnl"], True), money(r.get("est_rewards"))))
             i += 1
         n = len(h["closed"])
+        rew = sum(r.get("est_rewards") or 0 for r in h["closed"])
         txt = (f"{n} closed trade{'s' * (n != 1)}: {wins} won, {n - wins} lost or flat, total "
-               f"{money(total, True)}")
+               f"{money(total, True)} (est. rewards while quoting them {money(rew)})")
         if h["open"]:
             txt += f"  ·  {len(h['open'])} open, worth {money(value)} ({money(unreal, True)} so far)"
         txt += f"  ·  {h['source']}, updated {fmt_time(h['at'], '%H:%M')}" if h["source"] else ""
@@ -1698,6 +1823,7 @@ class Panel:
             return
         self.scan_mtime = mt
         data = read_json(path)
+        self.scan_pools = {r.get("slug"): r.get("pool_day") for r in (data.get("candidates") or [])}
         tree = self.scan_tree
         tree.delete(*tree.get_children())
         if not data:
@@ -1732,6 +1858,8 @@ class Panel:
 
     def render_markets(self):
         tree = self.mk_tree
+        # pool $/day from the last scan, for quotes logged before the bot wrote it itself
+        pools = getattr(self, "scan_pools", {})
         now = time.time()
         want = []
         for slug, m in self.feed.markets.items():
@@ -1762,13 +1890,17 @@ class Panel:
                    ",  ".join(quotes) if (quotes and kind == "quoting") else
                    ("none" if "on_book" in q and kind == "quoting" else "-"),
                    money(orders_cost(quotes)) if (quotes and kind == "quoting") else "-",
-                   min_order_text(q.get("min_size"), q.get("mid")),
+                   f"{q['min_size']:g}" if isinstance(q.get("min_size"), (int, float)) else "-",
                    f"{q['est_share']:.1%}" if isinstance(q.get("est_share"), (int, float))
                    and kind == "quoting" else "-",
                    money(q["est_reward_day"]) if kind == "quoting"
                    and isinstance(q.get("est_reward_day"), (int, float)) else "-",
+                   day_roi_text(q.get("est_reward_day"), orders_cost(quotes))
+                   if (quotes and kind == "quoting") else "-",
+                   pool_text(q.get("pool_day", pools.get(slug))),
                    f"${q['exit_depth']:,.0f}" if isinstance(q.get("exit_depth"), (int, float)) else "-",
-                   fmt_time(max(ep, m["seen"]), "%H:%M:%S"))
+                   f"${q['exit_depth_1c']:,.0f}" if isinstance(q.get("exit_depth_1c"), (int, float))
+                   else "-")
             want.append((slug, row, tag))
         want.sort(key=lambda x: (x[2] != "quoting", x[0]))
         existing = set(tree.get_children())
@@ -1799,6 +1931,10 @@ class Panel:
         self.records.extend(recs)
         for rec in recs:
             self.add_event_row(rec)
+        if before and any(r.get("event") in TRADE_EVENTS for r in recs):
+            # a fill or a sale: reload the history (and the cards) in ~5 s, once Polymarket's
+            # record has it, instead of waiting for the next 15 s reload
+            self.hist_at = min(self.hist_at, time.time() - HIST_EVERY_S + 5)
         kids = self.ev_tree.get_children()
         if len(kids) > MAX_ROWS:
             self.ev_tree.delete(*kids[MAX_ROWS:])
@@ -2416,6 +2552,12 @@ class ResultsTab:
     @staticmethod
     def totals(sess):
         t = {k: sum(x[k] for x in sess) for k in ("secs", "pnl", "rewards", "total", "fills", "buys")}
+        days = {}
+        for x in sess:                 # a day logged by two sessions counts once (its latest total)
+            days.update(x.get("paid_days") or {})
+        if days:
+            t["rewards"] = sum(days.values())
+            t["total"] = t["pnl"] + t["rewards"]
         # ROI on the money each session started with, weighted by how long it ran
         base = sum(x["start_equity"] * x["secs"] for x in sess) / t["secs"] if t["secs"] else 0
         t.update(start=sess[0]["start"], mode="", start_equity=base,

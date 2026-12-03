@@ -57,19 +57,22 @@ Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's 
 - **Start**: runs the bot in the background (no console window). The first time in a new folder it creates `.venv` and
   installs the packages by itself (a minute or two). It trades live with the keys in `.env`; pick how long to
   **Run for** (until Stop, 1 h, 6 h, 24 h, 3 or 7 days).
-- Start, Pause, Stop and the Kill switch sit in a 2x2 grid. Beside them: the **Run time** (all runs of this session),
-  and **ROI per day** and **ROI per month**: total profit (trading P&L + rewards Polymarket paid) over the money the
-  session started with, scaled from the run time. The month is a straight 30-day projection of the daily rate, so
-  only an estimate.
+- Start, Pause, Stop and the Kill switch sit in a 2x2 grid. Beside them: the **Run time** (all sessions), and
+  **ROI per day** and **ROI per month**: total profit (trading P&L + rewards Polymarket paid, all sessions) over the
+  money the first session started with, scaled from the run time. The month is a straight 30-day projection of the
+  daily rate, so only an estimate.
 - **Pause / Resume**: pausing cancels every open order and stops quoting, but the bot keeps running and the stop-loss keeps
   watching any positions. Resume quotes again within a second.
 - **Stop**: shuts the bot down cleanly (in live mode it cancels all orders on the way out).
-- P&L cards: equity, trading P&L, rewards paid, total P&L, **Open positions** (how many
+- P&L cards: equity, **Trading P&L** (every trade in the wallet: closed trades from Polymarket's record plus open
+  positions at their price now; the sub-line shows this session's), **Rewards** paid (every day logged by any
+  session, each day once), **Total P&L** (the two together), **Open positions** (how many
   positions we hold, what they are worth at the mid and their P&L against the buy price), and how much room is left
   before the `MAX_LOSS` stop-loss. Reward estimates are shown as the bot computes them (no 25% cut since v1.26).
-- Tabs for **Markets** (quoting / skipped / pulled and why, mid, position, our orders, estimated share, **Est. $/day** and
-  **Exit depth ±2c**: dollars of bids within 2c of the best bid on the token we buy or hold, the thinner side if both,
-  i.e. how much we could sell without moving the price more than 2c), **Fills** (only the buys whose shares we still
+- Tabs for **Markets** (quoting / skipped / pulled and why, mid, position, our orders, their cost, **Min shares**,
+  estimated share, **Est$/day**, **1d ROI%** (Est$/day ÷ order cost, display only), the market's **Pool $/day**, and
+  **Exit ±2c** / **Exit ±1c**: dollars of bids within 2c / 1c of the best bid on the token we buy or hold, the thinner
+  side if both, i.e. how much we could sell without moving the price more than that), **Fills** (only the buys whose shares we still
   hold, with their price now; closed trades are in Trade history), and an **Event log**. Everything refreshes every second from the files in `state/`.
 - **Changing settings while it runs:** Run for, Bankroll, Stop-loss, Position stop, Hedge after and Back off stay editable while the bot
   runs. A second after the last change the panel hands them to the bot, which applies them at once (re-sizing its
@@ -82,12 +85,18 @@ Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's 
   resting sell, the hedge, the kill switch, a position stop, or outside the bot: by hand or while it was off), a
   Yes+No merge, or the market resolving, with the hold time and P&L, plus what is still held. Live reads Polymarket's
   own record of the wallet (its public address is saved in `live\wallet.json` when the live bot starts; no keys),
-  so it is right even for trades made outside the bot. It reloads every minute, also while the bot is stopped. The
+  so it is right even for trades made outside the bot. It loads when the panel opens (the cards use it too, so they
+  are right before Start and don't jump when the bot starts), then every 15 s, and about 5 s after a fill or sale,
+  also while the bot is stopped. A position that resolved but is not redeemed yet is dated when the market resolved.
+  **Est. rewards** is the bot's estimate of what quoting that market earned from the previous trade there up to this
+  one (Polymarket has paid about half of the estimate so far). The
   Fills tab drops a buy once the wallet no longer holds it, and when the bot is stopped the Open positions card shows
   what the wallet holds now.
+- Columns can be dragged to any width (a scrollbar appears when they don't fit); the widths are remembered in
+  `live\column_widths.json`.
 - Market names open their Polymarket page on a click; right-click (or Ctrl+C on selected rows) copies the link.
-- The **Markets** tab shows each market's **Order cost** (shares x price of our open orders) and **Min order**: the
-  fewest shares that earn rewards there and what they cost on the cheaper side.
+- The **Markets** tab shows each market's **Order cost** (shares x price of our open orders) and **Min shares**: the
+  fewest shares that earn rewards there.
 - The **Scanner** tab shows each candidate's **Min cost** and **Vol 24h** (dollars traded in the last day), and in orange the best pools it left out because their
   minimum order costs more than one market's share of the bankroll, with what a minimum order there would earn.
 - A **Results** tab adds up every session of the live bot (current and archived): run time, trading P&L, rewards paid,
@@ -122,7 +131,8 @@ through the browser the first time; without git, put a GitHub token with read ac
 
 The Live tab can run the bot inside Docker, with all of its connections going through Mullvad. Nothing else
 changes: same panel, same Start / Pause / Stop / Kill switch, same settings boxes, same Markets / Fills / Event log,
-same files in `live\`. The status line says "via Docker + Mullvad" while it runs.
+same files in `live\`. The status line says "via Docker + Mullvad" while it runs. The exe's version number goes into the
+image too, so the panel no longer warns that the bot "still runs an older version" after a restart.
 
 - **Kill switch:** the bot's container has no network of its own (`network_mode: service:gluetun`). It uses
   [Gluetun](https://github.com/qdm12/gluetun)'s, whose firewall lets nothing out except the WireGuard tunnel: if the

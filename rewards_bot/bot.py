@@ -1077,12 +1077,15 @@ class Bot:
             sides = {q.token for q in wanted if q.side == "BUY"} | \
                 ({"YES"} if yes_pos > 0.01 else set()) | ({"NO"} if no_pos > 0.01 else set())
             depth = min((exit_depth(book, t) for t in sides), default=None)
+            depth1 = min((exit_depth(book, t, 0.01) for t in sides), default=None)
             self.log.event("quote", market=info.slug, mid=round(book.mid, 4), pos_yes=yes_pos, pos_no=no_pos,
                            quotes=[f"{q.side} {q.token} {q.size:g}@{q.price:g}" for q in wanted],
                            cancelled=len(cancel), posted=len(post), ok=sum(1 for p in posted if p),
                            est_share=round(share, 3), est_reward_day=round(share * info.daily_rate, 2),
                            min_size=info.min_size,
+                           pool_day=round(info.daily_rate, 2),
                            **({"exit_depth": round(depth, 2)} if depth is not None else {}),
+                           **({"exit_depth_1c": round(depth1, 2)} if depth1 is not None else {}),
                            **({"yes_entry": round(self.entry[info.yes_token], 4)} if yes_pos > 0.01
                               and self.entry.get(info.yes_token) else {}),
                            **({"no_entry": round(self.entry[info.no_token], 4)} if no_pos > 0.01
@@ -1209,11 +1212,19 @@ class Bot:
 
 
 def _bot_version() -> str:
-    """The exe's version ("1.30") when packaged, "" from source."""
+    """The exe's version ("1.34") when packaged, "" from source. In Docker the exe's
+    build_version.txt is copied next to rewards_bot/ (the updater is not in the image)."""
     try:
         import updater
-        return updater.running_version()
+        v = updater.running_version()
+        if v:
+            return v
     except Exception:
+        pass
+    try:
+        path = Path(__file__).resolve().parent.parent / "build_version.txt"
+        return path.read_text(encoding="utf-8").splitlines()[0].strip()
+    except (OSError, IndexError):
         return ""
 
 

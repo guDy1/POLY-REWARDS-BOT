@@ -10,7 +10,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY rewards_bot/ rewards_bot/
-COPY markets.json .
+# build_version.txt comes with the exe's Docker files (none from source: the [t] makes it optional)
+COPY markets.json build_version.tx[t] ./
 
 RUN mkdir -p /app/state
 

@@ -75,3 +75,20 @@ def test_wallet_rows_are_read():
            {"type": "REWARD", "timestamp": 6}]
     rows = th.wallet_trades(act)
     assert len(rows) == 1 and rows[0]["token"] == "YES" and rows[0]["kind"] == "trade"
+
+
+def test_resolved_position_closes_when_the_market_resolved_not_now():
+    trades = [{"ts": 100, "slug": "g2", "token": "YES", "token_id": "1", "cid": "c", "kind": "trade",
+               "side": "BUY", "size": 40, "price": 0.115, "usdc": 4.6}]
+    pos = [{"token_id": "1", "current_price": 0, "redeemable": True, "last_event_at": 5000}]
+    closed, open_ = th.round_trips(trades, pos, [], now=99999)
+    assert open_ == [] and closed[0]["closed"] == 5000 and closed[0]["how"] == "resolved, not redeemed"
+
+
+def test_rewards_are_split_over_the_trades_of_a_market():
+    quotes = [{"market": "m", "_epoch": t, "est_reward_day": 8.64} for t in range(0, 1001, 100)]
+    quotes.append({"market": "m", "_epoch": 5000, "est_reward_day": 8.64})     # after a gap: not counted
+    closed = [{"slug": "m", "closed": 400}, {"slug": "m", "closed": 1000}]
+    th.reward_windows(quotes, closed, [], now=6000)
+    # 8.64 $/day = 0.0001 $/s: 400 s, then 600 s
+    assert closed[0]["est_rewards"] == 0.04 and closed[1]["est_rewards"] == 0.06

@@ -30,6 +30,8 @@ def main():
             "--add-data", f"Dockerfile{sep}docker_src",
             "--add-data", f"docker-compose.yml{sep}docker_src",
             "--add-data", f"requirements.txt{sep}docker_src",
+            # the bot in the container reports this version, so the panel doesn't warn it is old
+            "--add-data", f"build_version.txt{sep}docker_src",
             "--add-data", f"markets.json{sep}docker_src",
             "--add-data", f"rewards_bot{sep}docker_src/rewards_bot",
             "--hidden-import", "updater",
