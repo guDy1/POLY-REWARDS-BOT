@@ -263,3 +263,12 @@ def test_open_orders_are_described_from_the_clob():
     assert bot_mod.describe_order(o, {"YES": "21", "NO": "22"}) == "BUY YES 15@0.15"
     assert bot_mod.describe_order({"side": "SELL", "outcome": "No", "original_size": "10", "price": "0.9"},
                                   {"YES": "1", "NO": "2"}) == "SELL NO 10@0.9"
+
+
+def test_fast_check_slice_follows_the_interval(tmp_path):
+    cfg = config_mod.Config(dry_run=True, paper=True, state_dir=tmp_path)
+    b = bot_mod.Bot.__new__(bot_mod.Bot)
+    b.cfg = cfg
+    for f, want in ((2.0, 0.4), (0.5, 0.1), (0.0, 0.5), (0.1, 0.05), (10, 0.5)):
+        cfg.fast_check_s = f
+        assert b.sleep_slice() == pytest.approx(want)

@@ -123,3 +123,8 @@ def test_paid_rewards_are_summed():
     assert cp.paid_total([{"earnings": 0.12}, {"earnings": "0.08"}, {"x": 1}]) == pytest.approx(0.2)
     assert cp.paid_total({"data": [{"earnings": 1}]}) == 1
     assert cp.paid_total(None) == 0
+
+
+def test_live_tab_checks_for_jumps_every_half_second():
+    assert cp.profile_by_key("live").settings()["FAST_CHECK_S"] == "0.5"
+    assert "FAST_CHECK_S" not in cp.profile_by_key("500").settings()

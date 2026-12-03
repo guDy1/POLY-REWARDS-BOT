@@ -23,7 +23,9 @@ What the bot does every `LOOP_S` seconds, for each enabled market in `markets.js
    loss compared with selling into a dip (-0.52c vs -1.01c per share).
 4. **Jump guard:** if the midpoint moves more than `JUMP_THRESHOLD` (3c) within 60 s, it cancels that market's orders for 10 min.
    Between cycles a **fast check** re-reads the books of every market with buy quotes out every `FAST_CHECK_S` seconds (2 s,
-   one batched request for all of them), so a jump pulls our quotes within about 2 s instead of up to 20 s.
+   one batched request for all of them), so a jump pulls our quotes within about 2 s instead of up to 20 s. The Live tab checks every 0.5 s. In 7 days of trades
+   on 40 rewarded markets (121 jumps), 77% of the volume that hit the resting side during a jump settled in the same
+   block as the first jump trade, which no polling speed can avoid; 0.5 s instead of 2 s saves roughly 4% of the rest.
    In paper mode a cancelled order can still be filled by a trade that happened before the cancel and showed up late in
    the trade feed, as it would on the exchange.
 5. **Budget:** buy orders never exceed `MAX_MARKET_USD` per market, and total buy orders stay under `BANKROLL - RESERVE`.

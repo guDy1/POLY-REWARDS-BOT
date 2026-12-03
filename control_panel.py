@@ -197,7 +197,10 @@ PROFILES = [
     # variance down; reserve, per-market cap and stop-loss scale with it (config.live_sizing).
     BotProfile("live", "Live", os.path.join(BASE_DIR, "live"),
                settings={"BANKROLL": "25", "RESERVE": "1", "MAX_MARKETS": "4",
-                         "MAX_MARKET_USD": "6", "MAX_LOSS": "2.5"},
+                         "MAX_MARKET_USD": "6", "MAX_LOSS": "2.5",
+                         # real money: look for price jumps every 0.5 s instead of 2 s
+                         # (one batched book read per look; no extra orders or cancels)
+                         "FAST_CHECK_S": "0.5"},
                modes=["Live (REAL MONEY)"], sizable=True),
 ]
 

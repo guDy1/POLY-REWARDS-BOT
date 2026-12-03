@@ -438,6 +438,12 @@ class Bot:
             val += pos.get(info.yes_token, 0) * mid + pos.get(info.no_token, 0) * (1 - mid)
         return val
 
+    def sleep_slice(self) -> float:
+        """How long to sleep between looks at the clock: short enough that a 0.5 s fast check
+        really runs every ~0.5 s, and never longer than 0.5 s so Stop / Pause act quickly."""
+        f = self.cfg.fast_check_s
+        return 0.5 if f <= 0 else min(0.5, max(0.05, f / 5))
+
     def fast_check(self):
         """Between cycles: read the books of the markets we have buy quotes in (one batched request) and
         pull a market's quotes as soon as its mid jumps by more than JUMP_THRESHOLD, instead of waiting up
@@ -671,7 +677,7 @@ class Bot:
                             self.fast_check()
                         except Exception as e:
                             self.log.event("fast_check_error", error=repr(e))
-                    time.sleep(min(0.5, max(0.0, end - time.time())))
+                    time.sleep(min(self.sleep_slice(), max(0.0, end - time.time())))
         finally:
             if self.refused:
                 self.write_status("crashed", error=self.last_error)
