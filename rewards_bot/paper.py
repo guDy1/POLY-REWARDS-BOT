@@ -151,6 +151,20 @@ class PaperBroker:
         self.s["seen"][cid] = list(seen)[-2000:]
         self._merge(info, log)
 
+    def market_sell(self, info: pm.MarketInfo, token_id: str, size: float, price: float, log=None):
+        """Sell held shares at once at `price` (the best bid now), e.g. for a position stop-loss."""
+        q = min(size, self.s["positions"].get(token_id, 0.0))
+        if q <= EPS:
+            return
+        self.s["positions"][token_id] -= q
+        self.s["cash"] += q * price
+        fill = {"ts": int(time.time()), "market": info.slug,
+                "token": "YES" if token_id == info.yes_token else "NO", "side": "SELL",
+                "price": round(price, 4), "size": round(q, 4)}
+        self.s["fills"].append(fill)
+        if log:
+            log.event("paper_fill", **fill)
+
     def _merge(self, info: pm.MarketInfo, log=None):
         pos = self.s["positions"]
         m = min(pos.get(info.yes_token, 0.0), pos.get(info.no_token, 0.0))

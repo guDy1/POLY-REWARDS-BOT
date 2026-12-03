@@ -164,6 +164,14 @@ Setting up with a Phantom wallet:
    from the first cycle (at the book mid, or Polymarket's own price for a market not loaded yet), so the P&L baseline
    includes them, and their markets are loaded so the bot keeps offering those shares for sale at entry + 1c or better.
 
+**Position stop** (optional, off by default): sells one position at market when what the book pays for it (the best
+bid) falls a set distance under its average buy price: cents (`5c`) or a percent (`30%`). The market is then sell-only
+for 30 minutes. Both tabs have the box, so the paper bot can try a rule next to the live one. In a backtest of 4,509
+real maker fills over 7 days (24 h window, exits at entry + 1c), every stop lowered the average result: no stop
+-0.52c a share, 5c stop -1.34c, 10c -1.50c, 30% -1.27c, 50% -1.02c. A 5c stop cut the bad tail (worst 1% of fills
+-18c instead of -26c) but not the worst case (-42c), because prices that crash usually gap past the stop. Most dips
+against a maker bounce back, and the stop sells them at the low.
+
 Live trading keeps every paper-test rule: the jump guard, selling filled shares at entry + 1c or better, no buys
 above 0.90, the share cap, and the stop-loss.
 

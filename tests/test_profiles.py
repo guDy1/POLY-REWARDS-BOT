@@ -196,6 +196,19 @@ def test_live_session_baseline_without_positions_is_corrected(tmp_path):
     assert sm["start_equity"] == pytest.approx(24.98) and sm["pnl"] == pytest.approx(-3.82)
 
 
+def test_session_after_one_that_held_shares_starts_from_its_end(tmp_path):
+    p = cp.BotProfile("live", "Live", str(tmp_path / "live"))
+    write_session(os.path.join(p.archive, "2026-12-03_023618"),
+                  [("2026-12-03T04:18:34Z", 24.98, 24.98, 0), ("2026-12-03T05:35:16Z", 9.73, 23.48, -1.5)],
+                  [{"event": "start", "mode": "live"}])
+    write_session(p.state_dir,
+                  [("2026-12-03T05:36:35Z", 9.73, 9.73, 0), ("2026-12-03T05:49:46Z", 21.16, 21.16, 11.43)],
+                  [{"event": "start", "mode": "live"}])
+    sess = cp.all_sessions(p)
+    assert sess[1]["start_equity"] == pytest.approx(23.48) and sess[1]["pnl"] == pytest.approx(-2.32)
+    assert sum(x["pnl"] for x in sess) == pytest.approx(21.16 - 24.98)
+
+
 def test_results_leave_out_the_500_bot():
     import inspect
     assert 'p.key != "500"' in inspect.getsource(cp.ResultsTab.refresh)

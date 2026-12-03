@@ -89,3 +89,15 @@ def test_trade_after_cancel_does_not_fill(tmp_path):
     b.cancel([oid])
     b.match(INFO)
     assert b.positions().get("Y", 0) == 0
+
+
+def test_paper_market_sell_books_cash_and_fill(tmp_path):
+    import pytest
+    from rewards_bot.paper import PaperBroker
+    from rewards_bot import polymarket as pm
+    br = PaperBroker(tmp_path, 25.0)
+    br.s["positions"]["N1"] = 20.0
+    info = pm.MarketInfo("isr", "isr", "q", "Y1", "N1", 0.001, 5, 50, 4.5, 10, True, None)
+    br.market_sell(info, "N1", 20.0, 0.24)
+    assert br.s["positions"]["N1"] == 0 and br.s["cash"] == pytest.approx(25 + 4.8)
+    assert br.s["fills"][-1]["side"] == "SELL" and br.s["fills"][-1]["token"] == "NO"
