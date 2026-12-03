@@ -153,3 +153,48 @@ def test_paper_tab_mirrors_the_live_sizing():
                {k: v for k, v in live.settings().items() if k not in drop}
     finally:
         live.chosen = paper.chosen = {}
+
+
+def write_session(d, rows, events):
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "equity.csv"), "w") as f:
+        f.write("ts,cash,equity,pnl\n")
+        for ts, cash, eq, pnl in rows:
+            f.write(f"{ts},{cash},{eq},{pnl}\n")
+    import json
+    with open(os.path.join(d, "events.jsonl"), "w") as f:
+        for e in events:
+            f.write(json.dumps(e) + "\n")
+
+
+def test_lifetime_results_add_up_sessions(tmp_path):
+    p = cp.BotProfile("live", "Live", str(tmp_path / "live"))
+    write_session(os.path.join(p.archive, "2026-12-03_010000"),
+                  [("2026-12-03T00:00:00Z", 25, 25, 0), ("2026-12-03T01:00:00Z", 20, 24, -1)],
+                  [{"event": "start", "mode": "live"}, {"event": "fill", "side": "BUY"},
+                   {"event": "rewards", "date": "2026-12-03", "data": [{"earnings": 0.5}]}])
+    write_session(p.state_dir,
+                  [("2026-12-03T02:00:00Z", 24, 24, 0), ("2026-12-03T02:02:00Z", 24, 24.5, 0.5),
+                   ("2026-12-03T02:04:00Z", 24, 25, 1.0)],
+                  [{"event": "start", "mode": "live"}])
+    sess = cp.all_sessions(p)
+    assert [round(s["total"], 2) for s in sess] == [-0.5, 1.0]
+    assert sess[0]["rewards_kind"] == "paid" and sess[0]["fills"] == 1
+    assert sess[0]["secs"] == 0          # rows an hour apart: a gap, not run time
+    t = cp.ResultsTab.totals(sess)
+    assert round(t["total"], 2) == 0.5 and (t["won"], t["lost"]) == (1, 1)
+    assert t["secs"] == 240
+
+
+def test_paper_session_counts_25pct_of_estimated_rewards(tmp_path):
+    d = str(tmp_path / "s")
+    write_session(d, [("2026-12-03T00:00:00Z", 25, 25, 0), ("2026-12-03T00:03:00Z", 25, 25, 0)],
+                  [{"event": "start", "mode": "paper"},
+                   {"event": "paper_report", "est_rewards": 2.0}])
+    sm = cp.session_summary(d)
+    assert sm["rewards"] == 0.5 and sm["rewards_kind"] == "est. 25%" and sm["mode"] == "paper"
+
+
+def test_order_cost_is_shares_times_price():
+    assert cp.orders_cost(["BUY YES 20@0.24", "SELL NO 100@0.125"]) == pytest.approx(4.8 + 12.5)
+    assert cp.orders_cost(["junk"]) == 0

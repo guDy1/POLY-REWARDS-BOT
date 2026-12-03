@@ -537,6 +537,19 @@ class EventFeed:
             self.stop_loss = rec
 
 
+def orders_cost(quotes):
+    """$ shares x price of orders written like "BUY YES 20@0.24" (buys: cash they tie up;
+    sells: what they pay if filled)."""
+    total = 0.0
+    for q in quotes or []:
+        try:
+            size, price = q.split()[-1].split("@")
+            total += float(size) * float(price)
+        except (ValueError, IndexError):
+            pass
+    return total
+
+
 def paid_total(data):
     """Sum of "earnings" in Polymarket's rewards answer for one day (a list of entries)."""
     rows = data if isinstance(data, list) else (data or {}).get("data", []) if isinstance(data, dict) else []
@@ -547,6 +560,82 @@ def paid_total(data):
         except (AttributeError, TypeError, ValueError):
             pass
     return total
+
+
+def session_summary(state_dir):
+    """One session (a state folder, current or archived): run time, P&L, rewards, fills.
+    None if the bot never ran there."""
+    eq = os.path.join(state_dir, "equity.csv")
+    rows = []
+    try:
+        with open(eq, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.strip().split(",")
+                if len(parts) < 4 or parts[0] == "ts":
+                    continue
+                ep = to_epoch(parts[0])
+                try:
+                    rows.append((ep, float(parts[1]), float(parts[2]), float(parts[3])))
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    mode, fills, buys, paid, est = "", 0, 0, {}, None
+    try:
+        with open(os.path.join(state_dir, "events.jsonl"), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                ev = r.get("event")
+                if ev == "start" and not mode:
+                    mode = r.get("mode", "")
+                elif ev in ("fill", "paper_fill"):
+                    fills += 1
+                    buys += r.get("side") == "BUY"
+                elif ev == "rewards":
+                    paid[r.get("date", "?")] = paid_total(r.get("data"))
+                elif ev == "paper_report" and isinstance(r.get("est_rewards"), (int, float)):
+                    est = r["est_rewards"]
+    except OSError:
+        pass
+    if not rows:
+        return None
+    secs, last = 0.0, None
+    for ep, *_ in rows:
+        if last is not None and 0 <= ep - last <= RunClock.GAP_S:
+            secs += ep - last
+        last = ep
+    start_eq = rows[0][2] - rows[0][3]
+    pnl = rows[-1][3]
+    rewards = sum(paid.values()) if paid else (REWARD_FACTOR * est if est is not None else 0.0)
+    total = pnl + rewards
+    return {"start": rows[0][0], "end": rows[-1][0], "secs": secs, "mode": mode or "?",
+            "start_equity": start_eq, "end_equity": rows[-1][2], "pnl": pnl, "rewards": rewards,
+            "rewards_kind": "paid" if paid else ("est. 25%" if est is not None else "-"),
+            "total": total, "fills": fills, "buys": buys,
+            "roi": total / start_eq if start_eq > 0 else None,
+            "per_h": total / (secs / 3600) if secs >= 180 else None}
+
+
+def all_sessions(profile):
+    """Every session of a bot: the archived ones (oldest first) and the current one."""
+    dirs = []
+    if os.path.isdir(profile.archive):
+        dirs = [os.path.join(profile.archive, d) for d in sorted(os.listdir(profile.archive))]
+    dirs.append(profile.state_dir)
+    out = []
+    for d in dirs:
+        if os.path.isdir(d):
+            try:
+                sm = session_summary(d)
+            except Exception:
+                sm = None
+            if sm:
+                sm["dir"] = d
+                out.append(sm)
+    return out
 
 
 class RunClock:
@@ -639,7 +728,9 @@ def describe(rec):
              "paused": "Paused", "resumed": "Resumed", "stop_requested": "Stop requested",
              "run_for_elapsed": "Run time reached", "shutdown": "Shutdown", "quote": "Quote",
              "post_failed": "Order rejected", "rewards": "Rewards (Polymarket)",
-             "exit_only": "Selling off", "dropped": "Dropped", "scan_error": "Scan error"}
+             "exit_only": "Selling off", "dropped": "Dropped", "scan_error": "Scan error",
+             "kill_switch": "KILL SWITCH", "kill_sell": "Kill: market sell", "kill_done": "Kill: done",
+             "buy_filled_wait": "Buy filled, waiting"}
     return (fmt_time(rec["_epoch"]), names.get(ev, ev), pretty_market(rec["market"])
             if rec.get("market") else "", details)
 
@@ -690,6 +781,14 @@ class Panel:
         self.stop_btn = ttk.Button(btns, text="■  Stop", style="Big.TButton", command=self.stop)
         for b in (self.start_btn, self.pause_btn, self.stop_btn):
             b.pack(side="left", padx=(0, 10))
+        self.kill_btn = None
+        self.kill_pending = False
+        if "Live (REAL MONEY)" in profile.modes:
+            self.kill_btn = tk.Button(btns, text="Kill switch", command=self.kill_switch,
+                                      bg="#c5221f", fg="white", activebackground="#a50e0e",
+                                      activeforeground="white", relief="raised", bd=2,
+                                      font=(app.font, 11, "bold"), padx=12, pady=8)
+            self.kill_btn.pack(side="left", padx=(0, 10))
         opts = ttk.Frame(btns)
         opts.pack(side="left", padx=(12, 0))
         row = 0
@@ -734,7 +833,7 @@ class Panel:
             .pack(side="right")
         ttk.Button(btns, text="Open folder", command=self.open_folder) \
             .pack(side="right", padx=(0, 8))
-        self.new_btn = ttk.Button(btns, text="New test…", command=self.new_test)
+        self.new_btn = ttk.Button(btns, text="Reset session…", command=self.new_test)
         self.new_btn.pack(side="right", padx=(0, 8))
 
         # ---- P&L cards ----
@@ -775,9 +874,9 @@ class Panel:
         nb.add(mk, text="  Markets  ")
         cols = [("market", "Market", 250), ("status", "Status", 170), ("mid", "Mid", 50),
                 ("yes", "Yes held", 62), ("no", "No held", 62), ("orders", "Our orders", 200),
-                ("share", "Est. share", 72), ("day", "$/day (25%)", 92),
+                ("cost", "Order cost", 80), ("share", "Est. share", 72), ("day", "$/day (25%)", 92),
                 ("earned", "Rewards (25%)", 104), ("updated", "Updated", 70)]
-        self.mk_tree = self.make_tree(mk, cols, right=("mid", "yes", "no", "share", "day",
+        self.mk_tree = self.make_tree(mk, cols, right=("mid", "yes", "no", "cost", "share", "day",
                                                        "earned"), stretch=("market", "orders"))
         self.mk_tree.tag_configure("quoting", foreground=self.GREEN)
         self.mk_tree.tag_configure("skipped", foreground=self.GREY)
@@ -897,6 +996,7 @@ class Panel:
             if self.mode in ("stopped", "crashed", "external", "stop_loss", "stopping"):
                 self.refresh_external()
             self.load_events()
+            self.run_kill_if_due()
             self.render()
         except Exception as e:                    # keep the window alive no matter what
             self.detail_lbl.config(text=f"(display error: {e!r})")
@@ -964,13 +1064,15 @@ class Panel:
             s = read_json(self.p.state_file)
             detail = (f"Stopped at {s.get('stopped_at', '?')} with equity "
                       f"{money(s.get('stop_equity'))} (start {money(s.get('start_equity'))}). "
-                      "Press 'New test…' to archive this run and start fresh.")
+                      "Press 'Reset session…' to archive this run and start fresh.")
         elif mode == "crashed":
             detail = f"Error: {st.get('error', '?')}  (see Open log). Press Start to try again."
         else:
             detail = f"Press Start to begin. Settings: {self.p.summary()}."
             if self.p.sizable and self.choice_error():
                 detail = self.choice_error()
+        if self.kill_pending:
+            detail = "KILL SWITCH: waiting for the bot to stop, then every position is sold."
         self.detail_lbl.config(text=detail)
         if self.records:
             t, what, mkt, det = describe(self.records[-1])
@@ -1176,6 +1278,7 @@ class Panel:
                    f"{q.get('pos_no', 0):g}" if q else "-",
                    ",  ".join(quotes) if (quotes and kind == "quoting") else
                    ("none" if "on_book" in q and kind == "quoting" else "-"),
+                   money(orders_cost(quotes)) if (quotes and kind == "quoting") else "-",
                    f"{q['est_share']:.1%}" if isinstance(q.get("est_share"), (int, float))
                    and kind == "quoting" else "-",
                    money(REWARD_FACTOR * q["est_reward_day"]) if kind == "quoting"
@@ -1229,7 +1332,7 @@ class Panel:
         ev = rec.get("event")
         if ev in QUIET_EVENTS and not self.show_quotes.get():
             return
-        tag = "bad" if ev in ("STOP_LOSS", "step_error", "post_failed", "book_error",
+        tag = "bad" if ev in ("STOP_LOSS", "step_error", "post_failed", "book_error", "kill_switch",
                               "info_error") else "good" if ev in ("paper_fill", "fill", "start",
                                                                   "resumed") \
             else "quiet" if ev in QUIET_EVENTS else ""
@@ -1430,11 +1533,54 @@ class Panel:
         self.fills_shown = 0
         return True
 
+    def kill_switch(self):
+        """Stop the bot, cancel every order and sell every position at the market."""
+        if not messagebox.askyesno(
+                "Kill switch: sell everything?",
+                "This stops the bot, cancels all open orders and sells EVERY position in the "
+                "Polymarket account right away at whatever the order book pays, usually at a "
+                "loss.\n\nSell everything now?", icon="warning"):
+            return
+        self.kill_pending = True
+        if self.mode in ("running", "paused", "starting", "stale", "external"):
+            touch(self.p.stop_file)
+            remove(self.p.pause_file)
+            self.stop_requested_at = time.time()
+        self.tick_now()
+
+    def run_kill_if_due(self):
+        """Once the bot has stopped (its shutdown cancels all orders), start the one-off
+        process that sells every position."""
+        if not self.kill_pending or self.mode not in ("stopped", "crashed", "stop_loss"):
+            return
+        self.kill_pending = False
+        env = own_process_env()
+        env.update(self.p.settings())
+        env.update(MODE="", DRY_RUN="false", KILL_SWITCH="1", PYTHONUNBUFFERED="1")
+        env.pop("BANKROLL", None)
+        if FROZEN:
+            args = [sys.executable, "--run-bot"] + self.p.bot_args()
+        else:
+            args = [bot_python(), "-u", "-m", "rewards_bot.bot", "kill"] + self.p.bot_args()
+        try:
+            with open(self.p.log, "a", encoding="utf-8") as log:
+                log.write(f"\n===== KILL SWITCH from control panel {datetime.now():%Y-%m-%d %H:%M:%S}: "
+                          "cancel all orders, sell every position =====\n")
+                log.flush()
+                subprocess.Popen(args, cwd=BASE_DIR, env=env,
+                                 stdout=subprocess.DEVNULL if FROZEN else log,
+                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                 creationflags=NO_WINDOW, close_fds=True)
+        except OSError as e:
+            messagebox.showerror("Kill switch failed to start", repr(e))
+            return
+        self.kill_started = time.time()
+
     def new_test(self):
         if self.mode not in ("stopped", "crashed", "stop_loss"):
             return
         if messagebox.askyesno(
-                "Start a new test?",
+                "Reset the session?",
                 "This moves the current state folder (P&L, fills, stop-loss baseline, logs of "
                 "this run) to state_archive\\ and resets everything to zero.\n\nContinue?"):
             if self.archive_state():
@@ -1525,6 +1671,110 @@ class Panel:
         else:
             messagebox.showinfo("Nothing yet", f"{os.path.basename(path)} does not exist yet.")
 
+class ResultsTab:
+    """Lifetime results: every session of every bot (Live, Paper and the old $100 / $500 tabs),
+    with totals per bot. Read from the state folders and state_archive\\ on disk."""
+    COLS = [("bot", "Bot", 90), ("session", "Session started", 130), ("mode", "Mode", 60),
+            ("time", "Run time", 80), ("start", "Start equity", 90), ("pnl", "Trading P&L", 90),
+            ("rewards", "Rewards", 110), ("total", "Total", 80), ("roi", "ROI", 70),
+            ("perh", "$/hour", 70), ("fills", "Fills (buys)", 90)]
+
+    def __init__(self, app, frame):
+        self.app, self.frame = app, frame
+        top = ttk.Frame(frame, padding=(16, 12, 16, 4))
+        top.pack(fill="x")
+        ttk.Label(top, text="Lifetime results", font=(app.font, 16, "bold")).pack(side="left")
+        ttk.Button(top, text="Refresh", command=self.refresh).pack(side="right")
+        self.cards = ttk.Frame(frame, padding=(16, 4, 16, 8))
+        self.cards.pack(fill="x")
+        self.card_lbls = {}
+        for i, prof in enumerate(PROFILES):
+            box = tk.Frame(self.cards, bd=1, relief="solid", padx=12, pady=8, bg="white")
+            box.grid(row=0, column=i, sticky="nsew", padx=(0, 12))
+            self.cards.columnconfigure(i, weight=1)
+            tk.Label(box, text=prof.title, bg="white", fg="#5f6368",
+                     font=(app.font, 10)).pack(anchor="w")
+            big = tk.Label(box, text="-", bg="white", font=(app.font, 18, "bold"))
+            big.pack(anchor="w")
+            sub = tk.Label(box, text="", bg="white", fg="#5f6368", font=(app.font, 9),
+                           justify="left")
+            sub.pack(anchor="w")
+            self.card_lbls[prof.key] = (big, sub)
+        wrap = ttk.Frame(frame, padding=(16, 0, 16, 12))
+        wrap.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(wrap, columns=[c[0] for c in self.COLS], show="headings")
+        for key, title, w in self.COLS:
+            self.tree.heading(key, text=title)
+            self.tree.column(key, width=w, anchor="w" if key in ("bot", "session", "mode") else "e")
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.tree.tag_configure("total", font=(app.font, 10, "bold"), background="#eef3fb")
+        self.tree.tag_configure("pos", foreground="#1e8e3e")
+        self.tree.tag_configure("neg", foreground="#c5221f")
+        ttk.Label(frame, text="Total = trading P&L (positions at mid) + rewards: what Polymarket paid "
+                              "in live sessions, 25% of the estimate in paper ones. A session ends at "
+                              "Reset session.", foreground="#5f6368", padding=(16, 0, 16, 10)).pack(
+            anchor="w")
+        self.last = 0.0
+
+    def refresh(self):
+        self.last = time.time()
+        self.tree.delete(*self.tree.get_children())
+        for prof in PROFILES + OLD_PROFILES:
+            sess = all_sessions(prof)
+            if not sess:
+                if prof.key in self.card_lbls:
+                    big, sub = self.card_lbls[prof.key]
+                    big.config(text="-", fg="black")
+                    sub.config(text="no sessions yet")
+                continue
+            for sm in sess:
+                self.tree.insert("", "end", values=self.row(prof.title, sm),
+                                 tags=("pos" if sm["total"] > 0.004 else
+                                       "neg" if sm["total"] < -0.004 else "",))
+            tot = self.totals(sess)
+            self.tree.insert("", "end", values=self.row(f"{prof.title} total", tot,
+                                                        label=f"{len(sess)} session"
+                                                              f"{'s' * (len(sess) != 1)}"),
+                             tags=("total",))
+            if prof.key in self.card_lbls:
+                big, sub = self.card_lbls[prof.key]
+                big.config(text=money(tot["total"], True),
+                           fg="#1e8e3e" if tot["total"] > 0.004 else "#c5221f"
+                           if tot["total"] < -0.004 else "black")
+                roi = f"{tot['roi']:+.2%}" if tot["roi"] is not None else "-"
+                ph = money(tot["per_h"], True) + "/h" if tot["per_h"] is not None else "-"
+                sub.config(text=f"ROI {roi}  ·  {ph}  ·  {human_duration(tot['secs'])} run\n"
+                                f"trading {money(tot['pnl'], True)}  ·  rewards "
+                                f"{money(tot['rewards'])}  ·  {tot['fills']} fills  ·  "
+                                f"sessions won/lost {tot['won']}/{tot['lost']}")
+
+    @staticmethod
+    def totals(sess):
+        t = {k: sum(x[k] for x in sess) for k in ("secs", "pnl", "rewards", "total", "fills", "buys")}
+        # ROI on the money each session started with, weighted by how long it ran
+        base = sum(x["start_equity"] * x["secs"] for x in sess) / t["secs"] if t["secs"] else 0
+        t.update(start=sess[0]["start"], mode="", start_equity=base,
+                 rewards_kind="", roi=t["total"] / base if base > 0 else None,
+                 per_h=t["total"] / (t["secs"] / 3600) if t["secs"] >= 180 else None,
+                 won=sum(1 for x in sess if x["total"] > 0.004),
+                 lost=sum(1 for x in sess if x["total"] < -0.004))
+        return t
+
+    @staticmethod
+    def row(bot, sm, label=None):
+        return (bot, label or fmt_time(sm["start"], "%d %b %Y %H:%M"), sm.get("mode", ""),
+                human_duration(sm["secs"]), money(sm["start_equity"]), money(sm["pnl"], True),
+                "-" if sm.get("rewards_kind") == "-" else
+                f"{money(sm['rewards'])} {sm.get('rewards_kind', '')}".strip(),
+                money(sm["total"], True),
+                f"{sm['roi']:+.2%}" if sm.get("roi") is not None else "-",
+                money(sm["per_h"], True) if sm.get("per_h") is not None else "-",
+                f"{sm['fills']} ({sm['buys']})")
+
+
 class App:
     """The window: one big tab per bot (PROFILES), each a full Panel, plus Update."""
     DOTS = {"running": "●", "paused": "❚❚", "starting": "●", "setup": "●", "stopping": "■",
@@ -1576,6 +1826,18 @@ class App:
             frame = ttk.Frame(self.tabs)
             self.tabs.add(frame, text=f"  {prof.title}  ")
             self.panels.append(Panel(self, frame, prof))
+        frame = ttk.Frame(self.tabs)
+        self.tabs.add(frame, text="  Results  ")
+        self.results = ResultsTab(self, frame)
+        self.tabs.bind("<<NotebookTabChanged>>", self.on_tab_changed)
+
+    def on_tab_changed(self, _event=None):
+        """Read the lifetime results when their tab is opened (at most every 10 s)."""
+        try:
+            if self.tabs.index("current") == len(self.panels) and time.time() - self.results.last > 10:
+                self.results.refresh()
+        except Exception as e:
+            print("results:", e)
 
     def check_old_bots(self, again=True):
         """Look (in the background, every minute) for bots of the old $100 / $500 tabs."""
@@ -1860,7 +2122,7 @@ def run_bot():
     log = open(prof.log, "a", encoding="utf-8", buffering=1)
     sys.stdout = sys.stderr = log
     from rewards_bot import bot as bot_mod
-    bot_mod.main(["run"])
+    bot_mod.main(["kill" if os.environ.get("KILL_SWITCH") == "1" else "run"])
 
 
 def selftest():
