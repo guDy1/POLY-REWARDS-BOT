@@ -131,19 +131,63 @@ class Bot:
             self.refuse(why if ok is False else f"Not starting live: {why}")
         if self.cfg.signature_type not in (0, 1, 2, 3):
             self.refuse("SIGNATURE_TYPE in .env must be 0, 1, 2 or 3 (see README, Live trading).")
+        short = f"{self.cfg.funder[:6]}…{self.cfg.funder[-4:]}"
         try:
             self.client = pm.make_client(self.cfg)
-            cash = self.cash()
+            cash = self.synced_cash()
         except Exception as e:
             self.refuse(f"Polymarket did not accept the wallet settings in .env: {type(e).__name__}: "
                         f"{str(e)[:200]}")
         if cash < 1:
-            self.refuse(f"The Polymarket account wallet ({self.cfg.funder[:6]}…{self.cfg.funder[-4:]}) "
-                        f"has ${cash:.2f} to trade with. Deposit pUSD on polymarket.com first, and check "
-                        "that FUNDER_ADDRESS is the wallet address shown in your Polymarket profile.")
+            # Polymarket finds the wallet from the signing key plus SIGNATURE_TYPE. A wrong type
+            # points it at another (empty) wallet, so look at the other types before giving up.
+            found = self.probe_signature_types()
+            if found is not None:
+                sig, cash = found
+                self.log.event("signature_type_detected", configured=self.cfg.signature_type,
+                               detected=sig, cash=round(cash, 2),
+                               note=f"set SIGNATURE_TYPE={sig} in .env to skip this check")
+                self.cfg.signature_type = sig
+                self.client = pm.make_client(self.cfg)
+        if cash < 1:
+            self.refuse(f"Polymarket reports $0 for the account wallet ({short}) with every "
+                        "SIGNATURE_TYPE. Check that PRIVATE_KEY is the key of the wallet you sign in to "
+                        "polymarket.com with, and FUNDER_ADDRESS is the address in your Polymarket "
+                        "profile menu. A deposit can take a few minutes to show.")
         self.log.event("live_ready", cash=round(cash, 2), bankroll=self.cfg.bankroll,
-                       signature_type=self.cfg.signature_type,
-                       funder=f"{self.cfg.funder[:6]}…{self.cfg.funder[-4:]}")
+                       signature_type=self.cfg.signature_type, funder=short)
+
+    def synced_cash(self) -> float:
+        """Ask Polymarket to refresh its cached balance first (a new deposit can read $0 until
+        then), then read it."""
+        from py_clob_client_v2 import AssetType, BalanceAllowanceParams
+        try:
+            self.client.update_balance_allowance(BalanceAllowanceParams(asset_type=AssetType.COLLATERAL))
+        except Exception as e:
+            self.log.event("balance_sync_failed", error=f"{type(e).__name__}: {str(e)[:120]}")
+        return self.cash()
+
+    def probe_signature_types(self):
+        """(signature_type, cash) of the one other type under which Polymarket sees money, or None."""
+        import copy
+        hits = []
+        for sig in (3, 2, 1, 0):
+            if sig == self.cfg.signature_type:
+                continue
+            cfg = copy.copy(self.cfg)
+            cfg.signature_type = sig
+            saved = self.client
+            try:
+                self.client = pm.make_client(cfg)
+                cash = self.synced_cash()
+            except Exception:
+                cash = 0.0
+            finally:
+                self.client = saved
+            self.log.event("signature_type_probe", signature_type=sig, cash=round(cash, 2))
+            if cash >= 1:
+                hits.append((sig, cash))
+        return hits[0] if len(hits) == 1 else None
 
     def live_region_gate(self) -> bool:
         """Re-check the location every REGION_CHECK_MIN minutes while live. Returns False when

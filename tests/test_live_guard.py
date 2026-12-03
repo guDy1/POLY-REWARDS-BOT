@@ -61,5 +61,26 @@ def test_empty_wallet_refuses(tmp_path, monkeypatch):
     monkeypatch.setattr(pm, "geoblock", lambda: {"blocked": False, "country": "PT"})
     monkeypatch.setattr(pm, "make_client", lambda cfg: FakeClient())
     monkeypatch.setattr(bot_mod.Bot, "cash", lambda self: 0.0)
-    with pytest.raises(SystemExit, match="Deposit pUSD"):
+    with pytest.raises(SystemExit, match="with every SIGNATURE_TYPE"):
         bot_mod.Bot(live_cfg(tmp_path))
+
+
+class SigClient(FakeClient):
+    def __init__(self, sig):
+        super().__init__()
+        self.sig = sig
+        self.synced = 0
+
+    def update_balance_allowance(self, params):
+        self.synced += 1
+
+
+def test_wrong_signature_type_is_detected(tmp_path, monkeypatch):
+    """The money sits in the wallet Polymarket derives for type 3; .env says 2."""
+    monkeypatch.setattr(pm, "geoblock", lambda: {"blocked": False, "country": "PT"})
+    monkeypatch.setattr(pm, "make_client", lambda cfg: SigClient(cfg.signature_type))
+    monkeypatch.setattr(bot_mod.Bot, "cash", lambda self: 24.98 if self.client.sig == 3 else 0.0)
+    b = bot_mod.Bot(live_cfg(tmp_path))                  # live_cfg uses signature_type=2
+    assert b.cfg.signature_type == 3 and b.client.sig == 3
+    log = (tmp_path / "events.jsonl").read_text()
+    assert "signature_type_detected" in log and '"cash": 24.98' in log
