@@ -10,7 +10,6 @@ state_*
 live
 paper
 paper-500
-docker-data
 update_backup
 dist
 build
@@ -18,3 +17,4 @@ build
 *.exe
 __pycache__
 .pytest_cache
+docker

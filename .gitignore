@@ -241,5 +241,6 @@ build_version.txt
 selftest.txt
 PolyRewardsBot.exe*
 
-# Docker bots (docker-compose.yml)
-docker-data/
+# Docker (docker-compose.yml; docker/ is unpacked by the exe)
+/docker/
+/live/

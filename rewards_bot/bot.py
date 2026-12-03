@@ -1128,6 +1128,8 @@ class Bot:
                 "cycles": self.cycles, "markets": len(self.infos), "error": self.last_error,
                 "bankroll": self.cfg.bankroll, "max_loss": self.cfg.max_loss,
                 "version": BOT_VERSION, **extra}
+        if os.getenv("BOT_IN_DOCKER"):   # docker-compose.yml: the panel checks the container, not the pid
+            data["docker"] = True
         try:
             tmp = self.status_file.with_suffix(".tmp")
             tmp.write_text(json.dumps(data))

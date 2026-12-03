@@ -34,6 +34,8 @@ from collections import deque
 from datetime import datetime, timezone
 from tkinter import messagebox, ttk
 
+import docker_runner
+
 # Packaged as one PolyRewardsBot.exe (PyInstaller): the same exe is the panel, and with
 # --run-bot it is the bot. Its data files live next to the exe.
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -984,6 +986,7 @@ class Panel:
         self.fills_shown = 0
         self.setting_up = False
         self.proc = None
+        self.dock = docker_runner.Watcher()      # Live tab in Docker behind Mullvad (LIVE_IN_DOCKER)
         self.font = app.font
         root = parent
 
@@ -1267,8 +1270,13 @@ class Panel:
         tree.heading("market", text=tree.heading("market", "text") + "  (click to open, right-click to copy link)")
 
     # ---- state ---------------------------------------------------------------
+    def in_docker(self):
+        return docker_runner.wanted(read_env(), self.p.key)
+
     def managed_alive(self):
         st = self.status
+        if st.get("docker"):
+            return st.get("state") in LIVE_STATES and self.dock.alive(st)
         return st.get("state") in LIVE_STATES and pid_alive(st.get("pid"))
 
     def compute_mode(self):
@@ -1331,6 +1339,8 @@ class Panel:
         st, mode = self.status, self.mode
         mname = self.bot_mode_name()
         tag = f" ({mname})" if mname else ""
+        if st.get("docker"):
+            tag += " via Docker + Mullvad"
         live_q = [m for m in self.feed.markets.values()
                   if m["status"] and m["status"][0] == "quoting" and time.time() - m["status"][2] < 300]
         nselling = sum(1 for m in live_q if selling_only(m.get("quote")))
@@ -1340,7 +1350,8 @@ class Panel:
             "running": f"●  RUNNING{tag} - quoting {nquoting} market{'s' * (nquoting != 1)}{selling_txt}",
             "paused": f"❚❚  PAUSED{tag} - orders pulled, positions still watched",
             "starting": f"●  STARTING{tag} - loading markets...",
-            "setup": "●  SETTING UP - installing packages...",
+            "setup": ("●  STARTING IN DOCKER - VPN and container..." if self.in_docker()
+                      else "●  SETTING UP - installing packages..."),
             "stopping": "■  STOPPING...",
             "stopped": "■  STOPPED",
             "crashed": "✖  STOPPED WITH AN ERROR",
@@ -1819,6 +1830,9 @@ class Panel:
         remove(self.p.stop_file)
         self.setting_up = True
         self.tick_now()
+        if self.in_docker():
+            self.start_docker(mode_env, dry, short)
+            return
 
         def work():
             err = None if FROZEN else self.ensure_packages(short == "live")
@@ -1911,6 +1925,40 @@ class Panel:
         self.root.after(4000, self.check_early_exit)
         self.tick_now()
 
+    def start_docker(self, mode_env, dry, short):
+        """Start the bot in Docker behind Mullvad: same settings, same files, its own network."""
+        secs = DURATIONS.get(self.duration.get(), 0)
+        self.pushed_duration = self.duration.get()
+        env = dict(self.p.settings())
+        env.update(MODE=mode_env, DRY_RUN=dry, RUN_FOR_S=str(secs), PYTHONUNBUFFERED="1")
+        try:
+            if os.path.getsize(self.p.log) > LOG_ROTATE_BYTES:
+                os.replace(self.p.log, self.p.log.replace(".log", ".previous.log"))
+        except OSError:
+            pass
+        header = (f"\n===== {self.p.title} started from control panel {datetime.now():%Y-%m-%d %H:%M:%S} "
+                  f"({self.mode_var.get()}, {self.duration.get()}; {self.p.summary()}) =====\n")
+        status = {"state": "starting", "pid": 0, "docker": True, "mode": short, "started": time.time(),
+                  "updated": time.time(), "duration": secs}
+        self.dock.running = None                 # forget the last answer: a new container
+
+        def work():
+            err = docker_runner.start(BASE_DIR, BUNDLE_DIR, FROZEN, env, self.p.log, header,
+                                      self.p.status_file, status)
+            self.root.after(0, lambda: self._after_docker(err))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _after_docker(self, err):
+        self.setting_up = False
+        self.stop_requested_at = None
+        if err:
+            with open(self.p.status_file, "w", encoding="utf-8") as f:
+                json.dump({"state": "crashed", "docker": True, "error": err.splitlines()[-1][:200],
+                           "updated": time.time()}, f)
+            messagebox.showerror("Could not start the bot in Docker", err)
+        self.tick_now()
+
     def check_early_exit(self):
         """The bot exits right away on a bad .env or an active stop-loss: say why."""
         proc = self.proc
@@ -1949,7 +1997,11 @@ class Panel:
             remove(self.p.pause_file)
             self.stop_requested_at = time.time()
             if self.mode == "starting":
-                force_kill(int(self.status.get("pid", 0)))
+                if self.status.get("docker"):
+                    threading.Thread(target=docker_runner.stop_container,
+                                     args=(BASE_DIR, BUNDLE_DIR, FROZEN), daemon=True).start()
+                else:
+                    force_kill(int(self.status.get("pid", 0)))
         self.tick_now()
 
     def archive_state(self):
@@ -2012,6 +2064,19 @@ class Panel:
         env.update(self.p.settings())
         env.update(MODE="", DRY_RUN="false", KILL_SWITCH="1", PYTHONUNBUFFERED="1")
         env.pop("BANKROLL", None)
+        if self.in_docker():                 # sell through the VPN too, from a one-off container
+            try:
+                settings = dict(self.p.settings())
+                settings.pop("BANKROLL", None)
+                with open(self.p.log, "a", encoding="utf-8") as log:
+                    log.write(f"\n===== KILL SWITCH from control panel {datetime.now():%Y-%m-%d %H:%M:%S} "
+                              "(Docker + Mullvad): cancel all orders, sell every position =====\n")
+                docker_runner.kill(BASE_DIR, BUNDLE_DIR, FROZEN, settings, self.p.log)
+            except OSError as e:
+                messagebox.showerror("Kill switch failed to start", repr(e))
+                return
+            self.kill_started = time.time()
+            return
         if FROZEN:
             args = [sys.executable, "--run-bot"] + self.p.bot_args()
         else:
