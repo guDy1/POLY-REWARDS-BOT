@@ -2065,16 +2065,20 @@ class Panel:
         env.update(MODE="", DRY_RUN="false", KILL_SWITCH="1", PYTHONUNBUFFERED="1")
         env.pop("BANKROLL", None)
         if self.in_docker():                 # sell through the VPN too, from a one-off container
-            try:
-                settings = dict(self.p.settings())
-                settings.pop("BANKROLL", None)
-                with open(self.p.log, "a", encoding="utf-8") as log:
-                    log.write(f"\n===== KILL SWITCH from control panel {datetime.now():%Y-%m-%d %H:%M:%S} "
-                              "(Docker + Mullvad): cancel all orders, sell every position =====\n")
-                docker_runner.kill(BASE_DIR, BUNDLE_DIR, FROZEN, settings, self.p.log)
-            except OSError as e:
-                messagebox.showerror("Kill switch failed to start", repr(e))
-                return
+            settings = dict(self.p.settings())
+            settings.pop("BANKROLL", None)
+
+            def work():                      # may first wait for Docker Desktop to open
+                try:
+                    with open(self.p.log, "a", encoding="utf-8") as log:
+                        log.write(f"\n===== KILL SWITCH from control panel {datetime.now():%Y-%m-%d %H:%M:%S} "
+                                  "(Docker + Mullvad): cancel all orders, sell every position =====\n")
+                    docker_runner.kill(BASE_DIR, BUNDLE_DIR, FROZEN, settings, self.p.log)
+                except OSError as e:
+                    msg = str(e)
+                    self.root.after(0, lambda: messagebox.showerror("Kill switch failed to start", msg))
+
+            threading.Thread(target=work, daemon=True).start()
             self.kill_started = time.time()
             return
         if FROZEN:

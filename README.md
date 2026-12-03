@@ -144,7 +144,7 @@ same files in `live\`. The status line says "via Docker + Mullvad" while it runs
 
 Setup (once):
 
-1. Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) (WSL 2 backend) and leave it running.
+1. Install [Docker Desktop](https://docs.docker.com/desktop/setup/install/windows-install/) (WSL 2 backend). You don't need to open it: Start opens it if it isn't running and waits for it.
 2. In your Mullvad account open **WireGuard configuration**, generate a key and download one Linux config file.
 3. In `.env` next to the exe set `MULLVAD_WG_PRIVATE_KEY` (the file's `PrivateKey`), `MULLVAD_WG_ADDRESSES` (its IPv4
    `Address`, e.g. `10.64.12.34/32`), `MULLVAD_COUNTRIES` (e.g. `Netherlands`) and optionally `MULLVAD_CITIES`. Write no
