@@ -273,3 +273,24 @@ def test_sell_only_markets_are_not_counted_as_quoting():
     assert not cp.selling_only({"pos_yes": 0, "quotes": ["BUY YES 20@0.12"]})
     assert not cp.selling_only({"pos_yes": 20, "quotes": ["SELL YES 20@0.14", "BUY NO 20@0.85"]})
     assert not cp.selling_only({"pos_yes": 0, "quotes": []})
+
+
+def test_lifetime_rewards_count_each_day_once():
+    ev = [{"event": "rewards", "date": "2026-12-03", "data": [{"earnings": 1.0}], "_epoch": 1},
+          {"event": "rewards", "date": "2026-12-03", "data": [{"earnings": 2.1}], "_epoch": 5},
+          {"event": "rewards", "date": "2026-12-02", "data": [{"earnings": 0.5}], "_epoch": 3}]
+    assert cp.lifetime_paid(ev) == {"2026-12-03": 2.1, "2026-12-02": 0.5}
+    t = cp.ResultsTab.totals([
+        {"secs": 60, "pnl": -1, "rewards": 2.1, "total": 1.1, "fills": 0, "buys": 0, "start_equity": 25,
+         "start": 0, "paid_days": {"2026-12-03": 2.1}},
+        {"secs": 60, "pnl": -1, "rewards": 2.5, "total": 1.5, "fills": 0, "buys": 0, "start_equity": 25,
+         "start": 1, "paid_days": {"2026-12-03": 2.5}}])
+    assert t["rewards"] == 2.5 and t["total"] == 0.5          # not 2.1 + 2.5
+
+
+def test_wallet_trading_pnl_counts_closed_and_open():
+    h = {"closed": [{"pnl": -4.6}, {"pnl": -0.2}],
+         "open": [{"slug": "m", "token": "NO", "size": 10, "buy": 0.5, "now_price": None}]}
+    markets = {"m": {"quote": {"mid": 0.6}}}                  # NO at 0.4
+    assert cp.hist_trading(h, markets) == pytest.approx(-4.8 - 1.0)
+    assert cp.hist_trading(h, {}) is None

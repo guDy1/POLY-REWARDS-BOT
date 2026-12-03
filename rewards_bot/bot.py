@@ -88,7 +88,7 @@ class Bot:
         self.exiting: set[str] = set()
         self.budgets: dict[str, float] = {}       # market -> its share of the money (by est. $/day per $, max 40% each)
         self.excluded: dict[str, float] = {}      # picks the bot can't quote -> left out of scans until
-        self.pos_stop_until: dict[str, float] = {}    # market -> no buying there until (after a position stop)
+        self.pos_stop_until: dict[str, float] = {}    # market -> no buying there until (after a position stop or hedge)
         self.pos_stop_fired: dict[str, float] = {}    # token -> when its position stop last sold
         self.held_since: dict[str, float] = {}        # token -> when the bot first saw shares held
         self.fill_time: dict[str, float] = {}         # token -> when the live feed saw our last buy fill
@@ -779,12 +779,16 @@ class Bot:
                     continue
                 entry = self.entry.get(token)
                 self.pos_stop_fired[token] = now
+                # like a position stop: no new buys in this market for 30 min (on Dec 3 the bot
+                # bid again in the SpaceX market seconds after hedging out of it)
+                self.pos_stop_until[cid] = now + self.POS_STOP_PAUSE_S
                 self.cancel_market(info, "hedge after fill")
                 self.log.event("hedge", market=info.slug, token=name, size=round(size, 4),
                                entry=round(entry, 4) if entry else None, bid=round(bid, 4),
                                held_min=round((now - since) / 60, 1),
                                result=round((bid - entry) * size, 2) if entry else None,
-                               note="not sold at entry + 1c in time: selling at market")
+                               note="not sold at entry + 1c in time: selling at market; "
+                                    "no buys here for 30 min")
                 if self.client is not None:
                     row = {"token_id": token, "condition_id": cid, "slug": info.slug, "outcome": name,
                            "size": size, "price": bid}
@@ -1073,12 +1077,15 @@ class Bot:
             sides = {q.token for q in wanted if q.side == "BUY"} | \
                 ({"YES"} if yes_pos > 0.01 else set()) | ({"NO"} if no_pos > 0.01 else set())
             depth = min((exit_depth(book, t) for t in sides), default=None)
+            depth1 = min((exit_depth(book, t, 0.01) for t in sides), default=None)
             self.log.event("quote", market=info.slug, mid=round(book.mid, 4), pos_yes=yes_pos, pos_no=no_pos,
                            quotes=[f"{q.side} {q.token} {q.size:g}@{q.price:g}" for q in wanted],
                            cancelled=len(cancel), posted=len(post), ok=sum(1 for p in posted if p),
                            est_share=round(share, 3), est_reward_day=round(share * info.daily_rate, 2),
                            min_size=info.min_size,
+                           pool_day=round(info.daily_rate, 2),
                            **({"exit_depth": round(depth, 2)} if depth is not None else {}),
+                           **({"exit_depth_1c": round(depth1, 2)} if depth1 is not None else {}),
                            **({"yes_entry": round(self.entry[info.yes_token], 4)} if yes_pos > 0.01
                               and self.entry.get(info.yes_token) else {}),
                            **({"no_entry": round(self.entry[info.no_token], 4)} if no_pos > 0.01
@@ -1205,11 +1212,19 @@ class Bot:
 
 
 def _bot_version() -> str:
-    """The exe's version ("1.30") when packaged, "" from source."""
+    """The exe's version ("1.34") when packaged, "" from source. In Docker the exe's
+    build_version.txt is copied next to rewards_bot/ (the updater is not in the image)."""
     try:
         import updater
-        return updater.running_version()
+        v = updater.running_version()
+        if v:
+            return v
     except Exception:
+        pass
+    try:
+        path = Path(__file__).resolve().parent.parent / "build_version.txt"
+        return path.read_text(encoding="utf-8").splitlines()[0].strip()
+    except (OSError, IndexError):
         return ""
 
 

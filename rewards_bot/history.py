@@ -170,7 +170,10 @@ def round_trips(trades: list[dict], positions: list[dict] | None = None,
             continue
         price = _f(p.get("current_price"), None) if p else None
         if p and p.get("redeemable"):
-            close(tid, n, price if price is not None else 0.0, int(now), "resolved, not redeemed")
+            # closed when the market resolved (Polymarket's last event on it), not "now": the
+            # row's date and hold time must not move every time the history reloads
+            when = int(_f(p.get("last_event_at"), 0) or now)
+            close(tid, n, price if price is not None else 0.0, when, "resolved, not redeemed")
             continue
         cost = sum(l["size"] * l["price"] for l in q)
         open_rows.append({"opened": q[0]["ts"], "slug": q[0]["slug"], "token": q[0]["token"],
@@ -197,3 +200,47 @@ def fill_status(slug: str, token: str, ts: float, closed: list[dict], open_rows:
         return ""
     sign = "+" if best["pnl"] >= 0 else "-"
     return f"closed @ {best['sell']:g} ({best['how']}): {sign}${abs(best['pnl']):.2f}"
+
+
+def reward_windows(quotes: list[dict], closed: list[dict], open_rows: list[dict],
+                   now: float | None = None, max_gap: float = 120.0) -> None:
+    """Estimated rewards per trade, from the bot's quote events ({market, _epoch, est_reward_day}):
+    what quoting that market earned (the bot's estimate, $/day over the time between quotes,
+    gaps over `max_gap` not counted) from the previous trade's close there up to this trade's
+    close (open rows: up to now). Adds "est_rewards" to each row."""
+    now = now or time.time()
+    by_slug: dict[str, list] = {}
+    for q in quotes:
+        rate = q.get("est_reward_day")
+        if isinstance(rate, (int, float)) and q.get("market"):
+            by_slug.setdefault(q["market"], []).append((_f(q.get("_epoch")), float(rate)))
+    cum: dict[str, list] = {}
+    for slug, pts in by_slug.items():
+        pts.sort()
+        acc, out = 0.0, [(pts[0][0], 0.0)]
+        for (t0, r0), (t1, _) in zip(pts, pts[1:]):
+            if 0 < t1 - t0 <= max_gap:
+                acc += r0 * (t1 - t0) / 86400
+            out.append((t1, acc))
+        cum[slug] = out
+
+    def upto(slug, t):
+        pts = cum.get(slug)
+        if not pts or t < pts[0][0]:
+            return 0.0
+        lo, hi = 0, len(pts) - 1
+        while lo < hi:                       # last point at or before t
+            mid = (lo + hi + 1) // 2
+            if pts[mid][0] <= t:
+                lo = mid
+            else:
+                hi = mid - 1
+        return pts[lo][1]
+
+    rows = [(r["closed"] or now, r) for r in closed] + [(now, r) for r in open_rows]
+    last: dict[str, float] = {}
+    for t, r in sorted(rows, key=lambda x: x[0]):
+        slug = r.get("slug", "")
+        start = last.get(slug, float("-inf"))
+        r["est_rewards"] = round(max(0.0, upto(slug, t) - (upto(slug, start) if start > float("-inf") else 0.0)), 4)
+        last[slug] = t
