@@ -62,6 +62,7 @@ class QuoteSettings:
     max_market_usd: float = 50.0  # cap on cash committed to buy orders in one market
     max_buy_price: float = 0.90   # never buy a token priced above this
     exit_edge: float = 0.01       # sell held shares at no less than (average buy price + this)
+    fill_budget: bool = False     # make orders bigger than the minimum to use max_market_usd
 
 
 def floor_tick(p: float, tick: float) -> float:
@@ -111,6 +112,21 @@ def desired_quotes(book: Book, params: RewardParams, tick: float, yes_pos: float
 
     quotes: list[Quote] = []
     budget = settings.max_market_usd
+    # Never add to a token already held (no averaging down): a market holds at most one
+    # minimum-size fill per side, which caps one-leg exposure. Buying the other token is still
+    # allowed, since a Yes+No pair is worth $1 and takes risk off.
+    buy_yes = yes_pos <= 0.01 and no_pos < min_order and 0 < bid < 1 \
+        and bid <= settings.max_buy_price + EPS
+    buy_no = no_pos <= 0.01 and yes_pos < min_order and 0 < ask < 1 \
+        and 1 - ask <= settings.max_buy_price + EPS
+    yes_size = no_size = size
+    if settings.fill_budget and (buy_yes or buy_no):
+        # Spend this market's budget: split it over the buy sides, never below the minimum size.
+        per_side = budget / (int(buy_yes) + int(buy_no))
+        if buy_yes:
+            yes_size = max(size, math.floor(per_side / bid + EPS))
+        if buy_no:
+            no_size = max(size, math.floor(per_side / round(1 - ask, 6) + EPS))
 
     # Bid side.
     if no_pos >= min_order:
@@ -119,10 +135,12 @@ def desired_quotes(book: Book, params: RewardParams, tick: float, yes_pos: float
         if no_entry is not None:
             px = max(px, ceil_tick(no_entry + settings.exit_edge, tick))
         quotes.append(Quote("NO", "SELL", round(min(px, 1 - tick), 6), math.floor(no_pos * 100) / 100))
-    elif 0 < bid < 1 and bid <= settings.max_buy_price + EPS:
-        cost = size * bid
+    elif buy_yes:
+        cost = yes_size * bid
+        if cost > budget + EPS:
+            yes_size, cost = size, size * bid
         if cost <= budget + EPS:
-            quotes.append(Quote("YES", "BUY", bid, size))
+            quotes.append(Quote("YES", "BUY", bid, yes_size))
             budget -= cost
 
     # Ask side.
@@ -131,11 +149,13 @@ def desired_quotes(book: Book, params: RewardParams, tick: float, yes_pos: float
         if yes_entry is not None:
             px = max(px, ceil_tick(yes_entry + settings.exit_edge, tick))
         quotes.append(Quote("YES", "SELL", round(min(px, 1 - tick), 6), math.floor(yes_pos * 100) / 100))
-    elif 0 < ask < 1 and 1 - ask <= settings.max_buy_price + EPS:
+    elif buy_no:
         no_price = round(1 - ask, 6)
-        cost = size * no_price
+        cost = no_size * no_price
+        if cost > budget + EPS:
+            no_size, cost = size, size * no_price
         if cost <= budget + EPS:
-            quotes.append(Quote("NO", "BUY", no_price, size))
+            quotes.append(Quote("NO", "BUY", no_price, no_size))
             budget -= cost
     return quotes
 

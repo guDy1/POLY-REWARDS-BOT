@@ -89,6 +89,7 @@ class Bot:
         self.last_scan = 0.0
         self.picks: list[str] = []
         self.exiting: set[str] = set()
+        self.budgets: dict[str, float] = {}       # market -> its share of the money (by pool size)
         self.excluded: dict[str, float] = {}      # picks the bot can't quote -> left out of scans until
         self.pos_stop_until: dict[str, float] = {}    # market -> no buying there until (after a position stop)
         self.pos_stop_fired: dict[str, float] = {}    # token -> when its position stop last sold
@@ -435,6 +436,7 @@ class Bot:
         result["next_scan"] = self.last_scan + self.cfg.scan_every_min * 60
         scanner.save(self.cfg.state_dir, result)
         self.picks = list(result["picks"])
+        self.budgets = dict(result.get("budgets") or {})
         self.last_info = 0.0                      # load the new picks' details now
 
     def active_ids(self) -> list[str]:
@@ -680,7 +682,8 @@ class Bot:
             self.log.event("settings_error", error=f"could not read live_settings.json: {e}"[:200])
             return
         c = self.cfg
-        before = {"bankroll": c.bankroll, "reserve": c.reserve, "max_market_usd": c.max_market_usd,
+        before = {"bankroll": c.bankroll, "max_markets": c.max_markets, "reserve": c.reserve,
+                  "max_market_usd": c.max_market_usd,
                   "max_loss": c.max_loss, "position_stop": c.position_stop or "off",
                   "run_for_s": c.run_for_s}
         try:
@@ -701,6 +704,11 @@ class Bot:
                     raise ValueError("bankroll under $5")
             else:
                 base = c.bankroll
+            if new.get("max_markets") not in (None, ""):
+                markets = int(float(new["max_markets"]))
+                if not 1 <= markets <= 20:
+                    raise ValueError("max markets must be 1 to 20")
+                c.max_markets = markets
         except ValueError as e:
             self.log.event("settings_error", error=f"not applied: {e}"[:200])
             return
@@ -711,11 +719,14 @@ class Bot:
         if "run_for_s" in new:
             secs = float(new.get("run_for_s") or 0)
             c.run_for_s = 0.0 if secs <= 0 else (time.time() - self.started_at) + secs
-        after = {"bankroll": c.bankroll, "reserve": c.reserve, "max_market_usd": c.max_market_usd,
+        after = {"bankroll": c.bankroll, "max_markets": c.max_markets, "reserve": c.reserve,
+                 "max_market_usd": c.max_market_usd,
                  "max_loss": c.max_loss, "position_stop": c.position_stop or "off",
                  "run_for_s": c.run_for_s}
         changed = {k: f"{before[k]:g} -> {after[k]:g}" if isinstance(after[k], float)
                    else f"{before[k]} -> {after[k]}" for k in after if before[k] != after[k]}
+        if c.auto_markets and ({"bankroll", "max_markets", "max_market_usd"} & set(changed)):
+            self.last_scan = 0.0               # pick and split the money again with the new settings
         if "run_for_s" in changed:
             secs = float(new.get("run_for_s") or 0)
             changed["run_for_s"] = "until Stop" if secs <= 0 else f"{secs / 3600:g} h from now"
@@ -874,7 +885,12 @@ class Bot:
             # but doesn't buy more there, so a market never holds more than MAX_MARKET_USD.
             held_cost = held_value(yes_pos, no_pos, self.entry.get(info.yes_token),
                                    self.entry.get(info.no_token), book.mid)
-            self.settings.max_market_usd = max(0.0, min(self.cfg.max_market_usd - held_cost, available))
+            # With the scanner's picks, each market's money is set by how big its reward pool is
+            # (scanner.allocate) and orders grow to use it; otherwise an equal MAX_MARKET_USD.
+            cap = self.budgets.get(cid) if self.cfg.size_by_pool and cid in self.budgets \
+                else self.cfg.max_market_usd
+            self.settings.fill_budget = self.cfg.size_by_pool and cid in self.budgets
+            self.settings.max_market_usd = max(0.0, min(cap - held_cost, available))
             wanted = desired_quotes(book, params, info.tick, yes_pos, no_pos, self.settings, info.min_order,
                                     yes_entry=self.entry.get(info.yes_token), no_entry=self.entry.get(info.no_token))
             if cid in self.exiting or self.pos_stop_until.get(cid, 0) > time.time():
@@ -1034,7 +1050,7 @@ class Bot:
 
 
 def _bot_version() -> str:
-    """The exe's version ("1.24") when packaged, "" from source."""
+    """The exe's version ("1.25") when packaged, "" from source."""
     try:
         import updater
         return updater.running_version()

@@ -180,6 +180,17 @@ real maker fills over 7 days (24 h window, exits at entry + 1c), every stop lowe
 -18c instead of -26c) but not the worst case (-42c), because prices that crash usually gap past the stop. Most dips
 against a maker bounce back, and the stop sells them at the low.
 
+**No averaging down.** Once the bot holds shares of a token it only offers them for sale (at entry + 1c or better) and
+never bids for more of that token, so one market holds at most one fill per side. Buying the other token of the same
+market is still allowed, since a Yes+No pair is worth $1. (Before v1.25 a market could keep buying until its budget
+was used, e.g. 20 G2 Yes at 13c and then 20 more at 10c.)
+
+**Money split by reward pool.** **Max markets** (default 4) sets how many markets the scanner picks. Each pick first
+gets what its minimum order costs, then the rest of the bankroll is shared in proportion to the markets' reward pools
+($/day), and orders grow to use it (bigger orders earn a bigger share of the pool). `SIZE_BY_POOL=false` goes back to
+minimum-size orders and an equal split. All the boxes (Run for, Bankroll, Stop-loss, Position stop, Max markets) are
+saved as the defaults for next time on every change, and updates keep them (`panel_settings.json`).
+
 Live trading keeps every paper-test rule: the jump guard, selling filled shares at entry + 1c or better, no buys
 above 0.90, the share cap, and the stop-loss.
 

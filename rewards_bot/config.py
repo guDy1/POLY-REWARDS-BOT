@@ -75,6 +75,7 @@ class Config:
     bankroll_all: bool = False      # BANKROLL=all: live, use the whole account balance (sized at start)
     kill: bool = False              # the panel's Kill switch: sell everything, then exit
     stop_loss: str = ""             # with BANKROLL=all: "10%" of the balance or a dollar amount
+    size_by_pool: bool = True       # split the money over markets by reward pool, bigger orders in better pools
     position_stop: str = ""         # sell one position at market this far under its entry ("5c", "30%"); "" = off
     reserve: float = 15.0           # $ never committed to orders
     max_loss: float = 10.0          # stop everything when equity falls this far below the start
@@ -124,6 +125,7 @@ def load(markets_path: str = "markets.json") -> Config:
         bankroll=0.0 if os.getenv("BANKROLL", "").strip().lower() == "all" else _f("BANKROLL", 100.0),
         stop_loss=os.getenv("STOP_LOSS", "").strip(),
         position_stop=os.getenv("POSITION_STOP", "").strip(),
+        size_by_pool=os.getenv("SIZE_BY_POOL", "true").strip().lower() not in ("0", "false", "no", "off"),
         reserve=_f("RESERVE", 15.0),
         max_loss=_f("MAX_LOSS", 10.0),
         max_market_usd=_f("MAX_MARKET_USD", 50.0),

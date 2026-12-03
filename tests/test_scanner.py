@@ -138,3 +138,13 @@ def test_scan_rechecks_the_pool_on_the_market_page_and_skips_excluded(monkeypatc
     assert out["picks"] == ["b"]
     skips = {r["slug"]: r.get("skip") for r in out["candidates"]}
     assert skips["cut"] == "pool now $5/day" and "skipped by the bot" in skips["excluded"]
+
+
+def test_money_is_split_by_pool_size():
+    from rewards_bot.scanner import allocate
+    picks = [{"condition_id": "a", "cost": 4.0, "pool_day": 100},
+             {"condition_id": "b", "cost": 2.0, "pool_day": 50},
+             {"condition_id": "c", "cost": 3.0, "pool_day": 50}]
+    b = allocate(picks, 21.0)                 # 12 left after the minimums: 6 / 3 / 3
+    assert b == {"a": 10.0, "b": 5.0, "c": 6.0}
+    assert allocate([], 10) == {}

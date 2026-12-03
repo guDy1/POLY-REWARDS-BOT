@@ -237,12 +237,13 @@ def test_panel_sends_settings_to_a_running_bot(tmp_path):
     fake = types.SimpleNamespace(
         mode="running", p=p, push_after=None, pushed_duration="Until I press Stop",
         bank_var=var("Whole balance"), stop_var=var("$3"), pstop_var=var("off"),
-        duration=var("6 hours"), mode_var=var("Live (REAL MONEY)"))
+        duration=var("6 hours"), mode_var=var("Live (REAL MONEY)"), markets_var=var("5"))
     fake.parse_choice = lambda: cp.Panel.parse_choice(fake)
+    fake.parse_markets = lambda: cp.Panel.parse_markets(fake)
     fake.choice_error = lambda short=None: cp.Panel.choice_error(fake, short)
     fake.save_choice = lambda: None
     cp.Panel.push_settings(fake)
     with open(os.path.join(p.state_dir, "live_settings.json")) as f:
         sent = json.load(f)
     assert sent["bankroll"] == "all" and sent["stop_loss"] == "$3" and sent["position_stop"] == ""
-    assert sent["run_for_s"] == 6 * 3600
+    assert sent["run_for_s"] == 6 * 3600 and sent["max_markets"] == 5

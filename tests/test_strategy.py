@@ -110,3 +110,27 @@ def test_held_shares_are_not_sold_below_entry_plus_1c():
     # No shares bought at 0.60 (market No bid side is at 0.55): offer at 0.61
     q = desired_quotes(book(), P, 0.01, yes_pos=0, no_pos=50, settings=S, no_entry=0.60)
     assert ("NO", "SELL", 0.61) in [x.key() for x in q]
+
+
+def test_never_adds_to_a_token_already_held():
+    from rewards_bot.strategy import Book, RewardParams, QuoteSettings, desired_quotes
+    book = Book(bids=[(0.10, 500)], asks=[(0.12, 500)])
+    params = RewardParams(20, 3.5, 50)
+    s = QuoteSettings(max_market_usd=6)
+    # holding 20 YES (bought at 0.13): sell them, and no new YES bid at 0.10 (no averaging down)
+    q = desired_quotes(book, params, 0.01, 20, 0, s, 5, yes_entry=0.13)
+    assert [(x.token, x.side) for x in q] == [("YES", "SELL")]
+    # flat: a YES bid as before
+    q = desired_quotes(book, params, 0.01, 0, 0, s, 5)
+    assert ("YES", "BUY") in [(x.token, x.side) for x in q]
+
+
+def test_orders_grow_to_use_a_bigger_budget():
+    from rewards_bot.strategy import Book, RewardParams, QuoteSettings, desired_quotes
+    book = Book(bids=[(0.20, 500)], asks=[(0.22, 500)])
+    params = RewardParams(20, 3.5, 50)
+    q = desired_quotes(book, params, 0.01, 0, 0, QuoteSettings(max_market_usd=10, fill_budget=True), 5)
+    yes = [x for x in q if x.token == "YES"][0]
+    assert yes.size == 25            # $5 per side / 0.20, more than the 20-share minimum
+    q = desired_quotes(book, params, 0.01, 0, 0, QuoteSettings(max_market_usd=10), 5)
+    assert [x for x in q if x.token == "YES"][0].size == 20
