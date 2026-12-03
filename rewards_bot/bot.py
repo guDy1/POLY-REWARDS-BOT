@@ -100,6 +100,8 @@ class Bot:
         self.last_region = 0.0
         self.region_ok = True
         self.refused = False
+        self.held = None              # live: shares per token at the last cycle (fill detection)
+        self.held_entry = {}
         self.sig_checked = False      # deposit wallet: signature format checked on Polygon
         self.sig_rejects = 0          # orders Polymarket rejected for their signature, in a row
         if not cfg.dry_run:
@@ -438,6 +440,39 @@ class Bot:
             val += pos.get(info.yes_token, 0) * mid + pos.get(info.no_token, 0) * (1 - mid)
         return val
 
+    def note_live_fills(self, pos: dict[str, float], mids: dict[str, float]):
+        """Live: log a "fill" whenever the shares held in one of our markets change, so the panel's
+        Fills tab and the event log show real fills (paper mode logs its own). Buys are priced
+        from the change in Polymarket's average price; sells, which do not move it, at the mid."""
+        tokens = {}
+        for cid, info in self.infos.items():
+            tokens[info.yes_token] = (info, "YES", cid)
+            tokens[info.no_token] = (info, "NO", cid)
+        prev, prev_entry = self.held, self.held_entry
+        self.held = {t: pos.get(t, 0.0) for t in tokens}
+        self.held_entry = {t: self.entry.get(t) for t in tokens}
+        if prev is None:                       # first look: what we hold now is the starting point
+            return
+        for t, (info, outcome, cid) in tokens.items():
+            if t not in prev:                  # a market that just joined: nothing to compare yet
+                continue
+            new, old = self.held[t], prev[t]
+            delta = new - old
+            if abs(delta) < 0.01:
+                continue
+            price = None
+            if delta > 0:
+                a_new, a_old = self.held_entry.get(t), prev_entry.get(t) or 0.0
+                if a_new:
+                    price = (a_new * new - a_old * old) / delta
+            elif cid in mids:
+                mid = mids[cid]
+                price = mid if outcome == "YES" else 1 - mid
+            self.log.event("fill", market=info.slug, token=outcome, side="BUY" if delta > 0 else "SELL",
+                           size=round(abs(delta), 4),
+                           price=round(price, 4) if price is not None and 0 < price < 1 else None,
+                           held=round(new, 4))
+
     def sleep_slice(self) -> float:
         """How long to sleep between looks at the clock: short enough that a 0.5 s fast check
         really runs every ~0.5 s, and never longer than 0.5 s so Stop / Pause act quickly."""
@@ -501,6 +536,9 @@ class Bot:
                     mids[cid] = books[cid].mid
             except Exception as e:
                 self.log.event("book_error", market=info.slug, error=str(e))
+
+        if self.paper is None and self.client is not None:
+            self.note_live_fills(pos, mids)
 
         # Stop-loss on marked equity (rewards are tracked separately and not counted here).
         eq = self.equity(cash, pos, mids)

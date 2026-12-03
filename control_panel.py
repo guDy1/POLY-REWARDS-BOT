@@ -506,7 +506,8 @@ class EventFeed:
         self.last_epoch = max(self.last_epoch, ep)
         slug = rec.get("market")
         m = self.markets.setdefault(slug, {"quote": None, "status": None, "seen": 0.0}) if slug \
-            and ev in ("quote", "skip", "pulled", "paper_fill", "paper_merge", "dropped", "exit_only") \
+            and ev in ("quote", "skip", "pulled", "paper_fill", "fill", "paper_merge", "dropped",
+                       "exit_only") \
             else None
         if m is not None:
             m["seen"] = max(m["seen"], ep)
@@ -521,7 +522,7 @@ class EventFeed:
             m["status"] = ("dropped", "", ep)
         elif ev == "exit_only":
             m["exiting"] = True
-        elif ev == "paper_fill":
+        elif ev in ("paper_fill", "fill"):
             self.fills.append(rec)
         elif ev == "rewards":
             self.paid[rec.get("date", "?")] = paid_total(rec.get("data"))
@@ -621,11 +622,14 @@ def describe(rec):
     if ev == "quote":
         details = ", ".join(rec.get("quotes") or []) or "no quotes"
         details += f"   (mid {rec.get('mid')}, est. ${rec.get('est_reward_day', 0)}/day)"
-    elif ev == "paper_fill":
-        details = (f"{rec.get('side')} {rec.get('size')} {rec.get('token')} @ {rec.get('price')}")
+    elif ev in ("paper_fill", "fill"):
+        details = (f"{rec.get('side')} {rec.get('size')} {rec.get('token')} @ "
+                   f"{rec.get('price') if rec.get('price') is not None else '?'}")
+        if ev == "fill" and rec.get("held") is not None:
+            details += f"   (now holding {rec['held']:g})"
     else:
         details = ", ".join(f"{k}={v}" for k, v in rec.items() if k not in skip)
-    names = {"skip": "Skipped", "pulled": "Orders pulled", "paper_fill": "Fill (paper)",
+    names = {"skip": "Skipped", "pulled": "Orders pulled", "paper_fill": "Fill (paper)", "fill": "Fill",
              "paper_merge": "Merged Yes+No", "STOP_LOSS": "STOP-LOSS", "baseline": "Baseline set",
              "step_error": "Error", "book_error": "Book error", "info_error": "Info error",
              "paused": "Paused", "resumed": "Resumed", "stop_requested": "Stop requested",
@@ -1216,7 +1220,7 @@ class Panel:
         if ev in QUIET_EVENTS and not self.show_quotes.get():
             return
         tag = "bad" if ev in ("STOP_LOSS", "step_error", "post_failed", "book_error",
-                              "info_error") else "good" if ev in ("paper_fill", "start",
+                              "info_error") else "good" if ev in ("paper_fill", "fill", "start",
                                                                   "resumed") \
             else "quiet" if ev in QUIET_EVENTS else ""
         self.ev_tree.insert("", 0, values=describe(rec), tags=(tag,))
