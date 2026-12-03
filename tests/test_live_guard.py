@@ -256,3 +256,10 @@ def test_market_info_reads_the_protocol(monkeypatch):
     assert pm.market_info("c").protocol == "v2"
     m.pop("version")
     assert pm.market_info("c").protocol == "v1"
+
+
+def test_open_orders_are_described_from_the_clob():
+    o = {"side": "BUY", "asset_id": "21", "original_size": "20", "size_matched": "5", "price": "0.15"}
+    assert bot_mod.describe_order(o, {"YES": "21", "NO": "22"}) == "BUY YES 15@0.15"
+    assert bot_mod.describe_order({"side": "SELL", "outcome": "No", "original_size": "10", "price": "0.9"},
+                                  {"YES": "1", "NO": "2"}) == "SELL NO 10@0.9"
