@@ -328,3 +328,31 @@ def test_min_buy_price_rule_is_off_by_default():
     rules = cp.rule_defaults()
     rules["MIN_BUY_PRICE"] = {"on": True, "value": 0.2}
     assert cp.rules_env(rules)["MIN_BUY_PRICE"] == "0.2"
+
+
+def test_session_paid_counts_rewards_from_the_reset_on():
+    import control_panel as cp
+    ep = lambda s: cp.to_epoch(s)
+
+    def r(ts, date, v):
+        return {"event": "rewards", "date": date, "_epoch": ep(ts), "data": [{"earnings": v}]}
+    ev = [r("2026-12-02T23:00:00Z", "2026-12-02", 1.5),
+          r("2026-12-03T20:00:00Z", "2026-12-03", 3.0),     # before the reset at 21:00
+          r("2026-12-03T21:05:00Z", "2026-12-02", 1.5),
+          r("2026-12-03T21:05:00Z", "2026-12-03", 3.1),
+          r("2026-12-03T23:00:00Z", "2026-12-03", 3.6),
+          r("2026-12-04T01:00:00Z", "2026-12-04", 0.4)]
+    out = cp.session_paid(ev, ep("2026-12-03T21:00:00Z"))
+    assert out == {"2026-12-03": pytest.approx(0.6), "2026-12-04": pytest.approx(0.4)}
+    assert cp.session_paid(ev, None) == {}
+    # No reading before the reset: the session's first reading of that day is the baseline.
+    assert cp.session_paid(ev[3:], ep("2026-12-03T21:00:00Z"))["2026-12-03"] == pytest.approx(0.5)
+
+
+def test_hist_trading_since_counts_only_trades_closed_this_session():
+    import control_panel as cp
+    h = {"closed": [{"pnl": -4.0, "closed": 100}, {"pnl": 1.0, "closed": 200}],
+         "open": [{"slug": "a", "token": "YES", "size": 10, "buy": 0.5, "now_price": 0.4}]}
+    assert cp.hist_trading(h, since=150) == pytest.approx(1.0 - 1.0)
+    assert cp.hist_trading(h, since=float("inf")) == pytest.approx(-1.0)
+    assert cp.hist_trading(h) == pytest.approx(-4.0)

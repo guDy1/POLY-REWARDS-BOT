@@ -64,7 +64,7 @@ MODE_NAMES = {"dry": "DRY RUN", "live": "LIVE"}
 WHOLE_BALANCE = "Whole balance"
 
 
-HIST_EVERY_S = 15           # Trade history and the lifetime cards reload this often
+HIST_EVERY_S = 15           # Trade history and the cards reload this often
 TRADE_EVENTS = ("fill", "fill_seen", "hedge_sell", "kill_sell", "position_stop_sell", "rewards")
 DEFAULT_STOP = "10%"
 DEFAULT_MARKETS = "4"
@@ -870,7 +870,7 @@ _EVENT_CACHE = {}          # events file -> (bytes read, records): each reload r
 
 
 def history_events(profile):
-    """The events the history and the lifetime cards use (how positions closed, quotes for the
+    """The events the history and the cards use (how positions closed, quotes for the
     reward estimates, rewards paid), from every session (archived and current)."""
     files = []
     if os.path.isdir(profile.archive):
@@ -928,13 +928,37 @@ def lifetime_paid(events):
     return paid
 
 
+def session_paid(events, start):
+    """Rewards paid since `start` (this session), per day. Each "rewards" event holds that day's
+    total so far, so a day's session amount is its latest reading minus what it stood at before
+    the session: the last reading before `start`, else (on the start day itself) the session's
+    first reading. Days before the start day don't count. {} when there is no session yet."""
+    if start is None:
+        return {}
+    day0 = time.strftime("%Y-%m-%d", time.gmtime(start))
+    before, after = {}, {}
+    for e in sorted((e for e in events if e.get("event") == "rewards"), key=lambda e: e.get("_epoch") or 0):
+        d, v = e.get("date", "?"), paid_total(e.get("data"))
+        if (e.get("_epoch") or 0) < start:
+            before[d] = v
+        else:
+            after.setdefault(d, []).append(v)
+    out = {}
+    for d, vals in after.items():
+        if d < day0:
+            continue
+        base = before.get(d, vals[0] if d == day0 else 0.0)
+        out[d] = max(0.0, vals[-1] - base)
+    return out
+
+
 def build_history(profile):
-    """Closed trades and open positions for the Trade history tab, plus the lifetime numbers for
-    the cards: rewards paid (all sessions) and run time / starting money (all sessions). Runs off
+    """Closed trades and open positions for the Trade history tab, plus the numbers for
+    the cards: rewards paid (all sessions and this one) and when this session started. Runs off
     the UI thread, when the panel opens and then every HIST_EVERY_S."""
     from rewards_bot import history as th
     out = {"at": time.time(), "closed": [], "open": [], "error": "", "source": "", "paid": {},
-           "sessions": []}
+           "sessions": [], "start": None, "session_paid": {}}
     try:
         events = history_events(profile)
         out["paid"] = lifetime_paid(events)
@@ -942,6 +966,8 @@ def build_history(profile):
             out["sessions"] = all_sessions(profile)
         except Exception:
             pass
+        out["start"] = session_start(profile, out["sessions"])
+        out["session_paid"] = session_paid(events, out["start"])
         addr = wallet_address(profile)
         if not addr:
             out["error"] = "Start the live bot once so the panel learns the wallet address."
@@ -1030,11 +1056,21 @@ def open_buy_fills(fills, wallet_open=None):
     return out
 
 
-def hist_trading(h, markets=None):
-    """Trading P&L of the whole wallet from the Trade history: closed trades plus what the open
-    positions would make at their price now (Polymarket's, else our last mid). None if a
-    position has no price yet."""
-    total = sum(r["pnl"] for r in h["closed"])
+def session_start(profile, sessions):
+    """When the current session (the state folder since the last Reset session) started, from
+    its first equity row; None before the bot has run in it."""
+    here = os.path.normcase(os.path.abspath(profile.state_dir))
+    for s in sessions or []:
+        if os.path.normcase(os.path.abspath(s.get("dir", ""))) == here:
+            return s.get("start")
+    return None
+
+
+def hist_trading(h, markets=None, since=None):
+    """Trading P&L of the wallet from the Trade history: closed trades (with `since`, only those
+    closed from then on) plus what the open positions would make at their price now
+    (Polymarket's, else our last mid). None if a position has no price yet."""
+    total = sum(r["pnl"] for r in h["closed"] if since is None or (r.get("closed") or 0) >= since)
     for r in h["open"]:
         px = r.get("now_price")
         if px is None and markets:
@@ -1881,31 +1917,32 @@ class Panel:
 
         show("equity", equity, f"cash {money(cash)}" if cash is not None else "no data yet",
              signed=False)
-        # Trading P&L, rewards and total cover every trade and payout of the wallet so far (all
-        # sessions), read when the panel opens, so they don't depend on the bot running or on
-        # when this session started. The stop-loss card below is still this session's.
+        # Trading P&L, rewards and total count from the start of this session (the last Reset
+        # session); every session's totals stay in the Results tab. Trades come from the
+        # wallet's record: those closed this session plus the shares held now.
         h = self.hist if self.hist is not None and not self.hist["error"] else None
-        session = f"this session {money(pnl, True)}" if pnl is not None else "no session yet"
-        trading = hist_trading(h, self.feed.markets) if h is not None else None
+        start = self.hist.get("start") if self.hist is not None else None
+        trading = None
+        if h is not None:
+            trading = hist_trading(h, self.feed.markets, since=start if start is not None else float("inf"))
         if trading is not None:
-            show("trading", trading, f"all trades in the wallet · {session}")
+            show("trading", trading, "this session: trades closed + shares held now")
         elif self.hist is None:
             show("trading", "-", "loading from Polymarket…", signed=False, color=self.GREY)
         else:                                   # no wallet record: this session's equity
-            show("trading", pnl, f"{session} (positions at mid); wallet record not available")
+            show("trading", pnl, "this session (positions at mid); wallet record not available")
             trading = pnl
-        paid_days = dict(self.hist["paid"]) if self.hist is not None else {}
-        paid_days.update(self.feed.paid)        # this session's newest reading of each day
-        paid = sum(paid_days.values()) if paid_days else None
+        paid_days = dict(self.hist.get("session_paid") or {}) if self.hist is not None else {}
+        paid = sum(paid_days.values()) if self.hist is not None else None
         est = sum(REWARD_FACTOR * (m["quote"] or {}).get("est_reward_day", 0)
                   for m in self.feed.markets.values()
                   if (m["status"] or ("",))[0] == "quoting" and m["quote"])
         show("rewards", paid if paid is not None else ("-" if self.hist is not None else "…"),
-             f"paid, {len(paid_days)} day{'s' * (len(paid_days) != 1)} · "
+             f"paid this session · "
              f"est. {money(est)}/day now", signed=False, color=self.GREEN if paid else self.GREY)
         total = trading + (paid or 0) if isinstance(trading, (int, float)) else None
         if total is not None:
-            show("total", total, "trading + rewards paid, all sessions")
+            show("total", total, "trading + rewards, this session (all sessions: Results)")
         else:
             show("total", "-", "loading…", signed=False, color=self.GREY)
         value, opnl, n, unknown = self.open_positions()
@@ -1923,7 +1960,7 @@ class Panel:
                  + (f" ({unknown} without a buy price)" if unknown else ""))
         else:
             show("open", "-", "no shares held", signed=False, color=self.GREY)
-        self.render_rate(total, pnl, equity, self.hist["sessions"] if self.hist is not None else None)
+        self.render_rate(total, pnl, equity)
         if pnl is not None:
             room = max(0.0, max_loss + pnl)
             pct = 100 * room / max_loss if max_loss else 0
@@ -1948,29 +1985,21 @@ class Panel:
             value, pnl, n, unknown = value + v, pnl + p_, n + k, unknown + u
         return value, pnl, n, unknown
 
-    def render_rate(self, total, pnl, equity, sessions=None):
-        """Beside the buttons: run time and ROI per day / per month over all sessions. Profit =
-        trading P&L + rewards paid (all sessions), on the money the first session started with,
-        scaled from the total run time; the month is a straight 30-day projection, so only an
-        estimate."""
+    def render_rate(self, total, pnl, equity):
+        """Beside the buttons: this session's run time and ROI per day / per month. Profit =
+        trading P&L + rewards paid this session, on the money the session started with, scaled
+        from its run time; the month is a straight 30-day projection, so only an estimate.
+        Every session's numbers stay in the Results tab."""
         self.clock.update()
         live = self.mode in ("running", "paused", "stale", "stopping", "external")
-        here = os.path.normcase(os.path.abspath(self.p.state_dir))
-        past = [x for x in sessions or [] if os.path.normcase(os.path.abspath(x.get("dir", ""))) != here]
-        secs = sum(x["secs"] for x in past) + self.clock.secs
+        secs = self.clock.secs
         if secs > 0:
-            now_txt = f"this session {human_duration(self.clock.secs)}" + (" · running" if live else "")
             self.rt_val.config(text=human_duration(secs), fg=self.GREEN if live else "black")
-            self.rt_sub.config(text=now_txt[:34])
+            self.rt_sub.config(text="this session" + (" · running" if live else ""))
         else:
             self.rt_val.config(text="-", fg=self.GREY)
             self.rt_sub.config(text="starts with the first cycle")
-        bank = self.p.setting("BANKROLL", 100)
-        first = (sessions or [{}])[0].get("start_equity") if sessions else None
-        if isinstance(first, (int, float)) and first > 0:
-            rate = roi_rates(total, first, 0.0, secs, bank)
-        else:
-            rate = roi_rates(total, equity, pnl, secs, bank)
+        rate = roi_rates(total, equity, pnl, secs, self.p.setting("BANKROLL", 100))
         if rate is None:
             for lbl in (self.roi_day, self.roi_month):
                 lbl.config(text="-", fg=self.GREY)
@@ -2524,6 +2553,9 @@ class Panel:
                 "This moves the current state folder (P&L, fills, stop-loss baseline, logs of "
                 "this run) to state_archive\\ and resets everything to zero.\n\nContinue?"):
             if self.archive_state():
+                if self.hist is not None:            # the cards count from zero until the next cycle
+                    self.hist["start"], self.hist["session_paid"] = None, {}
+                self.hist_at = 0.0                   # and reload the history now
                 self.tick_now()
 
     def tick_now(self):
