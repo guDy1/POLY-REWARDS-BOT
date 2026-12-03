@@ -32,6 +32,72 @@ def wanted(env, key):
     return bool(str(env.get("MULLVAD_WG_PRIVATE_KEY", "")).strip())
 
 
+def docker_exe():
+    """docker.exe: on PATH, or where Docker Desktop installs it (PATH may not be updated yet
+    in a panel that was open during the install)."""
+    found = shutil.which("docker")
+    if found:
+        return found
+    if os.name == "nt":
+        guess = os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
+                             "Docker", "Docker", "resources", "bin", "docker.exe")
+        if os.path.exists(guess):
+            return guess
+    return None
+
+
+def engine_up():
+    """Is the Docker engine answering?"""
+    exe = docker_exe()
+    if not exe:
+        return False
+    try:
+        return subprocess.run([exe, "info", "--format", "{{.ServerVersion}}"], capture_output=True,
+                              timeout=20, creationflags=NO_WINDOW).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def desktop_exe():
+    if os.name != "nt":
+        return None
+    path = os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
+                        "Docker", "Docker", "Docker Desktop.exe")
+    return path if os.path.exists(path) else None
+
+
+def ensure_engine(log=None, wait_s=240):
+    """Open Docker Desktop if its engine isn't running, and wait for it. Error text or None."""
+    if not docker_exe():
+        return ("Docker isn't installed. Install Docker Desktop "
+                "(https://docs.docker.com/desktop/setup/install/windows-install/), "
+                "or set LIVE_IN_DOCKER=false in .env.")
+    if engine_up():
+        return None
+    app = desktop_exe()
+    if not app:
+        return "The Docker engine isn't running. Start Docker Desktop (or the docker service) and press Start again."
+    if log is not None:
+        log.write("Docker Desktop isn't running: opening it and waiting for the engine...\n")
+        log.flush()
+    try:
+        subprocess.Popen([app], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, close_fds=True,
+                         creationflags=0x00000008 | 0x00000200)    # DETACHED_PROCESS | NEW_PROCESS_GROUP
+    except OSError as e:
+        return f"Could not open Docker Desktop: {e!r}"
+    end = time.time() + wait_s
+    while time.time() < end:
+        time.sleep(3)
+        if engine_up():
+            if log is not None:
+                log.write("Docker engine is up.\n")
+                log.flush()
+            return None
+    return (f"Opened Docker Desktop, but its engine wasn't ready after {wait_s // 60} minutes. "
+            "Wait until Docker Desktop says it is running, then press Start again.")
+
+
 def compose_dir(base_dir, bundle_dir, frozen):
     """Folder holding docker-compose.yml: the source folder, or docker\\ unpacked from the exe."""
     if not frozen:
@@ -48,7 +114,7 @@ def compose(base_dir, bundle_dir, frozen, *args):
     env = dict(os.environ, BOT_HOME=base_dir)
     for k in ("PYINSTALLER_RESET_ENVIRONMENT", "_MEIPASS2", "_PYI_APPLICATION_HOME_DIR"):
         env.pop(k, None)
-    argv = ["docker", "compose", "--env-file", os.path.join(base_dir, ".env"),
+    argv = [docker_exe() or "docker", "compose", "--env-file", os.path.join(base_dir, ".env"),
             "-f", os.path.join(cwd, "docker-compose.yml")] + list(args)
     return argv, cwd, env
 
@@ -65,8 +131,6 @@ def write_panel_env(live_dir, settings):
 
 
 def _run(argv, cwd, env, log, timeout):
-    if not shutil.which("docker"):
-        return "Docker isn't installed (or not on PATH). Install Docker Desktop, or set LIVE_IN_DOCKER=false in .env."
     try:
         r = subprocess.run(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            stdin=subprocess.DEVNULL, timeout=timeout, creationflags=NO_WINDOW,
@@ -102,6 +166,9 @@ def start(base_dir, bundle_dir, frozen, settings, log_path, header, status_path,
         log.flush()
         with open(status_path, "w", encoding="utf-8") as f:
             json.dump(status, f)
+        err = ensure_engine(log)
+        if err:
+            return err
         try:
             argv, cwd, env = compose(base_dir, bundle_dir, frozen,
                                      "up", "-d", "--build", "--force-recreate", SERVICE)
@@ -123,6 +190,10 @@ def kill(base_dir, bundle_dir, frozen, settings, log_path):
     """Start the one-off kill-switch process (cancel all, sell every position) in a container,
     so it too goes through the VPN. Returns the Popen."""
     write_panel_env(os.path.dirname(log_path), settings)
+    with open(log_path, "a", encoding="utf-8") as log:
+        err = ensure_engine(log)
+    if err:
+        raise OSError(err)
     argv, cwd, env = compose(base_dir, bundle_dir, frozen, "run", "--rm",
                              "-e", "KILL_SWITCH=1", "-e", "MODE=", "-e", "DRY_RUN=false", SERVICE, "kill")
     with open(log_path, "a", encoding="utf-8") as log:
@@ -150,7 +221,7 @@ class Watcher:
 
     def _check(self):
         try:
-            r = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER],
+            r = subprocess.run([docker_exe() or "docker", "inspect", "-f", "{{.State.Running}}", CONTAINER],
                                capture_output=True, text=True, timeout=15, creationflags=NO_WINDOW)
             self.running = r.returncode == 0 and r.stdout.strip() == "true"
         except (OSError, subprocess.SubprocessError):
