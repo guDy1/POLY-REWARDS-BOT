@@ -267,3 +267,11 @@ def test_market_links():
     assert cp.slug_of_iid("s3|bitcoin-puzzle") == "bitcoin-puzzle"
     assert cp.slug_of_iid("e7|") == "" and cp.slug_of_iid("I001") == ""
     assert cp.market_url("bitcoin-puzzle") == "https://polymarket.com/market/bitcoin-puzzle"
+
+
+def test_sell_only_markets_are_not_counted_as_quoting():
+    import control_panel as cp
+    assert cp.selling_only({"pos_yes": 20, "quotes": ["SELL YES 20@0.14"]})
+    assert not cp.selling_only({"pos_yes": 0, "quotes": ["BUY YES 20@0.12"]})
+    assert not cp.selling_only({"pos_yes": 20, "quotes": ["SELL YES 20@0.14", "BUY NO 20@0.85"]})
+    assert not cp.selling_only({"pos_yes": 0, "quotes": []})

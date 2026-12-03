@@ -639,6 +639,14 @@ def slug_of_iid(iid):
     return iid.split("|", 1)[1] if "|" in iid else ""
 
 
+def selling_only(q):
+    """True when a market's last quote only sells shares we hold (no buy orders): a market the
+    scanner dropped while we hold shares, or a pick that is waiting to sell a fill."""
+    quotes = (q or {}).get("quotes") or []
+    held = ((q or {}).get("pos_yes") or 0) > 0.01 or ((q or {}).get("pos_no") or 0) > 0.01
+    return held and not any(str(x).startswith("BUY") for x in quotes)
+
+
 def market_url(slug):
     """The market's page on Polymarket."""
     return f"https://polymarket.com/market/{slug}" if slug else ""
@@ -1223,11 +1231,13 @@ class Panel:
         st, mode = self.status, self.mode
         mname = self.bot_mode_name()
         tag = f" ({mname})" if mname else ""
-        nquoting = sum(1 for m in self.feed.markets.values()
-                       if m["status"] and m["status"][0] == "quoting"
-                       and time.time() - m["status"][2] < 300)
+        live_q = [m for m in self.feed.markets.values()
+                  if m["status"] and m["status"][0] == "quoting" and time.time() - m["status"][2] < 300]
+        nselling = sum(1 for m in live_q if selling_only(m.get("quote")))
+        nquoting = len(live_q) - nselling
+        selling_txt = f", selling {nselling} held" if nselling else ""
         titles = {
-            "running": f"●  RUNNING{tag} - quoting {nquoting} market{'s' * (nquoting != 1)}",
+            "running": f"●  RUNNING{tag} - quoting {nquoting} market{'s' * (nquoting != 1)}{selling_txt}",
             "paused": f"❚❚  PAUSED{tag} - orders pulled, positions still watched",
             "starting": f"●  STARTING{tag} - loading markets...",
             "setup": "●  SETTING UP - installing packages...",
@@ -1506,6 +1516,8 @@ class Panel:
                 label, tag = "Paused (orders pulled)", "pulled"
             elif kind == "quoting" and now - ep > 300:
                 label, tag = f"No quote for {human_duration(now - ep)}", "old"
+            elif kind == "quoting" and selling_only(q):
+                label = "Selling held shares, no buys"
             quotes = q.get("quotes") or []
             if "on_book" in q and kind == "quoting":      # live: the orders Polymarket really has
                 quotes = q["on_book"]
@@ -1880,8 +1892,8 @@ class Panel:
     def parse_markets(self):
         """The Max markets box as a whole number 1-20 (ValueError otherwise)."""
         n = int(float(self.markets_var.get().strip() or DEFAULT_MARKETS))
-        if not 1 <= n <= 20:
-            raise ValueError("1 to 20")
+        if n < 1:
+            raise ValueError("1 or more")
         return n
 
     def parse_choice(self):
@@ -1907,7 +1919,7 @@ class Panel:
         try:
             self.parse_markets()
         except ValueError:
-            return "Max markets: type a whole number from 1 to 20."
+            return "Max markets: type a whole number, 1 or more."
         try:
             hedge_minutes(self.hedge_var.get())
         except ValueError:

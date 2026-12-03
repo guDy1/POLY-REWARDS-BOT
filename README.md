@@ -210,7 +210,7 @@ never bids for more of that token, so one market holds at most one fill per side
 market is still allowed, since a Yes+No pair is worth $1. (Before v1.25 a market could keep buying until its budget
 was used, e.g. 20 G2 Yes at 13c and then 20 more at 10c.)
 
-**Money split by reward pool.** **Max markets** (default 4) sets how many markets the scanner picks. Each pick first
+**Money split by reward pool.** **Max markets** (default 4, no upper limit) sets how many markets the scanner picks. Markets where we still hold shares from an earlier pick are sold off on top of that (shown as "Selling held shares, no buys" and "selling N held" in the title); they place no buy orders. Each pick first
 gets what its minimum order costs, then the rest of the bankroll is shared in proportion to the markets' reward pools
 ($/day), and orders grow to use it (bigger orders earn a bigger share of the pool). `SIZE_BY_POOL=false` goes back to
 minimum-size orders and an equal split. All the boxes (Run for, Bankroll, Stop-loss, Position stop, Max markets, Hedge after, Back off) are
