@@ -216,16 +216,34 @@ def scan(cfg, log=None, max_books: int = 250, exclude=()) -> dict:
         r["picked"] = True
         picks.append(r)
         budget -= r["cost"]
+    budgets = allocate(picks, max(0.0, cfg.bankroll - cfg.reserve))
+    for r in picks:
+        r["budget"] = budgets[r["condition_id"]]
     out = {"scanned_at": time.time(), "took_s": round(time.time() - t0, 1),
            "markets_seen": len(markets), "books_read": len(keep), "dropped": dropped,
            "budget": round(max(0.0, cfg.bankroll - cfg.reserve), 2),
            "per_market": round(cfg.max_market_usd, 2),
-           "picks": [r["condition_id"] for r in picks], "candidates": rows[:40],
+           "picks": [r["condition_id"] for r in picks], "budgets": budgets, "candidates": rows[:40],
            "too_big": too_big[:8]}
     if log is not None:
         log.event("scan", seen=len(markets), books=len(keep), took_s=out["took_s"],
                   picks=[f"{r['slug']} (${r['est_day']}/day, ${r['cost']})" for r in picks])
     return out
+
+
+def allocate(picks: list[dict], total: float) -> dict:
+    """Split the money over the picked markets in proportion to their reward pools ($/day):
+    each first gets what its minimum order costs, then the rest goes pool-weighted, so a $100/day
+    pool gets twice the extra money of a $50/day one."""
+    if not picks:
+        return {}
+    base = {r["condition_id"]: r["cost"] for r in picks}
+    extra = max(0.0, total - sum(base.values()))
+    w = {r["condition_id"]: max(float(r.get("pool_day") or 0), 0.0) for r in picks}
+    if sum(w.values()) <= 0:
+        w = {c: 1.0 for c in w}
+    tw = sum(w.values())
+    return {c: round(base[c] + extra * w[c] / tw, 2) for c in base}
 
 
 def save(state_dir: Path, result: dict):
