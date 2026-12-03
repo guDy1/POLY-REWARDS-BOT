@@ -134,6 +134,7 @@ class BotProfile:
         self.status_file = os.path.join(self.state_dir, "bot_status.json")
         self.pause_file = os.path.join(self.state_dir, "bot.pause")
         self.stop_file = os.path.join(self.state_dir, "bot.stop")
+        self.kill_file = os.path.join(self.state_dir, "bot.kill")
         self.scanner = os.path.join(self.state_dir, "scanner.json")
         self.log = os.path.join(folder, "state_console.log")
         self.archive = os.path.join(folder, "state_archive")
@@ -580,7 +581,7 @@ def session_summary(state_dir):
                     continue
     except OSError:
         pass
-    mode, fills, buys, paid, est = "", 0, 0, {}, None
+    mode, fills, buys, paid, est, first_set = "", 0, 0, {}, None, None
     try:
         with open(os.path.join(state_dir, "events.jsonl"), encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -598,6 +599,8 @@ def session_summary(state_dir):
                     paid[r.get("date", "?")] = paid_total(r.get("data"))
                 elif ev == "paper_report" and isinstance(r.get("est_rewards"), (int, float)):
                     est = r["est_rewards"]
+                elif ev == "bankroll_set" and first_set is None:
+                    first_set = r
     except OSError:
         pass
     if not rows:
@@ -609,6 +612,16 @@ def session_summary(state_dir):
         last = ep
     start_eq = rows[0][2] - rows[0][3]
     pnl = rows[-1][3]
+    # Before v1.20 a live bot could take its baseline from the cash alone, without the shares
+    # already held, and later show their value as profit. The first start's own reading of
+    # cash + positions (bankroll_set) is the real starting equity, so use it when it is higher.
+    try:
+        true_start = float(first_set.get("cash") or 0) + float(first_set.get("positions") or 0)
+    except (AttributeError, TypeError, ValueError):
+        true_start = 0.0
+    if first_set and float(first_set.get("positions") or 0) > 0 and true_start > start_eq + 0.5:
+        start_eq = true_start
+        pnl = rows[-1][2] - start_eq
     rewards = sum(paid.values()) if paid else (REWARD_FACTOR * est if est is not None else 0.0)
     total = pnl + rewards
     return {"start": rows[0][0], "end": rows[-1][0], "secs": secs, "mode": mode or "?",
@@ -720,6 +733,17 @@ def describe(rec):
                    f"{rec.get('price') if rec.get('price') is not None else '?'}")
         if ev == "fill" and rec.get("held") is not None:
             details += f"   (now holding {rec['held']:g})"
+    elif ev == "kill_sell":
+        if rec.get("ok"):
+            avg = rec.get("avg_price")
+            details = (f"sold {rec.get('size')} {rec.get('outcome', '')} at "
+                       f"{avg if avg is not None else 'market'} (price before {rec.get('price_before', '?')})")
+        else:
+            resp = rec.get("resp")
+            why = rec.get("error") or (resp.get("errorMsg") if isinstance(resp, dict) else None) or resp
+            details = f"NOT sold {rec.get('size', '')} {rec.get('outcome', '')}: {why}"
+        if rec.get("seconds") is not None:
+            details += f", {rec['seconds']}s"
     else:
         details = ", ".join(f"{k}={v}" for k, v in rec.items() if k not in skip)
     names = {"skip": "Skipped", "pulled": "Orders pulled", "paper_fill": "Fill (paper)", "fill": "Fill",
@@ -783,6 +807,7 @@ class Panel:
             b.pack(side="left", padx=(0, 10))
         self.kill_btn = None
         self.kill_pending = False
+        self.kill_file_at = 0.0
         if "Live (REAL MONEY)" in profile.modes:
             self.kill_btn = tk.Button(btns, text="Kill switch", command=self.kill_switch,
                                       bg="#c5221f", fg="white", activebackground="#a50e0e",
@@ -1071,8 +1096,8 @@ class Panel:
             detail = f"Press Start to begin. Settings: {self.p.summary()}."
             if self.p.sizable and self.choice_error():
                 detail = self.choice_error()
-        if self.kill_pending:
-            detail = "KILL SWITCH: waiting for the bot to stop, then every position is sold."
+        if self.kill_pending or self.kill_file_at:
+            detail = "KILL SWITCH: cancelling every order and selling every position at market…"
         self.detail_lbl.config(text=detail)
         if self.records:
             t, what, mkt, det = describe(self.records[-1])
@@ -1541,16 +1566,31 @@ class Panel:
                 "Polymarket account right away at whatever the order book pays, usually at a "
                 "loss.\n\nSell everything now?", icon="warning"):
             return
-        self.kill_pending = True
-        if self.mode in ("running", "paused", "starting", "stale", "external"):
-            touch(self.p.stop_file)
+        if self.mode in ("running", "paused", "stale", "external"):
+            # The running bot is signed in already: it sells everything at once and stops (v1.20+).
+            touch(self.p.kill_file)
             remove(self.p.pause_file)
-            self.stop_requested_at = time.time()
+            self.kill_file_at = time.time()
+        else:
+            self.kill_pending = True
+            if self.mode == "starting":
+                touch(self.p.stop_file)
+                self.stop_requested_at = time.time()
         self.tick_now()
 
     def run_kill_if_due(self):
         """Once the bot has stopped (its shutdown cancels all orders), start the one-off
         process that sells every position."""
+        if self.kill_file_at:
+            if not os.path.exists(self.p.kill_file):
+                self.kill_file_at = 0.0          # the bot took it and is selling
+            elif time.time() - self.kill_file_at > 6:
+                # An older bot that does not know the kill file: stop it, then sell from a new process.
+                remove(self.p.kill_file)
+                self.kill_file_at = 0.0
+                self.kill_pending = True
+                touch(self.p.stop_file)
+                self.stop_requested_at = time.time()
         if not self.kill_pending or self.mode not in ("stopped", "crashed", "stop_loss"):
             return
         self.kill_pending = False
@@ -1722,7 +1762,8 @@ class ResultsTab:
     def refresh(self):
         self.last = time.time()
         self.tree.delete(*self.tree.get_children())
-        for prof in PROFILES + OLD_PROFILES:
+        # the old $500 paper bot is left out (it was removed and is not compared any more)
+        for prof in PROFILES + [p for p in OLD_PROFILES if p.key != "500"]:
             sess = all_sessions(prof)
             if not sess:
                 if prof.key in self.card_lbls:

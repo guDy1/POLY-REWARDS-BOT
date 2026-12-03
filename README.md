@@ -70,7 +70,8 @@ Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's 
   stop-loss fired or when the bankroll changed. Archived sessions still count in the Results tab.
 - The **Markets** tab shows each market's **Order cost** (shares x price of our open orders).
 - A **Results** tab adds up every session of each bot (current and archived): run time, trading P&L, rewards (paid, or
-  estimated at 25% in paper), total, ROI, $/hour, fills, and sessions won / lost.
+  estimated at 25% in paper), total, ROI, $/hour, fills, and sessions won / lost. The old $500 paper bot is not
+  included.
 
 **Two tabs: Live and Paper.** Both run the same code with the same settings, side by side:
 
@@ -153,12 +154,15 @@ Setting up with a Phantom wallet:
    key that owns it. If the wallet takes the owner's plain signature instead, the bot signs that way. If Polymarket
    rejects 3 orders in a row for their signature, the bot cancels everything and stops. If anything is wrong it stops
    and says why in the header. `POLYGON_RPC` in `.env` can point the check at your own Polygon node.
-4. **Kill switch** (red button in the Live tab): after one confirmation it stops the bot, cancels every order and sells
-   every position in the wallet at market (`python -m rewards_bot.bot kill`). **Stop** only cancels orders and keeps the
+4. **Kill switch** (red button in the Live tab): after one confirmation the running bot, already signed in, cancels
+   every order, sends a market sell (FAK) for every position in the wallet at the same time, and stops. The event log
+   shows what each sell got against the price before and how long it took. With no bot running it starts one just to
+   sell (`python -m rewards_bot.bot kill`), which takes longer because it has to sign in first. **Stop** only cancels orders and keeps the
    positions; `python -m rewards_bot.bot cancel-all` does the same. Orders also expire by themselves 5 minutes after the
    last renewal.
-5. On start the bot reads the positions already in the wallet: they count in the whole-balance bankroll and equity, and
-   their markets are loaded so the bot keeps offering those shares for sale at entry + 1c or better.
+5. On start the bot reads the positions already in the wallet: they count in the whole-balance bankroll and in equity
+   from the first cycle (at the book mid, or Polymarket's own price for a market not loaded yet), so the P&L baseline
+   includes them, and their markets are loaded so the bot keeps offering those shares for sale at entry + 1c or better.
 
 Live trading keeps every paper-test rule: the jump guard, selling filled shares at entry + 1c or better, no buys
 above 0.90, the share cap, and the stop-loss.

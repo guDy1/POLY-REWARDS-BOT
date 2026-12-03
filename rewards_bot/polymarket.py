@@ -137,6 +137,7 @@ def wallet_positions(wallet: str) -> list[dict]:
             rows.append({"token_id": x["token_id"], "condition_id": x.get("condition_id", ""),
                          "size": size, "value": float(x.get("current_value") or 0),
                          "price": float(x.get("current_price") or 0),
+                         "avg": float(x.get("avg_price") or 0),
                          "outcome": x.get("outcome", ""), "slug": x.get("slug", ""),
                          "redeemable": bool(x.get("redeemable"))})
         pg = d.get("pagination") or {}

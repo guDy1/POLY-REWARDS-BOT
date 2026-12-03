@@ -404,4 +404,40 @@ def test_kill_switch_cancels_and_sells_everything(tmp_path, monkeypatch):
     cfg.kill = True
     res = bot_mod.Bot(cfg).kill_switch()
     assert client.cancelled == 1 and res == {"sold": 2, "failed": 0}
-    assert client.sold == [("N1", None, 100.0, "SELL"), (None, "Y2", 20.0, "SELL")]
+    assert sorted(client.sold, key=str) == sorted([("N1", None, 100.0, "SELL"),
+                                                   (None, "Y2", 20.0, "SELL")], key=str)
+
+
+def test_kill_file_makes_the_running_bot_sell_and_stop(tmp_path, monkeypatch):
+    monkeypatch.setattr(pm, "geoblock", lambda: {"blocked": False, "country": "PT"})
+    client = KillClient()
+    monkeypatch.setattr(pm, "make_client", lambda cfg: client)
+    monkeypatch.setattr(bot_mod.Bot, "cash", lambda self: 5.0)
+    monkeypatch.setattr(pm, "wallet_positions", lambda w: [
+        {"token_id": "N1", "condition_id": "isr", "size": 100.0, "value": 10, "price": 0.1,
+         "outcome": "No", "slug": "isr", "redeemable": False}])
+    monkeypatch.setattr(pm, "market_info", lambda cid: types.SimpleNamespace(protocol="v1"))
+    b = bot_mod.Bot(live_cfg(tmp_path))
+    b.kill_file.touch()
+    b.run_kill_file()
+    assert client.sold == [("N1", None, 100.0, "SELL")]
+    assert not b.running and not b.kill_file.exists()
+
+
+def test_equity_counts_wallet_positions_not_loaded_yet(tmp_path, monkeypatch):
+    monkeypatch.setattr(pm, "geoblock", lambda: {"blocked": False, "country": "PT"})
+    monkeypatch.setattr(pm, "make_client", lambda cfg: FakeClient())
+    monkeypatch.setattr(bot_mod.Bot, "cash", lambda self: 9.73)
+    monkeypatch.setattr(pm, "wallet_positions", lambda w: [
+        {"token_id": "N1", "condition_id": "isr", "size": 100.0, "value": 10.5, "price": 0.105,
+         "outcome": "No", "slug": "isr", "redeemable": False, "avg": 0.12},
+        {"token_id": "Y2", "condition_id": "apd", "size": 20.0, "value": 3.7, "price": 0.185,
+         "outcome": "Yes", "slug": "apd", "redeemable": False, "avg": 0.2}])
+    b = bot_mod.Bot(live_cfg(tmp_path))
+    pos = b.positions()
+    assert pos == {"N1": 100.0, "Y2": 20.0} and b.entry == {"N1": 0.12, "Y2": 0.2}
+    # no market loaded yet: both positions still count, at Polymarket's price
+    assert b.equity(9.73, pos, {}) == pytest.approx(9.73 + 10.5 + 3.7)
+    # a loaded market with a book mid is marked at the mid instead
+    b.infos = {"apd": pm.MarketInfo("apd", "apd", "q", "Y2", "N2", 0.001, 5, 50, 4.5, 10, True, None)}
+    assert b.equity(9.73, pos, {"apd": 0.2}) == pytest.approx(9.73 + 10.5 + 4.0)

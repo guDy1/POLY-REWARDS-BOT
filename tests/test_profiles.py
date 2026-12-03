@@ -186,6 +186,21 @@ def test_lifetime_results_add_up_sessions(tmp_path):
     assert t["secs"] == 240
 
 
+def test_live_session_baseline_without_positions_is_corrected(tmp_path):
+    d = str(tmp_path / "s")
+    # v1.19: the baseline was the $9.73 cash only; the shares (worth $15.25) then sold into cash
+    write_session(d, [("2026-12-03T00:00:00Z", 9.73, 9.73, 0), ("2026-12-03T00:03:00Z", 21.16, 21.16, 11.43)],
+                  [{"event": "start", "mode": "live"},
+                   {"event": "bankroll_set", "cash": 9.73, "positions": 15.25}])
+    sm = cp.session_summary(d)
+    assert sm["start_equity"] == pytest.approx(24.98) and sm["pnl"] == pytest.approx(-3.82)
+
+
+def test_results_leave_out_the_500_bot():
+    import inspect
+    assert 'p.key != "500"' in inspect.getsource(cp.ResultsTab.refresh)
+
+
 def test_paper_session_counts_25pct_of_estimated_rewards(tmp_path):
     d = str(tmp_path / "s")
     write_session(d, [("2026-12-03T00:00:00Z", 25, 25, 0), ("2026-12-03T00:03:00Z", 25, 25, 0)],
