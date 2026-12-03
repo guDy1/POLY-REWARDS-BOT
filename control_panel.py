@@ -648,6 +648,7 @@ def session_summary(state_dir):
     total = pnl + rewards
     return {"start": rows[0][0], "end": rows[-1][0], "secs": secs, "mode": mode or "?",
             "start_equity": start_eq, "end_equity": rows[-1][2], "pnl": pnl, "rewards": rewards,
+            "start_cash": rows[0][1], "end_cash": rows[-1][1],
             "rewards_kind": "paid" if paid else ("est. 25%" if est is not None else "-"),
             "total": total, "fills": fills, "buys": buys,
             "roi": total / start_eq if start_eq > 0 else None,
@@ -670,6 +671,19 @@ def all_sessions(profile):
             if sm:
                 sm["dir"] = d
                 out.append(sm)
+    # A session started (before v1.20) right after another one that still held shares, with a
+    # baseline of the cash alone: its real start is what the last session ended with, otherwise
+    # the shares show up as profit when they are sold.
+    for prev, cur in zip(out, out[1:]):
+        held_before = prev["end_equity"] - prev["end_cash"]
+        if held_before > 0.5 and abs(cur["start_cash"] - prev["end_cash"]) < 0.05 \
+                and abs(cur["start_equity"] - cur["start_cash"]) < 0.05:
+            cur["pnl"] += cur["start_equity"] - prev["end_equity"]
+            cur["start_equity"] = prev["end_equity"]
+            cur["total"] = cur["pnl"] + cur["rewards"]
+            cur["roi"] = cur["total"] / cur["start_equity"]
+            if cur["per_h"] is not None:
+                cur["per_h"] = cur["total"] / (cur["secs"] / 3600)
     return out
 
 
