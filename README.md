@@ -66,6 +66,11 @@ Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's 
   and how much room is left before the `MAX_LOSS` stop-loss.
 - Tabs for **Markets** (quoting / skipped / pulled and why, mid, position, our orders, estimated share and $/day, rewards so
   far), **Fills**, and an **Event log**. Everything refreshes every second from the files in `state/`.
+- **Changing settings while it runs:** Run for, Bankroll, Stop-loss and Position stop stay editable while the bot
+  runs. A second after the last change the panel hands them to the bot, which applies them at once (re-sizing its
+  orders) and logs "Settings changed" with old -> new values, or "Settings NOT applied" and why. Run for counts from
+  the moment of the change. Only the mode needs a restart.
+- **Reset session…**, **Open folder** and **Open log** sit in the top bar next to Update… and act on the open tab.
 - **Reset session…** (when stopped) moves `state/` to `state_archive/<date>/` so the next run starts from zero, e.g. after the
   stop-loss fired or when the bankroll changed. Archived sessions still count in the Results tab.
 - The **Markets** tab shows each market's **Order cost** (shares x price of our open orders) and **Min order**: the
