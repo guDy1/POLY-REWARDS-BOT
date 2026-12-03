@@ -128,13 +128,13 @@ through the browser the first time; without git, put a GitHub token with read ac
 `docker-compose.yml` runs the bot headless (no control panel) in a container whose only network is a
 [Gluetun](https://github.com/qdm12/gluetun) container connected to Mullvad over WireGuard.
 
-- **Kill switch:** the bot containers use `network_mode: service:gluetun`, so they have no network of their own.
+- **Kill switch:** the bot container uses `network_mode: service:gluetun`, so it has no network of its own.
   Gluetun's firewall lets nothing out except the WireGuard tunnel: if the tunnel drops, the bot loses the internet
   instead of falling back to your normal connection. The bot only starts once Gluetun reports the tunnel healthy, and
   restarts with it.
 - **Secrets** stay in `.env` (ignored by git and by the Docker build). It is mounted read-only into the bot, so the keys
   are not baked into the image or shown by `docker inspect`.
-- **Location check:** the live bot still asks Polymarket whether trading is allowed, and now Polymarket sees the
+- **Location check:** the bot still asks Polymarket whether trading is allowed, and now Polymarket sees the
   Mullvad exit. Set `MULLVAD_COUNTRIES` to a country where Polymarket allows trading (see
   [geoblocking](https://docs.polymarket.com/polymarket-learn/FAQ/geoblocking)); Polymarket's terms don't allow using a
   VPN to trade from a restricted country, and accounts that do can be frozen.
@@ -148,16 +148,15 @@ Setup (Windows: install Docker Desktop with the WSL 2 backend; Linux: Docker Eng
 3. Start it:
 
 ```bash
-docker compose up -d paper                     # VPN + paper bot (no money)
-docker compose logs -f gluetun paper           # Gluetun prints the public IP and country once connected
-docker compose --profile live up -d live       # VPN + live bot (real money, keys in .env)
+docker compose up -d                           # VPN + live bot (real money, keys in .env)
+docker compose logs -f gluetun live            # Gluetun prints the public IP and country once connected
 docker compose exec live python -m rewards_bot.bot status
 docker compose stop live                       # cancels all orders, then exits (30 s allowed)
 ```
 
-Each bot writes the same files as before to `docker-data/paper/state/` and `docker-data/live/state/` on your PC.
+The bot writes the same files as before to `docker-data/live/state/` on your PC.
 Pause / Stop work through files there too: create `bot.pause` (delete it to resume) or `bot.stop`. The control panel
-doesn't show these bots; it only manages the ones it starts itself. Don't run the Docker live bot and the panel's Live
+doesn't show this bot; it only manages the ones it starts itself. Don't run the Docker live bot and the panel's Live
 tab at the same time: two live bots on one wallet cancel each other's orders. After an update, rebuild with
 `docker compose build` and start again.
 
