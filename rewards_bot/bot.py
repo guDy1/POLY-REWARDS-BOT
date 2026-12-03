@@ -74,6 +74,7 @@ class Bot:
         self.last_step: float | None = None
         self.settings = QuoteSettings(back_ticks=cfg.back_ticks, size_mult=cfg.size_mult,
                                       max_market_usd=cfg.max_market_usd, max_buy_price=cfg.max_buy_price,
+                                      min_buy_price=cfg.min_buy_price,
                                       exit_edge=cfg.exit_edge)
         self.entry: dict[str, float] = {}         # token_id -> average buy price of shares held
         self.wallet_rows: list[dict] = []         # live: the wallet's positions from the last read

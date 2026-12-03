@@ -76,6 +76,7 @@ class QuoteSettings:
     size_mult: float = 1.0       # order size = min_size * size_mult
     max_market_usd: float = 50.0  # cap on cash committed to buy orders in one market
     max_buy_price: float = 0.90   # never buy a token priced above this
+    min_buy_price: float = 0.0    # never buy a token priced below this (0 = off)
     exit_edge: float = 0.01       # sell held shares at no less than (average buy price + this)
     fill_budget: bool = False     # make orders bigger than the minimum to use max_market_usd
 
@@ -132,7 +133,7 @@ def desired_quotes(book: Book, params: RewardParams, tick: float, yes_pos: float
     Bid side (Yes terms): BUY Yes at the best bid, or SELL No inventory there.
     Ask side (Yes terms): BUY No at 1 - best ask, or SELL Yes inventory at the best ask.
     Held inventory is quoted on the side that reduces it, so a fill does not need more cash.
-    No buy is quoted above `settings.max_buy_price` (selling held shares is always allowed).
+    No buy is quoted above `settings.max_buy_price` or below `settings.min_buy_price` (selling held shares is always allowed).
     Held shares are offered at the market price, but never below their average buy price
     (`yes_entry` / `no_entry`) + `settings.exit_edge`: in a backtest of 4,509 real maker fills, waiting
     for entry + 1c halved the average fill loss compared with selling into a dip.
@@ -160,9 +161,9 @@ def desired_quotes(book: Book, params: RewardParams, tick: float, yes_pos: float
     # minimum-size fill per side, which caps one-leg exposure. Buying the other token is still
     # allowed, since a Yes+No pair is worth $1 and takes risk off.
     buy_yes = yes_pos <= 0.01 and no_pos < min_order and 0 < bid < 1 \
-        and bid <= settings.max_buy_price + EPS
+        and settings.min_buy_price - EPS <= bid <= settings.max_buy_price + EPS
     buy_no = no_pos <= 0.01 and yes_pos < min_order and 0 < ask < 1 \
-        and 1 - ask <= settings.max_buy_price + EPS
+        and settings.min_buy_price - EPS <= 1 - ask <= settings.max_buy_price + EPS
     yes_size = no_size = size
     if settings.fill_budget and (buy_yes or buy_no):
         # Spend this market's whole budget on the buys that score best per dollar.

@@ -187,6 +187,8 @@ RULES = [
     ("MAX_MARKET_SHARE", "Money", "Max share of the bankroll in one market", "pct", 40, True, 100,
      "%: the rest moves to the next best market"),
     ("MAX_BUY_PRICE", "Money", "Never buy a token above", "price", 0.90, True, None, "price (0-1)"),
+    ("MIN_BUY_PRICE", "Money", "Never buy a token below", "price", 0.20, False, 0,
+     "price (0-1); off: cheap tokens give the most reward per $ at small bankrolls"),
     ("EXIT_EDGE", "Money", "Sell held shares at least this over their buy price", "cents", 1, True, None,
      "cents (the resting sell)"),
     ("JUMP_THRESHOLD", "Risk", "Jump guard: pull quotes when the mid moves", "cents", 3, True, 100, "cents ..."),
