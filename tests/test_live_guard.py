@@ -539,3 +539,32 @@ def test_a_pick_the_bot_cannot_quote_is_replaced_at_once(tmp_path, monkeypatch):
     b.last_scan = time.time()
     b.step()
     assert b.picks == [] and "h" in b.excluded and b.last_scan == 0.0
+
+
+def test_hedge_sells_at_market_after_the_wait(tmp_path, monkeypatch):
+    from rewards_bot.strategy import Book
+    client = KillClient()
+    b = _held_bot(tmp_path, monkeypatch, "", client)
+    b.cfg.hedge_after_s = 180
+    book = {"isr": Book(bids=[(0.70, 50)], asks=[(0.73, 50)])}       # NO bid 0.27
+    pos = {"N1": 20.0}
+    b.check_hedges(pos, book)                      # first seen: wait
+    assert client.sold == [] and "N1" in b.held_since
+    b.held_since["N1"] -= 179
+    b.check_hedges(pos, book)
+    assert client.sold == []
+    b.held_since["N1"] -= 2                         # 3 min passed, still held: sell at market
+    b.check_hedges(pos, book)
+    assert client.sold == [("N1", None, 20.0, "SELL")] and pos["N1"] == 0.0
+    b.check_hedges({}, book)                        # gone: forgotten
+    assert "N1" not in b.held_since
+
+
+def test_hedge_off(tmp_path, monkeypatch):
+    from rewards_bot.strategy import Book
+    client = KillClient()
+    b = _held_bot(tmp_path, monkeypatch, "", client)
+    b.cfg.hedge_after_s = 0
+    b.held_since["N1"] = 0.0
+    b.check_hedges({"N1": 20.0}, {"isr": Book(bids=[(0.70, 50)], asks=[(0.73, 50)])})
+    assert client.sold == []

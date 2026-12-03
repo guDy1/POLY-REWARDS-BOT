@@ -1,3 +1,4 @@
+import pytest
 import datetime as dt
 
 from rewards_bot import config as config_mod
@@ -97,7 +98,7 @@ def test_small_budget_keeps_markets_whose_cheap_side_fits():
 def test_scan_lists_good_pools_whose_minimum_does_not_fit(monkeypatch):
     from rewards_bot import scanner, polymarket as pm
     c = config_mod.Config(min_daily_rate=10, max_market_usd=6, bankroll=25, reserve=1, max_markets=4,
-                          scan_min_days_to_end=3, scan_max_day_move=0.10)
+                          scan_min_days_to_end=3, scan_max_day_move=0.10, min_book_depth=0)
     small = market(condition_id="s", market_slug="small", rewards_min_size=20)    # 20 x 0.40 = $8 > $6
     big = market(condition_id="b", market_slug="big", rewards_min_size=200,
                  rewards_config=[{"rate_per_day": 500}])                            # $80: more than all
@@ -122,7 +123,7 @@ def test_min_order_text():
 def test_scan_rechecks_the_pool_on_the_market_page_and_skips_excluded(monkeypatch):
     from rewards_bot import scanner, polymarket as pm
     c = config_mod.Config(min_daily_rate=10, max_market_usd=6, bankroll=25, reserve=1, max_markets=4,
-                          scan_min_days_to_end=3, scan_max_day_move=0.10)
+                          scan_min_days_to_end=3, scan_max_day_move=0.10, min_book_depth=0)
     a = market(condition_id="a", market_slug="cut", rewards_min_size=10,
                rewards_config=[{"rate_per_day": 40}])        # the list says $40, the page says $5
     b = market(condition_id="b", market_slug="ok", rewards_min_size=10)
@@ -148,3 +149,14 @@ def test_money_is_split_by_pool_size():
     b = allocate(picks, 21.0)                 # 12 left after the minimums: 6 / 3 / 3
     assert b == {"a": 10.0, "b": 5.0, "c": 6.0}
     assert allocate([], 10) == {}
+
+
+def test_thin_books_are_not_picked():
+    from rewards_bot.scanner import thin, book_depth
+    from rewards_bot.strategy import Book
+    c = config_mod.Config(min_book_depth=250, min_volume_24h=0)
+    assert book_depth(Book(bids=[(0.40, 100)], asks=[(0.42, 100)])) == pytest.approx(40 + 58)
+    assert thin({"depth": 98, "volume_24h": 5000}, c).startswith("thin book")
+    assert thin({"depth": 400, "volume_24h": 0}, c) is None
+    c.min_volume_24h = 100
+    assert thin({"depth": 400, "volume_24h": 20}, c).startswith("little trading")

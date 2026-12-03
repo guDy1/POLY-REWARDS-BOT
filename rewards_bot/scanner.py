@@ -111,6 +111,24 @@ def _with_budget(cfg, per_market: float):
     return c
 
 
+def book_depth(book: Book, within: float = 0.05) -> float:
+    """Dollars resting within `within` of the mid on both sides (asks valued as the No they are)."""
+    mid = book.mid
+    if mid is None:
+        return 0.0
+    return sum(p * s for p, s in book.bids if mid - p <= within + 1e-9) + \
+        sum((1 - p) * s for p, s in book.asks if p - mid <= within + 1e-9)
+
+
+def thin(r: dict, cfg) -> str | None:
+    """Why a candidate's book is too thin to quote (exits there cost too much), or None."""
+    if r.get("depth", 0) < cfg.min_book_depth:
+        return f"thin book (${r.get('depth', 0):.0f} near the mid)"
+    if r.get("volume_24h", 0) < cfg.min_volume_24h:
+        return f"little trading (${r.get('volume_24h', 0):.0f}/day)"
+    return None
+
+
 def evaluate(m: dict, cfg) -> dict | None:
     """Read the book and estimate our $/day for a minimum-size quote within MAX_MARKET_USD."""
     toks = {t["outcome"].upper(): t["token_id"] for t in m["tokens"]}
@@ -141,7 +159,7 @@ def evaluate(m: dict, cfg) -> dict | None:
             "min_size": params.min_size, "max_spread": params.max_spread, "mid": round(book.mid, 4),
             "spread": round(book.best_ask - book.best_bid, 4), "sides": len(quotes),
             "cost": round(cost, 2), "share": round(share, 4), "est_day": round(est, 2),
-            "min_cost": round(min_cost(m), 2),
+            "min_cost": round(min_cost(m), 2), "depth": round(book_depth(book), 2),
             "end": end.strftime("%Y-%m-%d") if end else "", "volume_24h": round(float(m.get("volume_24hr") or 0))}
 
 
@@ -187,6 +205,10 @@ def scan(cfg, log=None, max_books: int = 250, exclude=()) -> dict:
     for r in rows:
         if len(picks) >= cfg.max_markets:
             break
+        why_thin = thin(r, cfg)
+        if why_thin:
+            r["skip"] = why_thin
+            continue
         if r["condition_id"] in exclude:
             r["skip"] = "skipped by the bot a moment ago"
             continue

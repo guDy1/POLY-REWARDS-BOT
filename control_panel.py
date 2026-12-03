@@ -65,6 +65,18 @@ WHOLE_BALANCE = "Whole balance"
 
 DEFAULT_STOP = "10%"
 DEFAULT_MARKETS = "4"
+DEFAULT_HEDGE = "3 min"
+
+
+def hedge_minutes(txt):
+    """The Hedge after box in minutes: "off" -> 0, "3 min" / "3" -> 3 (ValueError otherwise)."""
+    t = str(txt or "").strip().lower().replace("minutes", "").replace("min", "").strip()
+    if t in ("off", "no", "0", ""):
+        return 0.0
+    v = float(t.replace(",", "."))
+    if not 0 < v <= 1440:
+        raise ValueError("1 to 1440 minutes")
+    return v
 
 
 def stop_loss_usd(spec, bankroll):
@@ -102,9 +114,9 @@ def live_sizing(bankroll, markets=4, stop_loss=DEFAULT_STOP):
             "max_market_usd": round(max(0.0, bankroll - reserve) / markets, 2),
             "max_loss": stop_loss_usd(stop_loss, bankroll)}
 QUIET_EVENTS = ("quote",)
-# Reward estimates are optimistic (our share of each pool is a guess), so the panel shows them
-# at 25% everywhere: rewards, total P&L, $/hour and ROI.
-REWARD_FACTOR = 0.25                        # hidden from the event log unless asked for
+# Reward estimates are shown as the bot computes them. On Dec 3 Polymarket paid about half of
+# the bot's estimate for the live run ($0.59 of $1.15); the 25% cut used before v1.26 is gone.
+REWARD_FACTOR = 1.0
 
 
 # ---------------------------- small helpers ----------------------------------
@@ -570,6 +582,23 @@ def min_order_text(min_size, mid):
     return f"{min_size:g} sh"
 
 
+def open_pnl(q):
+    """(value at mid, P&L against the average buy price, shares held) of one market's quote event."""
+    mid = q.get("mid")
+    if not isinstance(mid, (int, float)):
+        return 0.0, 0.0, 0
+    value = pnl = 0.0
+    n = 0
+    for pos_k, ent_k, px in (("pos_yes", "yes_entry", mid), ("pos_no", "no_entry", 1 - mid)):
+        sh = q.get(pos_k) or 0
+        if sh > 0.01:
+            n += 1
+            value += sh * px
+            if isinstance(q.get(ent_k), (int, float)):
+                pnl += sh * (px - q[ent_k])
+    return value, pnl, n
+
+
 def orders_cost(quotes):
     """$ shares x price of orders written like "BUY YES 20@0.24" (buys: cash they tie up;
     sells: what they pay if filled)."""
@@ -659,7 +688,7 @@ def session_summary(state_dir):
     return {"start": rows[0][0], "end": rows[-1][0], "secs": secs, "mode": mode or "?",
             "start_equity": start_eq, "end_equity": rows[-1][2], "pnl": pnl, "rewards": rewards,
             "start_cash": rows[0][1], "end_cash": rows[-1][1],
-            "rewards_kind": "paid" if paid else ("est. 25%" if est is not None else "-"),
+            "rewards_kind": "paid" if paid else ("est." if est is not None else "-"),
             "total": total, "fills": fills, "buys": buys,
             "roi": total / start_eq if start_eq > 0 else None,
             "per_h": total / (secs / 3600) if secs >= 180 else None}
@@ -768,8 +797,7 @@ def describe(rec):
     if ev == "paper_report":
         return (fmt_time(rec["_epoch"]), "Hourly report", "",
                 f"trading {money(rec.get('trading_pnl'), True)}, est. rewards "
-                f"{money(rec.get('est_rewards'))} (25%: {money(0.25 * rec['est_rewards']) if isinstance(rec.get('est_rewards'), (int, float)) else '-'}), "
-                f"total at 25% {money(rec.get('total_pnl_if_rewards_25pct'), True)}, "
+                f"{money(rec.get('est_rewards'))}, total {money(rec.get('total_pnl'), True)}, "
                 f"{rec.get('fills', 0)} fills")
     if ev == "quote":
         details = ", ".join(rec.get("quotes") or []) or "no quotes"
@@ -783,7 +811,11 @@ def describe(rec):
         details = (f"{rec.get('token')} {rec.get('size')} bought at {rec.get('entry')}: bid "
                    f"{rec.get('bid')} reached the stop {rec.get('stop')} ({rec.get('rule')}), "
                    f"loss about {money(rec.get('loss'), True)}; selling at market, no buys here for 30 min")
-    elif ev in ("kill_sell", "position_stop_sell"):
+    elif ev == "hedge":
+        details = (f"{rec.get('token')} {rec.get('size')} bought at {rec.get('entry')} not sold at "
+                   f"entry + 1c within {rec.get('held_min')} min: selling at the bid {rec.get('bid')} "
+                   f"({money(rec.get('result'), True) if rec.get('result') is not None else '?'})")
+    elif ev in ("kill_sell", "position_stop_sell", "hedge_sell"):
         if rec.get("ok"):
             avg = rec.get("avg_price")
             details = (f"sold {rec.get('size')} {rec.get('outcome', '')} at "
@@ -805,7 +837,8 @@ def describe(rec):
              "exit_only": "Selling off", "dropped": "Dropped", "scan_error": "Scan error",
              "kill_switch": "KILL SWITCH", "kill_sell": "Kill: market sell",
              "replaced": "Replaced (can't quote)", "settings_changed": "Settings changed", "settings_error": "Settings NOT applied",
-             "position_stop": "POSITION STOP", "position_stop_sell": "Position stop: market sell", "kill_done": "Kill: done",
+             "position_stop": "POSITION STOP", "position_stop_sell": "Position stop: market sell",
+             "hedge": "Hedge after fill", "hedge_sell": "Hedge: market sell", "kill_done": "Kill: done",
              "buy_filled_wait": "Buy filled, waiting"}
     return (fmt_time(rec["_epoch"]), names.get(ev, ev), pretty_market(rec["market"])
             if rec.get("market") else "", details)
@@ -885,13 +918,14 @@ class Panel:
         self.duration.trace_add("write", lambda *_: self.schedule_push())
         self.push_after = None
         self.pushed_duration = self.duration.get()
-        self.bank_box = self.stop_box = self.pstop_box = self.markets_box = None
+        self.bank_box = self.stop_box = self.pstop_box = self.markets_box = self.hedge_box = None
         if profile.sizable:
             saved = self.load_choice()
             self.bank_var = tk.StringVar(value=saved["bankroll"])
             self.stop_var = tk.StringVar(value=saved["stop_loss"])
             self.pstop_var = tk.StringVar(value=saved["position_stop"])
             self.markets_var = tk.StringVar(value=saved["max_markets"])
+            self.hedge_var = tk.StringVar(value=saved["hedge"])
             self.duration.set(saved["run_for"])
             self.pushed_duration = saved["run_for"]
             for i, (label, var, values, hint) in enumerate([
@@ -904,7 +938,9 @@ class Panel:
                     ("Position stop:", self.pstop_var, [POSITION_STOP_OFF, "5c", "10c", "30%", "50%"],
                      "per fill: off, 5c or 30%"),
                     ("Max markets:", self.markets_var, ["2", "3", "4", "5", "6", "8"],
-                     "money split by pool size")]):
+                     "money split by pool size"),
+                    ("Hedge after:", self.hedge_var, ["off", "1 min", "3 min", "5 min"],
+                     "sell a fill at market if not sold")]):
                 r = row + 1 + i
                 ttk.Label(opts, text=label).grid(row=r, column=0, sticky="e", padx=(0, 4))
                 box = ttk.Combobox(opts, textvariable=var, width=20, values=values)
@@ -918,8 +954,10 @@ class Panel:
                     self.stop_box = box
                 elif i == 2:
                     self.pstop_box = box
-                else:
+                elif i == 3:
                     self.markets_box = box
+                else:
+                    self.hedge_box = box
             self.apply_choice()
         # Reset session / Open folder / Open log sit in the window's top bar, next to Update…,
         # and act on the tab that is open (App.tab_buttons).
@@ -930,9 +968,9 @@ class Panel:
         self.cards = {}
         for i, (key, title) in enumerate([("equity", "Equity (cash + positions)"),
                                           ("trading", "Trading P&L"),
-                                          ("rewards", "Est. rewards (25%)"),
+                                          ("rewards", "Rewards"),
                                           ("total", "Total P&L"),
-                                          ("total25", "Total if rewards are 100%"),
+                                          ("open", "Open positions"),
                                           ("hourly", "Per hour · ROI"),
                                           ("runtime", "Total run time"),
                                           ("stop", "Stop-loss room left")]):
@@ -963,10 +1001,10 @@ class Panel:
         cols = [("market", "Market", 250), ("status", "Status", 170), ("mid", "Mid", 50),
                 ("yes", "Yes held", 62), ("no", "No held", 62), ("orders", "Our orders", 200),
                 ("cost", "Order cost", 80), ("min", "Min order", 100), ("share", "Est. share", 72),
-                ("day", "$/day (25%)", 92),
-                ("earned", "Rewards (25%)", 104), ("updated", "Updated", 70)]
+                ("day", "Est. $/day", 80),
+                ("openpnl", "Open P&L", 80), ("updated", "Updated", 70)]
         self.mk_tree = self.make_tree(mk, cols, right=("mid", "yes", "no", "cost", "min", "share", "day",
-                                                       "earned"), stretch=("market", "orders"))
+                                                       "openpnl"), stretch=("market", "orders"))
         self.mk_tree.tag_configure("quoting", foreground=self.GREEN)
         self.mk_tree.tag_configure("skipped", foreground=self.GREY)
         self.mk_tree.tag_configure("pulled", foreground="#d97706")
@@ -992,7 +1030,7 @@ class Panel:
         nb.add(scf, text="  Scanner  ")
         self.scan_lbl = ttk.Label(scf, text="", anchor="w")
         self.scan_lbl.pack(fill="x", pady=(0, 4))
-        cols = [("pick", "", 26), ("market", "Market", 330), ("day", "$/day (25%)", 85),
+        cols = [("pick", "", 26), ("market", "Market", 330), ("day", "Est. $/day", 85),
                 ("cost", "Order cost", 80), ("share", "Est. share", 75), ("pool", "Pool $/day", 80),
                 ("min", "Min shares", 75), ("mincost", "Min cost", 70), ("mid", "Mid", 55),
                 ("end", "Ends", 90)]
@@ -1184,7 +1222,8 @@ class Panel:
         if self.mode_box is not None:
             self.mode_box.state(["!disabled", "readonly"] if idle else ["disabled"])
         self.duration_box.state(["!disabled", "readonly"] if editable else ["disabled"])
-        for box in (self.bank_box, self.stop_box, self.pstop_box, self.markets_box):   # typed into
+        for box in (self.bank_box, self.stop_box, self.pstop_box, self.markets_box,
+                    self.hedge_box):   # typed into
             if box is not None:
                 box.state(["!disabled", "!readonly"] if editable else ["disabled"])
         self.pause_btn.config(text="▶  Resume" if mode == "paused" else "❚❚  Pause")
@@ -1247,30 +1286,31 @@ class Panel:
         show("trading", pnl, "positions at mid, no rewards")
         if paper:
             raw = rep.get("est_rewards")
-            r25 = REWARD_FACTOR * raw if isinstance(raw, (int, float)) else None
-            show("rewards", r25, f"25% of the raw estimate {money(raw)} "
-                 f"({rep.get('days', 0):g} days)", signed=False, color=self.GREEN)
+            show("rewards", raw, f"estimated ({rep.get('days', 0):g} days)", signed=False,
+                 color=self.GREEN)
             nf = rep.get("fills", 0)
-            show("total", rep.get("total_pnl_if_rewards_25pct"),
-                 f"trading + 25% of rewards, {nf} fill{'s' * (nf != 1)}")
-            show("total25", rep.get("total_pnl"), "raw estimate, likely too high", color=self.GREY)
+            show("total", rep.get("total_pnl"), f"trading + est. rewards, {nf} fill{'s' * (nf != 1)}")
         elif self.bot_mode_name() == "LIVE" or self.p.key == "live":
             # Live: what Polymarket says it paid (yesterday + today), and the estimate for the
-            # orders resting now, at 25% like everywhere else.
+            # orders resting now.
             paid = sum(self.feed.paid.values()) if self.feed.paid else None
             est = sum(REWARD_FACTOR * (m["quote"] or {}).get("est_reward_day", 0)
                       for m in self.feed.markets.values()
                       if (m["status"] or ("",))[0] == "quoting" and m["quote"])
             show("rewards", paid if paid is not None else "-",
-                 f"paid by Polymarket · est. {money(est)}/day now (25%)", signed=False,
+                 f"paid by Polymarket · est. {money(est)}/day now", signed=False,
                  color=self.GREEN if paid else self.GREY)
             total = (pnl or 0) + (paid or 0) if pnl is not None else None
             show("total", total, "trading + rewards paid")
-            show("total25", "-", "live: only real payouts count", signed=False, color=self.GREY)
         else:
-            for k in ("rewards", "total", "total25"):
+            for k in ("rewards", "total"):
                 show(k, "-", "paper mode only", signed=False,
                      color=self.GREY)
+        value, opnl, n = self.open_positions()
+        if n:
+            show("open", opnl, f"{n} position{'s' * (n != 1)} worth {money(value)} at mid, vs buy price")
+        else:
+            show("open", "-", "no shares held", signed=False, color=self.GREY)
         self.render_rate(rep if paper else None, pnl, equity, show)
         if pnl is not None:
             room = max(0.0, max_loss + pnl)
@@ -1284,6 +1324,18 @@ class Panel:
             show("stop", "-", f"limit ${max_loss:g}", signed=False, color=self.GREY)
             self.stop_bar["value"] = 100
 
+    def open_positions(self):
+        """(value at mid, P&L vs buy price, positions) over the markets in the last quotes."""
+        value = pnl = 0.0
+        n = 0
+        for m in self.feed.markets.values():
+            q = m.get("quote") or {}
+            if (m.get("status") or ("",))[0] == "dropped":
+                continue
+            v, p_, k = open_pnl(q)
+            value, pnl, n = value + v, pnl + p_, n + k
+        return value, pnl, n
+
     def render_rate(self, rep, pnl, equity, show):
         """Total run time, and P&L per hour and ROI over that time."""
         self.clock.update()
@@ -1296,7 +1348,7 @@ class Panel:
         else:
             show("runtime", "-", "starts counting with the first cycle", signed=False,
                  color=self.GREY)
-        total = rep.get("total_pnl_if_rewards_25pct") if rep else pnl
+        total = rep.get("total_pnl") if rep else pnl
         hours = secs / 3600
         if not isinstance(total, (int, float)) or hours < 0.05:
             show("hourly", "-", "after a few minutes of running", signed=False, color=self.GREY)
@@ -1305,7 +1357,7 @@ class Panel:
             and equity - pnl > 0 else self.p.setting("BANKROLL", 100)
         per_h = total / hours
         roi = 100 * total / base if base else 0.0
-        what = "trading + 25% of rewards" if rep else "trading only"
+        what = "trading + est. rewards" if rep else "trading only"
         sign = "+" if roi > 0 else ""
         color = self.GREEN if per_h > 0.0005 else self.RED if per_h < -0.0005 else "black"
         show("hourly", f"{money(per_h, True)}/h",
@@ -1341,7 +1393,7 @@ class Panel:
             picked = bool(r.get("picked"))
             name = pretty_market(r.get("slug")) + (f"  ({r['skip']})" if r.get("skip") else "")
             tree.insert("", "end", values=(
-                "✓" if picked else "", name, money(REWARD_FACTOR * r["est_day"]) if isinstance(r.get("est_day"), (int, float)) else "-",
+                "✓" if picked else "", name, money(r["est_day"]) if isinstance(r.get("est_day"), (int, float)) else "-",
                 money(r.get("cost")), f"{r.get('share', 0):.1%}", money(r.get("pool_day")),
                 f"{r.get('min_size', 0):g}",
                 money(r["min_cost"]) if isinstance(r.get("min_cost"), (int, float)) else "-",
@@ -1351,7 +1403,6 @@ class Panel:
 
     def render_markets(self):
         rep = read_json(self.p.report)
-        earned = rep.get("rewards_by_market") or {}
         tree = self.mk_tree
         now = time.time()
         want = []
@@ -1384,10 +1435,9 @@ class Panel:
                    min_order_text(q.get("min_size"), q.get("mid")),
                    f"{q['est_share']:.1%}" if isinstance(q.get("est_share"), (int, float))
                    and kind == "quoting" else "-",
-                   money(REWARD_FACTOR * q["est_reward_day"]) if kind == "quoting"
+                   money(q["est_reward_day"]) if kind == "quoting"
                    and isinstance(q.get("est_reward_day"), (int, float)) else "-",
-                   money(REWARD_FACTOR * earned[slug]) if isinstance(earned.get(slug), (int, float))
-                   else "-",
+                   money(open_pnl(q)[1], True) if q and open_pnl(q)[2] else "-",
                    fmt_time(max(ep, m["seen"]), "%H:%M:%S"))
             want.append((slug, row, tag))
         want.sort(key=lambda x: (x[2] != "quoting", x[0]))
@@ -1720,6 +1770,7 @@ class Panel:
                 "stop_loss": str(d.get("stop_loss") or DEFAULT_STOP),
                 "position_stop": str(d.get("position_stop") or POSITION_STOP_OFF),
                 "max_markets": str(d.get("max_markets") or DEFAULT_MARKETS),
+                "hedge": str(d.get("hedge") or DEFAULT_HEDGE),
                 "run_for": d.get("run_for") if d.get("run_for") in DURATIONS else "Until I press Stop"}
 
     def save_choice(self):
@@ -1730,6 +1781,7 @@ class Panel:
                            "stop_loss": self.stop_var.get().strip(),
                            "position_stop": self.pstop_var.get().strip(),
                            "max_markets": self.markets_var.get().strip(),
+                           "hedge": self.hedge_var.get().strip(),
                            "run_for": self.duration.get()}, f)
         except OSError:
             pass
@@ -1765,6 +1817,10 @@ class Panel:
             self.parse_markets()
         except ValueError:
             return "Max markets: type a whole number from 1 to 20."
+        try:
+            hedge_minutes(self.hedge_var.get())
+        except ValueError:
+            return "Hedge after: type off or a number of minutes, like 3."
         stop = self.stop_var.get().strip()
         try:
             loss = stop_loss_usd(stop, amount if amount is not None else 100.0)
@@ -1793,9 +1849,13 @@ class Panel:
             markets = self.parse_markets()
         except ValueError:
             return
+        try:
+            hedge = f"{hedge_minutes(self.hedge_var.get()):g}"
+        except ValueError:
+            return
         if amount is None:
             self.p.chosen = {"BANKROLL": "all", "MAX_MARKETS": str(markets), "STOP_LOSS": stop,
-                             "POSITION_STOP": pstop}
+                             "POSITION_STOP": pstop, "HEDGE_AFTER_MIN": hedge}
             return
         try:
             from_cfg = live_sizing(amount, markets=markets, stop_loss=stop)
@@ -1803,11 +1863,12 @@ class Panel:
             return
         self.p.chosen = {k.upper(): f"{v:g}" for k, v in from_cfg.items()}
         self.p.chosen["POSITION_STOP"] = pstop
+        self.p.chosen["HEDGE_AFTER_MIN"] = hedge
 
     def schedule_push(self):
         """While the bot runs, send the boxes to it 1 s after the last change (so a half-typed
         "1" on the way to "15%" is never applied)."""
-        if self.p.sizable and hasattr(self, "markets_var") and not self.choice_error():
+        if self.p.sizable and hasattr(self, "hedge_var") and not self.choice_error():
             self.save_choice()                 # every valid change is the new default
         if self.mode not in ("running", "paused", "stale", "external"):
             return
@@ -1827,6 +1888,7 @@ class Panel:
             pstop = self.pstop_var.get().strip()
             payload.update(bankroll="all" if amount is None else f"{amount:g}",
                            max_markets=self.parse_markets(),
+                           hedge_after_min=hedge_minutes(self.hedge_var.get()),
                            stop_loss=self.stop_var.get().strip() or DEFAULT_STOP,
                            position_stop="" if pstop.lower() == POSITION_STOP_OFF else pstop)
             self.save_choice()
@@ -1898,7 +1960,7 @@ class ResultsTab:
         self.tree.tag_configure("pos", foreground="#1e8e3e")
         self.tree.tag_configure("neg", foreground="#c5221f")
         ttk.Label(frame, text="Total = trading P&L (positions at mid) + rewards: what Polymarket paid "
-                              "in live sessions, 25% of the estimate in paper ones. A session ends at "
+                              "in live sessions, the bot's estimate in paper ones. A session ends at "
                               "Reset session.", foreground="#5f6368", padding=(16, 0, 16, 10)).pack(
             anchor="w")
         self.last = 0.0
