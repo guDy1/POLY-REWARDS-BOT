@@ -141,13 +141,17 @@ def test_scan_rechecks_the_pool_on_the_market_page_and_skips_excluded(monkeypatc
     assert skips["cut"] == "pool now $5/day" and "skipped by the bot" in skips["excluded"]
 
 
-def test_money_is_split_by_pool_size():
+def test_money_goes_where_it_earns_most_per_dollar():
     from rewards_bot.scanner import allocate
-    picks = [{"condition_id": "a", "cost": 4.0, "pool_day": 100},
-             {"condition_id": "b", "cost": 2.0, "pool_day": 50},
-             {"condition_id": "c", "cost": 3.0, "pool_day": 50}]
-    b = allocate(picks, 21.0)                 # 12 left after the minimums: 6 / 3 / 3
-    assert b == {"a": 10.0, "b": 5.0, "c": 6.0}
+    picks = [{"condition_id": "cirg", "cost": 2.4, "est_day": 4.85},     # 2.02 $/day per $
+             {"condition_id": "goog", "cost": 2.2, "est_day": 3.98},     # 1.81
+             {"condition_id": "bip", "cost": 2.2, "est_day": 1.68}]      # 0.76
+    b = allocate(picks, 12.0, cap_share=1.0)       # 5.2 left after the minimums
+    assert b["cirg"] > b["goog"] > b["bip"] and abs(sum(b.values()) - 12.0) < 0.02
+    assert abs((b["cirg"] - 2.4) / (b["bip"] - 2.2) - 2.02 / 0.76) < 0.05
+    capped = allocate(picks, 30.0)                 # no market above 40% (12): the rest moves on
+    assert capped["cirg"] == 12.0 and all(v <= 12.0 for v in capped.values())
+    assert capped["cirg"] >= capped["goog"] > capped["bip"] and abs(sum(capped.values()) - 30.0) < 0.02
     assert allocate([], 10) == {}
 
 
@@ -160,3 +164,13 @@ def test_thin_books_are_not_picked():
     assert thin({"depth": 400, "volume_24h": 0}, c) is None
     c.min_volume_24h = 100
     assert thin({"depth": 400, "volume_24h": 20}, c).startswith("little trading")
+
+
+def test_drops_esports_and_short_events():
+    for q in ("Counter-Strike: G2 vs Vitality (BO3) - PGL Major Grand Final",
+              "Will Arsenal win on matchday 15?", "Dota 2: Team Spirit vs Liquid",
+              "Will Bitcoin close above $100k today?", "LoL: T1 vs Gen.G Game 3 Winner"):
+        assert prefilter(market(question=q, market_slug="x"), cfg(), NOW), q
+    assert prefilter(market(question="Arsenal matchday 15: most corners", market_slug="x"), cfg(),
+                     NOW) == "sports / esports match or short event"
+    assert prefilter(market(question="Will the Fed cut rates in March 2027?"), cfg(), NOW) is None

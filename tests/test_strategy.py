@@ -1,3 +1,4 @@
+import pytest
 from rewards_bot.strategy import (Book, JumpGuard, Quote, QuoteSettings, RewardParams, desired_quotes,
                                   diff_orders, estimate_share, order_score, our_q)
 
@@ -134,3 +135,11 @@ def test_orders_grow_to_use_a_bigger_budget():
     assert yes.size == 25            # $5 per side / 0.20, more than the 20-share minimum
     q = desired_quotes(book, params, 0.01, 0, 0, QuoteSettings(max_market_usd=10), 5)
     assert [x for x in q if x.token == "YES"][0].size == 20
+
+
+def test_exit_depth_counts_bids_within_2c_of_the_best():
+    from rewards_bot.strategy import Book, exit_depth
+    b = Book(bids=[(0.40, 100), (0.39, 50), (0.37, 1000)], asks=[(0.42, 10), (0.44, 20), (0.47, 500)])
+    assert exit_depth(b, "YES") == pytest.approx(40 + 19.5)          # 0.37 is 3c away
+    assert exit_depth(b, "NO") == pytest.approx(0.58 * 10 + 0.56 * 20)
+    assert exit_depth(Book(bids=[], asks=[]), "YES") == 0.0

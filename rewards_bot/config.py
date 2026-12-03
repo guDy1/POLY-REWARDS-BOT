@@ -63,7 +63,6 @@ def _f(name: str, default: float) -> float:
 @dataclass
 class Config:
     dry_run: bool = True
-    paper: bool = False             # MODE=paper: virtual orders filled against the real trade tape
     private_key: str = ""
     funder: str = ""                # Polymarket proxy wallet address (shown in your profile)
     signature_type: int = 1         # 0 = EOA, 1 = email/Magic proxy, 2 = browser-wallet proxy
@@ -119,7 +118,6 @@ def load(markets_path: str = "markets.json") -> Config:
         load_dotenv()
     c = Config(
         dry_run=os.getenv("DRY_RUN", "true").lower() != "false" or os.getenv("MODE", "").lower() == "paper",
-        paper=os.getenv("MODE", "").lower() == "paper",
         private_key=os.getenv("PRIVATE_KEY", ""),
         funder=os.getenv("FUNDER_ADDRESS", ""),
         signature_type=int(os.getenv("SIGNATURE_TYPE", "1")),
@@ -166,7 +164,7 @@ def load(markets_path: str = "markets.json") -> Config:
     c.markets = [m for m in json.loads(Path(markets_path).read_text())["markets"] if m.get("enabled", True)]
     if c.bankroll_all and c.dry_run:
         raise SystemExit("BANKROLL=all (whole balance) only works in live mode; give an amount for "
-                         "paper or dry runs.")
+                         "dry runs.")
     try:
         stop_loss_usd(c.stop_loss, 100.0)
     except ValueError:

@@ -38,6 +38,21 @@ AVOID = re.compile(
     r"oct(ober)?|nov(ember)?|dec(ember)?)[- ]\d{1,2}\b",
     re.IGNORECASE)
 
+# Short-lived event markets: esports / sports matches, stages and tournaments, results like "3-0",
+# and "today / tonight / this weekend". A G2 "go 3-0 in stage 3 of the PGL Major" market resolved
+# to 0 within hours on Dec 3 and cost $4.60, 53% of that day's trading loss.
+EVENTS = re.compile(
+    r"\b\d-\d\b|\bstage[- ]\d|\bround[- ]of[- ]\d+|\bmatchday|\bweek[- ]\d+\b|\bgame[- ]\d\b|"
+    r"\bmap[- ]\d\b|grand[- ]final|play-?offs?|\bgroup[- ]stage|quarter-?finals?|semi-?finals?|"
+    r"\b(pgl|iem|esl|blast|cs2|csgo|counter[- ]strike|dota|valorant|league[- ]of[- ]legends|lol[- ]worlds|"
+    r"overwatch|rocket[- ]league|esports?)\b|"
+    r"\b(la[- ]liga|serie[- ]a|bundesliga|ligue[- ]1|mls|formula[- ]1|f1|grand[- ]prix|wimbledon|"
+    r"us[- ]open|french[- ]open|australian[- ]open|olympics?|world[- ]cup|super[- ]bowl|stanley[- ]cup|"
+    r"world[- ]series|fifa|uefa|boxing|fight)\b|"
+    r"\b(today|tonight|this[- ]week(end)?)\b",
+    re.IGNORECASE)
+SHORT_EVENT = "sports / esports match or short event"
+
 
 def _rate(m: dict) -> float:
     return sum(float(c.get("rate_per_day") or 0) for c in m.get("rewards_config") or [])
@@ -77,6 +92,8 @@ def prefilter(m: dict, cfg, now: dt.datetime) -> str | None:
     text = f"{m.get('question', '')} {m.get('market_slug', '')} {m.get('event_slug', '')}"
     if AVOID.search(text):
         return "weather / sports / short-term"
+    if EVENTS.search(text):
+        return SHORT_EVENT
     toks = m.get("tokens") or []
     if len(toks) != 2:
         return "not a yes/no market"
@@ -254,19 +271,41 @@ def scan(cfg, log=None, max_books: int = 250, exclude=()) -> dict:
     return out
 
 
-def allocate(picks: list[dict], total: float) -> dict:
-    """Split the money over the picked markets in proportion to their reward pools ($/day):
-    each first gets what its minimum order costs, then the rest goes pool-weighted, so a $100/day
-    pool gets twice the extra money of a $50/day one."""
+MAX_MARKET_SHARE = 0.40   # no market gets more than this share of the bankroll (one bad event)
+
+
+def allocate(picks: list[dict], total: float, cap_share: float = MAX_MARKET_SHARE) -> dict:
+    """Split the money over the picked markets by how much each earns per dollar of orders
+    (est. $/day / order cost at the minimum size): each first gets what its minimum order costs,
+    then the rest goes to the markets that pay most per dollar, in proportion, with no market above
+    `cap_share` of the total (what a capped market can't take goes to the others). Our share of a
+    pool is small (0.4-2.5% on Dec 3), so a bigger order earns about proportionally more there."""
     if not picks:
         return {}
-    base = {r["condition_id"]: r["cost"] for r in picks}
-    extra = max(0.0, total - sum(base.values()))
-    w = {r["condition_id"]: max(float(r.get("pool_day") or 0), 0.0) for r in picks}
+    base = {r["condition_id"]: float(r["cost"]) for r in picks}
+    w = {}
+    for r in picks:
+        cost = float(r.get("cost") or 0)
+        w[r["condition_id"]] = max(float(r.get("est_day") or 0), 0.0) / cost if cost > 0 else 0.0
     if sum(w.values()) <= 0:
         w = {c: 1.0 for c in w}
-    tw = sum(w.values())
-    return {c: round(base[c] + extra * w[c] / tw, 2) for c in base}
+    cap = {c: max(base[c], cap_share * total) for c in base}
+    out = dict(base)
+    extra = max(0.0, total - sum(base.values()))
+    open_ = {c for c in base if out[c] < cap[c] - 1e-9 and w[c] > 0}
+    while extra > 1e-6 and open_:
+        tw = sum(w[c] for c in open_)
+        spent = 0.0
+        for c in list(open_):
+            add = min(extra * w[c] / tw, cap[c] - out[c])
+            out[c] += add
+            spent += add
+            if out[c] >= cap[c] - 1e-9:
+                open_.discard(c)
+        extra -= spent
+        if spent <= 1e-9:
+            break
+    return {c: round(v, 2) for c, v in out.items()}
 
 
 def save(state_dir: Path, result: dict):

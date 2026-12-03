@@ -20,8 +20,8 @@ def test_bot_key():
 
 def test_each_profile_owns_only_its_bot(monkeypatch):
     monkeypatch.setattr(cp, "FROZEN", True)
-    main, big = cp.OLD_PROFILES
-    live, paper = cp.PROFILES
+    main, paper, big = cp.OLD_PROFILES
+    (live,) = cp.PROFILES
     assert main.owns(exe("--run-bot")) and not big.owns(exe("--run-bot"))
     assert big.owns(exe("--run-bot", "--bot", "500")) and not main.owns(exe("--run-bot", "--bot", "500"))
     assert live.owns(exe("--run-bot", "--bot", "live")) and not paper.owns(exe("--run-bot", "--bot", "live"))
@@ -29,14 +29,15 @@ def test_each_profile_owns_only_its_bot(monkeypatch):
 
 
 def test_live_tab_comes_first_and_old_tabs_are_gone():
-    assert [p.key for p in cp.PROFILES] == ["live", "paper"]
+    assert [p.key for p in cp.PROFILES] == ["live"]                # paper bot removed in v1.30
+    assert cp.profile_by_key("paper").title == "Paper"            # still found for a leftover bot
     assert cp.profile_by_key("500").title == "$500 bot"          # still found for a leftover bot
     assert cp.profile_by_key("500").state_dir.endswith(os.path.join("paper-500", "state"))
 
 
 def test_bots_from_other_folders_are_ignored(monkeypatch):
     monkeypatch.setattr(cp, "FROZEN", True)
-    main, big = cp.OLD_PROFILES
+    main, _, big = cp.OLD_PROFILES
     # the pre-1.4 paper-500 folder had its own copy of the exe
     other = '"' + os.path.join(cp.BASE_DIR, "paper-500", "PolyRewardsBot.exe") + '" --run-bot'
     assert not main.owns(other) and not big.owns(other)
@@ -49,14 +50,14 @@ def test_source_panel_owns_its_venv(monkeypatch):
     monkeypatch.setattr(cp, "FROZEN", False)
     venv_py = os.path.join(cp.BASE_DIR, ".venv", "bin", "python")
     assert cp.OLD_PROFILES[0].owns(f"{venv_py} -u -m rewards_bot.bot run")
-    assert cp.OLD_PROFILES[1].owns(f"{venv_py} -u -m rewards_bot.bot run --bot 500")
-    assert cp.OLD_PROFILES[0].owns("python -m rewards_bot.bot run")     # start_paper.bat
-    assert cp.PROFILES[1].owns(f"{venv_py} -u -m rewards_bot.bot run --bot paper")
+    assert cp.OLD_PROFILES[2].owns(f"{venv_py} -u -m rewards_bot.bot run --bot 500")
+    assert cp.OLD_PROFILES[0].owns("python -m rewards_bot.bot run")     # the old start_paper.bat
+    assert cp.OLD_PROFILES[1].owns(f"{venv_py} -u -m rewards_bot.bot run --bot paper")
 
 
 def test_500_settings(monkeypatch):
     monkeypatch.setattr(cp, "read_env", lambda: {"BOT500_MAX_MARKETS": "15", "BANKROLL": "100"})
-    main, big = cp.OLD_PROFILES
+    main, _, big = cp.OLD_PROFILES
     env = big.settings()
     assert env["BANKROLL"] == "500" and env["MAX_LOSS"] == "50" and env["MAX_MARKETS"] == "15"
     assert env["STATE_DIR"] == big.state_dir != main.state_dir
@@ -138,22 +139,7 @@ def test_paid_rewards_are_summed():
 
 def test_live_tab_checks_for_jumps_every_half_second():
     assert cp.profile_by_key("live").settings()["FAST_CHECK_S"] == "0.5"
-    assert cp.profile_by_key("paper").settings()["FAST_CHECK_S"] == "0.5"   # same as live
     assert "FAST_CHECK_S" not in cp.profile_by_key("500").settings()
-
-
-def test_paper_tab_mirrors_the_live_sizing():
-    live, paper = cp.profile_by_key("live"), cp.profile_by_key("paper")
-    assert paper.modes == ["Paper trading (no money)"] and paper.sizable
-    assert paper.settings()["STATE_DIR"] != live.settings()["STATE_DIR"]
-    try:
-        for p in (live, paper):
-            p.chosen = {k.upper(): f"{v:g}" for k, v in cp.live_sizing(30, stop_loss="$3").items()}
-        drop = ("STATE_DIR",)
-        assert {k: v for k, v in paper.settings().items() if k not in drop} == \
-               {k: v for k, v in live.settings().items() if k not in drop}
-    finally:
-        live.chosen = paper.chosen = {}
 
 
 def write_session(d, rows, events):
@@ -210,18 +196,30 @@ def test_session_after_one_that_held_shares_starts_from_its_end(tmp_path):
     assert sum(x["pnl"] for x in sess) == pytest.approx(21.16 - 24.98)
 
 
-def test_results_leave_out_the_500_bot():
+def test_results_show_only_the_live_bot():
     import inspect
-    assert 'p.key != "500"' in inspect.getsource(cp.ResultsTab.refresh)
+    assert "for prof in PROFILES:" in inspect.getsource(cp.ResultsTab.refresh)
 
 
-def test_paper_session_counts_the_estimated_rewards(tmp_path):
-    d = str(tmp_path / "s")
-    write_session(d, [("2026-12-03T00:00:00Z", 25, 25, 0), ("2026-12-03T00:03:00Z", 25, 25, 0)],
-                  [{"event": "start", "mode": "paper"},
-                   {"event": "paper_report", "est_rewards": 2.0}])
-    sm = cp.session_summary(d)
-    assert sm["rewards"] == 2.0 and sm["rewards_kind"] == "est." and sm["mode"] == "paper"
+def test_roi_per_day_and_month():
+    day, month, base, profit = cp.roi_rates(0.5, 25.5, 0.5, 12 * 3600, 100)
+    assert base == 25.0 and day == pytest.approx(0.04) and month == pytest.approx(1.2)
+    assert cp.roi_rates(0.5, 25.5, 0.5, 60, 100) is None             # under 3 minutes
+    assert cp.roi_rates(None, None, None, 3600, 25) is None
+    assert cp.roi_rates(-1.0, None, None, 86400, 25)[0] == pytest.approx(-0.04)   # bankroll fallback
+
+
+def test_fills_tab_keeps_only_buys_still_held():
+    f = lambda ep, side, size, mk="m", tok="YES", px=0.1: {"_epoch": ep, "market": mk, "token": tok,
+                                                          "side": side, "size": size, "price": px}
+    fills = [f(1, "BUY", 20), f(2, "SELL", 20, px=0.11),        # closed
+             f(3, "BUY", 20), f(4, "BUY", 10), f(5, "SELL", 25),  # 5 left of the second buy
+             f(6, "BUY", 20, mk="x")]
+    rows = cp.open_buy_fills(fills)
+    assert [(r[0]["_epoch"], r[1]) for r in rows] == [(6, 20.0), (4, 5.0)]
+    # the wallet no longer holds x (sold by hand): it drops out; m shows its price now
+    rows = cp.open_buy_fills(fills, [{"slug": "m", "token": "YES", "now_price": 0.08}])
+    assert [(r[0]["_epoch"], r[1], r[2]) for r in rows] == [(4, 5.0, 0.08)]
 
 
 def test_order_cost_is_shares_times_price():

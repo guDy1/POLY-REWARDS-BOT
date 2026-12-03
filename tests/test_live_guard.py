@@ -11,7 +11,7 @@ from rewards_bot import polymarket as pm
 
 
 def live_cfg(tmp_path):
-    return config_mod.Config(dry_run=False, paper=False, private_key="0x" + "1" * 64,
+    return config_mod.Config(dry_run=False, private_key="0x" + "1" * 64,
                              funder="0x" + "2" * 40, signature_type=2, bankroll=40, state_dir=tmp_path)
 
 
@@ -267,7 +267,7 @@ def test_open_orders_are_described_from_the_clob():
 
 
 def test_fast_check_slice_follows_the_interval(tmp_path):
-    cfg = config_mod.Config(dry_run=True, paper=True, state_dir=tmp_path)
+    cfg = config_mod.Config(dry_run=True, state_dir=tmp_path)
     b = bot_mod.Bot.__new__(bot_mod.Bot)
     b.cfg = cfg
     for f, want in ((2.0, 0.4), (0.5, 0.1), (0.0, 0.5), (0.1, 0.05), (10, 0.5)):
@@ -291,6 +291,21 @@ def test_live_fills_are_logged_from_position_changes(tmp_path, monkeypatch):
              if '"fill"' in x]
     assert [(f["side"], f["size"], f["price"], f["held"]) for f in fills] == [
         ("BUY", 20.0, 0.19, 20.0), ("SELL", 20.0, 0.21, 0.0)]
+
+
+def test_a_hedge_sale_is_logged_at_what_it_got_not_the_mid(tmp_path, monkeypatch):
+    monkeypatch.setattr(pm, "geoblock", lambda: {"blocked": False, "country": "PT"})
+    monkeypatch.setattr(pm, "make_client", lambda cfg: FakeClient())
+    monkeypatch.setattr(bot_mod.Bot, "cash", lambda self: 25.0)
+    b = bot_mod.Bot(live_cfg(tmp_path))
+    b.infos = {"c": types.SimpleNamespace(yes_token="Y", no_token="N", slug="spacex")}
+    b.entry = {"Y": 0.1}
+    b.note_live_fills({"Y": 20.0}, {"c": 0.08})
+    b.fill_px["Y"] = (time.time(), "SELL", 0.06)          # the hedge's market sell got 0.06
+    b.note_live_fills({"Y": 0.0}, {"c": 0.075})
+    sells = [json.loads(x) for x in (tmp_path / "events.jsonl").read_text().splitlines()
+             if '"fill"' in x and '"SELL"' in x]
+    assert sells[0]["price"] == 0.06
 
 
 def test_held_shares_use_up_the_market_budget():

@@ -5,7 +5,6 @@ Usage:
   python -m rewards_bot.bot scan         # rank live rewarded markets for our order size
   python -m rewards_bot.bot status       # balance, positions, open orders, rewards earned
   python -m rewards_bot.bot cancel-all   # kill switch: cancel every open order
-  python -m rewards_bot.bot report       # paper-trading P&L so far (MODE=paper)
 """
 from __future__ import annotations
 
@@ -22,9 +21,8 @@ from pathlib import Path
 from . import config as config_mod
 from . import polymarket as pm
 from . import scanner
-from .paper import PaperBroker
 from .strategy import (Book, JumpGuard, QuoteSettings, RewardParams, desired_quotes, diff_orders,
-                       estimate_share, our_q)
+                       estimate_share, exit_depth, our_q)
 
 
 def now_iso() -> str:
@@ -73,7 +71,6 @@ class Bot:
         self.log = Logger(cfg.state_dir)
         self.state = State(cfg.state_dir)
         self.client = None                         # live mode: created by live_preflight()
-        self.paper = PaperBroker(cfg.state_dir, cfg.bankroll) if cfg.paper else None
         self.last_step: float | None = None
         self.settings = QuoteSettings(back_ticks=cfg.back_ticks, size_mult=cfg.size_mult,
                                       max_market_usd=cfg.max_market_usd, max_buy_price=cfg.max_buy_price,
@@ -89,7 +86,7 @@ class Bot:
         self.last_scan = 0.0
         self.picks: list[str] = []
         self.exiting: set[str] = set()
-        self.budgets: dict[str, float] = {}       # market -> its share of the money (by pool size)
+        self.budgets: dict[str, float] = {}       # market -> its share of the money (by est. $/day per $, max 40% each)
         self.excluded: dict[str, float] = {}      # picks the bot can't quote -> left out of scans until
         self.pos_stop_until: dict[str, float] = {}    # market -> no buying there until (after a position stop)
         self.pos_stop_fired: dict[str, float] = {}    # token -> when its position stop last sold
@@ -114,7 +111,8 @@ class Bot:
         self.last_region = 0.0
         self.region_ok = True
         self.refused = False
-        self.my_orders: dict[str, dict] = {}   # our resting orders: id -> {cid, side, until}
+        self.my_orders: dict[str, dict] = {}   # our resting orders: id -> {cid, side, until, token, price}
+        self.fill_px: dict[str, tuple] = {}     # token -> (when, side, price) of our last known fill
         self.buy_hold: dict[str, dict] = {}    # cid -> {since, pos}: a buy filled, wait for it to show
         self.held = None              # live: shares per token at the last cycle (fill detection)
         self.held_entry = {}
@@ -260,8 +258,6 @@ class Bot:
 
     # ----- account -----
     def cash(self) -> float:
-        if self.paper is not None:
-            return self.paper.cash()
         if self.client is None:
             return self.cfg.bankroll
         from py_clob_client_v2 import AssetType, BalanceAllowanceParams
@@ -270,9 +266,6 @@ class Bot:
 
     def positions(self) -> dict[str, float]:
         """Shares held per token; also refreshes self.entry (average buy prices)."""
-        if self.paper is not None:
-            self.entry = self.paper.entry_prices(self.infos)
-            return self.paper.positions()
         if self.cfg.dry_run:
             return {}
         # One read of the wallet: the shares per token, their average price, and every row with
@@ -288,8 +281,6 @@ class Bot:
         return pos
 
     def open_orders(self, condition_id: str) -> list[dict]:
-        if self.paper is not None:
-            return self.paper.open_orders(condition_id)
         if self.client is None:
             return []
         from py_clob_client_v2 import OpenOrderParams
@@ -297,9 +288,7 @@ class Bot:
 
     def cancel(self, ids: list[str]):
         resp = None
-        if self.paper is not None:
-            self.paper.cancel(ids)
-        elif ids and self.client is not None:
+        if ids and self.client is not None:
             resp = self.client.cancel_orders(ids)
         # Orders Polymarket could not cancel (usually: already matched) stay tracked, so the next
         # cycle sees them gone and treats them as filled.
@@ -310,9 +299,7 @@ class Bot:
             self.my_orders.pop(oid, None)
 
     def cancel_all(self):
-        if self.paper is not None:
-            self.paper.cancel_all()
-        elif self.client is not None:
+        if self.client is not None:
             self.client.cancel_all()
         self.my_orders.clear()
 
@@ -335,6 +322,8 @@ class Bot:
             self.my_orders.pop(oid)
             if rec["side"] == "BUY" and now < rec["until"] - 5:
                 matched.append({"id": oid})
+                if rec.get("token") and rec.get("price"):
+                    self.fill_px[rec["token"]] = (now, "BUY", rec["price"])
         if matched and cid not in self.buy_hold:
             self.buy_hold[cid] = {"since": now, "pos": snap}
             self.log.event("buy_filled_wait", market=info.slug,
@@ -359,8 +348,6 @@ class Bot:
         ttl = self.cfg.order_ttl_s
         # Polymarket applies a 60 s security buffer to GTD expirations, so add it on top.
         expiration = int(time.time() + ttl + 60) if ttl > 0 else 0
-        if self.paper is not None:
-            return self.paper.post(info.condition_id, token_id, q.side, q.price, q.size, expiration)
         if self.client is None:
             return None
         from py_clob_client_v2 import OrderArgs, OrderType
@@ -474,7 +461,7 @@ class Bot:
         # are still marked for the stop-loss and sold off.
         previous = dict(self.infos)
         held_cids = list(self.state.data.get("markets", []))
-        if self.paper is None and self.client is not None:
+        if self.client is not None:
             # Live: every market the wallet holds shares in, also ones bought before a reset or
             # by hand, so they are marked in equity and get their exit sells.
             try:
@@ -532,16 +519,16 @@ class Bot:
                 continue
             val += pos.get(info.yes_token, 0) * mid + pos.get(info.no_token, 0) * (1 - mid)
             counted.update((info.yes_token, info.no_token))
-        if self.paper is None:
-            for r in self.wallet_rows:
-                if r["token_id"] not in counted:
-                    val += r["value"] if r["value"] > 0 else r["size"] * r["price"]
+        for r in self.wallet_rows:
+            if r["token_id"] not in counted:
+                val += r["value"] if r["value"] > 0 else r["size"] * r["price"]
         return val
 
     def note_live_fills(self, pos: dict[str, float], mids: dict[str, float]):
         """Live: log a "fill" whenever the shares held in one of our markets change, so the panel's
-        Fills tab and the event log show real fills (paper mode logs its own). Buys are priced
-        from the change in Polymarket's average price; sells, which do not move it, at the mid."""
+        Fills tab and the event log show real fills. Buys are priced from the change in
+        Polymarket's average price (else our order's price); sells at what they really got: a
+        market sell's average price or the live feed's price, and only failing that the mid."""
         tokens = {}
         for cid, info in self.infos.items():
             tokens[info.yes_token] = (info, "YES", cid)
@@ -559,14 +546,23 @@ class Bot:
             if abs(delta) < 0.01:
                 continue
             price = None
+            side = "BUY" if delta > 0 else "SELL"
+            # What we know of the fill itself: a market sell's average price (hedge, kill switch,
+            # position stop), or the price the live feed / our order showed, from the last 3 min.
+            known = self.fill_px.get(t)
+            known = known[2] if known and known[1] == side and time.time() - known[0] < 180 else None
             if delta > 0:
                 a_new, a_old = self.held_entry.get(t), prev_entry.get(t) or 0.0
                 if a_new:
                     price = (a_new * new - a_old * old) / delta
-            elif cid in mids:
+                if price is None or not 0 < price < 1:
+                    price = known
+            elif known:
+                price = known
+            elif cid in mids:                  # sold with no price known: the mid, as a guess
                 mid = mids[cid]
                 price = mid if outcome == "YES" else 1 - mid
-            self.log.event("fill", market=info.slug, token=outcome, side="BUY" if delta > 0 else "SELL",
+            self.log.event("fill", market=info.slug, token=outcome, side=side,
                            size=round(abs(delta), 4),
                            price=round(price, 4) if price is not None and 0 < price < 1 else None,
                            held=round(new, 4))
@@ -608,6 +604,8 @@ class Bot:
                     got = float(resp.get("takingAmount") or 0) / float(resp.get("makingAmount") or 0)
                 except (TypeError, ValueError, ZeroDivisionError):
                     got = None
+            if ok and got:
+                self.fill_px[r["token_id"]] = (time.time(), "SELL", got)
             self.log.event(event, market=r["slug"], outcome=r["outcome"], size=size,
                            price_before=r["price"], avg_price=round(got, 4) if got else None,
                            ok=ok, seconds=round(time.time() - t0, 2),
@@ -651,9 +649,7 @@ class Bot:
                 self.log.event("position_stop", market=info.slug, token=name, size=round(size, 4),
                                entry=round(entry, 4), bid=round(bid, 4), stop=round(stop, 4),
                                loss=round((bid - entry) * size, 2), rule=self.cfg.position_stop)
-                if self.paper is not None:
-                    self.paper.market_sell(info, token, size, bid, self.log)
-                elif self.client is not None:
+                if self.client is not None:
                     row = {"token_id": token, "condition_id": cid, "slug": info.slug, "outcome": name,
                            "size": size, "price": bid}
                     self.kill_sell(row, {cid: info.protocol}, event="position_stop_sell")
@@ -705,7 +701,7 @@ class Bot:
             config_mod.position_stop_price(pstop, 0.5)
             bank = str(new.get("bankroll", "")).strip().lower()
             if bank == "all":
-                if self.paper is not None or self.client is None:
+                if self.client is None:
                     raise ValueError("Whole balance needs the live account")
                 base = self.whole_balance()
             elif bank:
@@ -753,9 +749,7 @@ class Bot:
             secs = float(new.get("run_for_s") or 0)
             changed["run_for_s"] = "until Stop" if secs <= 0 else f"{secs / 3600:g} h from now"
         self.log.event("settings_changed", **changed,
-                       note="applied while running" + (": paper cash is unchanged, only the sizing"
-                                                       if self.paper is not None and "bankroll" in changed
-                                                       else ""))
+                       note="applied while running")
         self.write_status("paused" if self.paused else "running")
 
     def check_hedges(self, pos: dict[str, float], books: dict):
@@ -791,9 +785,7 @@ class Bot:
                                held_min=round((now - since) / 60, 1),
                                result=round((bid - entry) * size, 2) if entry else None,
                                note="not sold at entry + 1c in time: selling at market")
-                if self.paper is not None:
-                    self.paper.market_sell(info, token, size, bid, self.log)
-                elif self.client is not None:
+                if self.client is not None:
                     row = {"token_id": token, "condition_id": cid, "slug": info.slug, "outcome": name,
                            "size": size, "price": bid}
                     self.kill_sell(row, {cid: info.protocol}, event="hedge_sell")
@@ -806,7 +798,7 @@ class Bot:
             self.kill_file.unlink()
         except FileNotFoundError:
             pass
-        if self.paper is not None or self.client is None:
+        if self.client is None:
             self.log.event("kill_switch", note="not live: nothing to sell, stopping")
         else:
             try:
@@ -818,7 +810,7 @@ class Bot:
     def start_feed(self):
         """Websocket feeds (STREAM, on by default): the books of our markets, and in live mode our
         own fills, signed in with the API key the client already has. Read-only."""
-        if not self.cfg.stream or (self.cfg.dry_run and self.paper is None):
+        if not self.cfg.stream or self.cfg.dry_run:
             return
         try:
             from .stream import Feed
@@ -873,8 +865,6 @@ class Bot:
         self.skip_reason[cid] = "price jump"
         self.cancel_market(info, f"price jump ({source})")
         self.quoting.discard(cid)
-        if self.paper is not None:
-            self.paper.save()
         return True
 
     def feed_covers_quotes(self) -> bool:
@@ -911,6 +901,10 @@ class Bot:
             self.log.event("fill_seen", market=info.slug, token=name, side=f.get("side"),
                            size=round(f.get("size") or 0, 4), price=f.get("price"),
                            note="seen on the live feed: acting now")
+            if f.get("price") and f.get("side") in ("BUY", "SELL") and not (
+                    f["side"] == "SELL" and self.fill_px.get(f["token"], (0, ""))[1] == "SELL"
+                    and now - self.fill_px[f["token"]][0] < 60):     # a market sell's avg is better
+                self.fill_px[f["token"]] = (now, f["side"], float(f["price"]))
             if f.get("side") == "BUY":
                 self.fill_time[f["token"]] = f.get("ts", now)
                 if cid not in self.buy_hold:
@@ -945,14 +939,7 @@ class Bot:
     def step(self):
         self.refresh_infos()
         now = time.time()
-        elapsed = min(now - self.last_step, 120.0) if self.last_step else 0.0
         self.last_step = now
-        if self.paper is not None:
-            for info in self.infos.values():
-                try:
-                    self.paper.match(info, self.log)
-                except Exception as e:
-                    self.log.event("paper_match_error", market=info.slug, error=str(e))
         if self.feed is not None:
             self.feed.watch([t for i in self.infos.values() for t in (i.yes_token, i.no_token)],
                             list(self.infos))
@@ -970,12 +957,12 @@ class Bot:
             except Exception as e:
                 self.log.event("book_error", market=info.slug, error=str(e))
 
-        if self.paper is None and self.client is not None:
+        if self.client is not None:
             self.note_live_fills(pos, mids)
 
         # Stop-loss on marked equity (rewards are tracked separately and not counted here).
         eq = self.equity(cash, pos, mids)
-        if not self.cfg.dry_run or self.paper is not None:
+        if not self.cfg.dry_run:
             if "start_equity" not in self.state.data:
                 self.state.data.update(start_equity=eq, started=now_iso())
                 self.state.save()
@@ -1000,7 +987,6 @@ class Bot:
                 self.cancel_all()
                 self.paused = True
                 self.log.event("paused", note="all orders cancelled; positions kept and still marked")
-            self._save_paper(mids)
             return
         if self.paused:
             self.paused = False
@@ -1064,14 +1050,15 @@ class Bot:
             ttl = self.cfg.order_ttl_s
             for q, oid in zip(post, posted):
                 if oid:
-                    self.my_orders[oid] = {"cid": cid, "side": q.side,
+                    self.my_orders[oid] = {"cid": cid, "side": q.side, "token": tokens[q.token],
+                                           "price": q.price,
                                            "until": time.time() + ttl + 60 if ttl > 0 else float("inf")}
             if any(q.side == "BUY" for q in wanted):
                 self.quoting.add(cid)
             else:
                 self.quoting.discard(cid)
             on_book = None
-            if self.paper is None and self.client is not None:
+            if self.client is not None:
                 # What Polymarket really has for us in this market after this cycle, so the panel
                 # shows real orders rather than the ones the bot wanted.
                 try:
@@ -1081,32 +1068,26 @@ class Bot:
             self.quoted_mid[cid] = book.mid
             q_ours = our_q(book, wanted, params)
             share = estimate_share(book, params, q_ours)
-            if self.paper is not None and elapsed:
-                self.paper.accrue_reward(cid, share * info.daily_rate * elapsed / 86400)
+            # Exit depth: $ of bids within 2c of the best bid on the token(s) we buy or hold; the
+            # thinner side when it is both. How much we could sell without a big price hit.
+            sides = {q.token for q in wanted if q.side == "BUY"} | \
+                ({"YES"} if yes_pos > 0.01 else set()) | ({"NO"} if no_pos > 0.01 else set())
+            depth = min((exit_depth(book, t) for t in sides), default=None)
             self.log.event("quote", market=info.slug, mid=round(book.mid, 4), pos_yes=yes_pos, pos_no=no_pos,
                            quotes=[f"{q.side} {q.token} {q.size:g}@{q.price:g}" for q in wanted],
                            cancelled=len(cancel), posted=len(post), ok=sum(1 for p in posted if p),
                            est_share=round(share, 3), est_reward_day=round(share * info.daily_rate, 2),
                            min_size=info.min_size,
+                           **({"exit_depth": round(depth, 2)} if depth is not None else {}),
                            **({"yes_entry": round(self.entry[info.yes_token], 4)} if yes_pos > 0.01
                               and self.entry.get(info.yes_token) else {}),
                            **({"no_entry": round(self.entry[info.no_token], 4)} if no_pos > 0.01
                               and self.entry.get(info.no_token) else {}),
                            **({"on_book": on_book} if on_book is not None else {}),
-                           mode="paper" if self.paper else ("dry" if self.cfg.dry_run else "live"))
+                           mode=self.mode)
 
         if self.client is not None and time.time() - self.last_rewards > 3600:
             self.log_rewards()
-        self._save_paper(mids)
-
-    def _save_paper(self, mids: dict[str, float]):
-        if self.paper is not None:
-            self.paper.save()
-            rep_ = self.paper.report(self.infos, mids)
-            (self.cfg.state_dir / "paper_report.json").write_text(json.dumps(rep_, indent=2))
-            if time.time() - self.last_rewards > 3600:
-                self.log.event("paper_report", **rep_)
-                self.last_rewards = time.time()
 
     def log_rewards(self):
         for day in (dt.date.today() - dt.timedelta(days=1), dt.date.today()):
@@ -1119,7 +1100,7 @@ class Bot:
 
     @property
     def mode(self) -> str:
-        return "paper" if self.paper else ("dry" if self.cfg.dry_run else "live")
+        return "dry" if self.cfg.dry_run else "live"
 
     def write_status(self, state: str, **extra):
         """state/bot_status.json, read by control_panel.py. Rewritten every loop."""
@@ -1146,7 +1127,7 @@ class Bot:
                 f.unlink()
             except FileNotFoundError:
                 pass
-        self.log.event("start", mode="paper" if self.paper else ("dry" if self.cfg.dry_run else "live"), auto_markets=self.cfg.auto_markets,
+        self.log.event("start", mode=self.mode, auto_markets=self.cfg.auto_markets,
                        markets=[] if self.cfg.auto_markets else
                        [m.get("name", m["condition_id"]) for m in self.cfg.markets])
 
@@ -1221,12 +1202,10 @@ class Bot:
             if self.client is not None:
                 self.client.cancel_all()
                 self.log.event("shutdown", note="cancelled all open orders")
-            if self.paper is not None:
-                self.paper.save()
 
 
 def _bot_version() -> str:
-    """The exe's version ("1.29") when packaged, "" from source."""
+    """The exe's version ("1.30") when packaged, "" from source."""
     try:
         import updater
         return updater.running_version()
@@ -1306,13 +1285,10 @@ def main(argv=None):
         Bot(cfg).run()
     elif cmd == "scan":
         scan(cfg)
-    elif cmd == "report":
-        path = cfg.state_dir / "paper_report.json"
-        print(path.read_text() if path.exists() else "No paper report yet. Run with MODE=paper first.")
     elif cmd == "status":
         status(cfg)
     elif cmd == "kill":
-        if cfg.dry_run or cfg.paper:
+        if cfg.dry_run:
             raise SystemExit("The kill switch sells real positions: it needs live mode (DRY_RUN=false).")
         cfg.kill = True
         Bot(cfg).kill_switch()

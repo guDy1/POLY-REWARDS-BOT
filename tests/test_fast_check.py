@@ -13,24 +13,26 @@ def book(bid, ask):
 
 
 def test_fast_check_pulls_quotes_on_a_jump(tmp_path, monkeypatch):
-    b = bot_mod.Bot(config_mod.Config(dry_run=True, paper=True, auto_markets=False, state_dir=tmp_path))
+    b = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path))
     b.infos = {"c": INFO}
     b.quoting = {"c"}
-    b.paper.post("c", "Y", "BUY", 0.45, 20)
-    b.paper.post("c", "N", "BUY", 0.53, 20)
+    resting = {"c": [{"id": "o1"}, {"id": "o2"}]}
+    monkeypatch.setattr(b, "open_orders", lambda cid: list(resting.get(cid, [])))
+    monkeypatch.setattr(b, "cancel", lambda ids: resting.update(c=[o for o in resting["c"]
+                                                                   if o["id"] not in ids]))
 
     monkeypatch.setattr(pm, "order_books", lambda ids: {"Y": book(0.45, 0.47)})
     b.fast_check()
-    assert len(b.paper.open_orders("c")) == 2            # no move: quotes stay
+    assert len(resting["c"]) == 2                        # no move: quotes stay
 
     monkeypatch.setattr(pm, "order_books", lambda ids: {"Y": book(0.40, 0.42)})   # mid -5c
     b.fast_check()
-    assert b.paper.open_orders("c") == []                # pulled at once
+    assert resting["c"] == []                            # pulled at once
     assert "c" not in b.quoting and b.guards["c"].paused_until > 0
 
 
 def test_fast_check_skips_markets_without_buy_quotes(tmp_path, monkeypatch):
-    b = bot_mod.Bot(config_mod.Config(dry_run=True, paper=True, auto_markets=False, state_dir=tmp_path))
+    b = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path))
     b.infos = {"c": INFO}
     called = []
     monkeypatch.setattr(pm, "order_books", lambda ids: called.append(ids) or {})

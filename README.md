@@ -26,15 +26,13 @@ What the bot does every `LOOP_S` seconds, for each enabled market in `markets.js
    one batched request for all of them), so a jump pulls our quotes within about 2 s instead of up to 20 s. The Live tab checks every 0.5 s. In 7 days of trades
    on 40 rewarded markets (121 jumps), 77% of the volume that hit the resting side during a jump settled in the same
    block as the first jump trade, which no polling speed can avoid; 0.5 s instead of 2 s saves roughly 4% of the rest.
-   In paper mode a cancelled order can still be filled by a trade that happened before the cancel and showed up late in
-   the trade feed, as it would on the exchange.
 5. **Budget:** buy orders never exceed `MAX_MARKET_USD` per market, and total buy orders stay under `BANKROLL - RESERVE`.
    It never buys a token priced above `MAX_BUY_PRICE` (0.90); in a backtest those fills lost the most (about 5c per share).
 6. **Stop-loss:** marked equity (cash + positions at mid, rewards excluded) is compared with the value at the first live run;
    at `-MAX_LOSS` ($10) it cancels everything, writes `stopped` to `state/state.json` and exits. It won't restart until you delete
    that file.
 7. **Self-expiring orders:** every order is GTD and expires about 5 min after posting (`ORDER_TTL_S`) unless the bot renews
-   it, so a crashed bot or a sleeping PC can't leave stale orders on the book. (The paper run on Dec 2 lost $6.50 when an order
+   it, so a crashed bot or a sleeping PC can't leave stale orders on the book. (A test run on Dec 2 lost $6.50 when an order
    stayed up while the bot was down and the Omar market fell from 0.62 to 0.235.)
 8. Cancels all orders on exit (Ctrl+C). Logs every cycle to `state/events.jsonl`, equity to `state/equity.csv`, and daily
    reward earnings once an hour.
@@ -57,16 +55,22 @@ To build it yourself: `pip install -r requirements.txt pyinstaller` then `python
 Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's panel). A window opens with:
 
 - **Start**: runs the bot in the background (no console window). The first time in a new folder it creates `.venv` and
-  installs the packages by itself (a minute or two). Pick the **Mode** first (paper trading, dry run, or live
-  with the keys in `.env`; live asks for confirmation) and how long to **Run for** (until Stop, 1 h, 6 h, 24 h, 3 or 7 days).
+  installs the packages by itself (a minute or two). It trades live with the keys in `.env`; pick how long to
+  **Run for** (until Stop, 1 h, 6 h, 24 h, 3 or 7 days).
+- Start, Pause, Stop and the Kill switch sit in a 2x2 grid. Beside them: the **Run time** (all runs of this session),
+  and **ROI per day** and **ROI per month**: total profit (trading P&L + rewards Polymarket paid) over the money the
+  session started with, scaled from the run time. The month is a straight 30-day projection of the daily rate, so
+  only an estimate.
 - **Pause / Resume**: pausing cancels every open order and stops quoting, but the bot keeps running and the stop-loss keeps
   watching any positions. Resume quotes again within a second.
 - **Stop**: shuts the bot down cleanly (in live mode it cancels all orders on the way out).
-- P&L cards: equity, trading P&L, rewards (paid in live, estimated in paper), total P&L, **Open positions** (how many
+- P&L cards: equity, trading P&L, rewards paid, total P&L, **Open positions** (how many
   positions we hold, what they are worth at the mid and their P&L against the buy price), and how much room is left
   before the `MAX_LOSS` stop-loss. Reward estimates are shown as the bot computes them (no 25% cut since v1.26).
-- Tabs for **Markets** (quoting / skipped / pulled and why, mid, position, our orders, estimated share, **Est. $/day** and **Open P&L**,
-  the P&L of the shares we hold there at the mid), **Fills**, and an **Event log**. Everything refreshes every second from the files in `state/`.
+- Tabs for **Markets** (quoting / skipped / pulled and why, mid, position, our orders, estimated share, **Est. $/day** and
+  **Exit depth ±2c**: dollars of bids within 2c of the best bid on the token we buy or hold, the thinner side if both,
+  i.e. how much we could sell without moving the price more than 2c), **Fills** (only the buys whose shares we still
+  hold, with their price now; closed trades are in Trade history), and an **Event log**. Everything refreshes every second from the files in `state/`.
 - **Changing settings while it runs:** Run for, Bankroll, Stop-loss, Position stop, Hedge after and Back off stay editable while the bot
   runs. A second after the last change the panel hands them to the bot, which applies them at once (re-sizing its
   orders) and logs "Settings changed" with old -> new values, or "Settings NOT applied" and why. Run for counts from
@@ -78,35 +82,26 @@ Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's 
   resting sell, the hedge, the kill switch, a position stop, or outside the bot: by hand or while it was off), a
   Yes+No merge, or the market resolving, with the hold time and P&L, plus what is still held. Live reads Polymarket's
   own record of the wallet (its public address is saved in `live\wallet.json` when the live bot starts; no keys),
-  so it is right even for trades made outside the bot; paper uses the paper fills. It reloads every minute, also
-  while the bot is stopped. The **Fills** tab's **Now** column says what became of each buy, and when the bot is
-  stopped the Open positions card shows what the wallet holds now.
+  so it is right even for trades made outside the bot. It reloads every minute, also while the bot is stopped. The
+  Fills tab drops a buy once the wallet no longer holds it, and when the bot is stopped the Open positions card shows
+  what the wallet holds now.
 - Market names open their Polymarket page on a click; right-click (or Ctrl+C on selected rows) copies the link.
 - The **Markets** tab shows each market's **Order cost** (shares x price of our open orders) and **Min order**: the
   fewest shares that earn rewards there and what they cost on the cheaper side.
-- The **Scanner** tab shows each candidate's **Min cost**, and in orange the best pools it left out because their
+- The **Scanner** tab shows each candidate's **Min cost** and **Vol 24h** (dollars traded in the last day), and in orange the best pools it left out because their
   minimum order costs more than one market's share of the bankroll, with what a minimum order there would earn.
-- A **Results** tab adds up every session of each bot (current and archived): run time, trading P&L, rewards (paid, or
-  estimated in paper), total, ROI, $/hour, fills, and sessions won / lost. The old $500 paper bot is not
-  included.
+- A **Results** tab adds up every session of the live bot (current and archived): run time, trading P&L, rewards paid,
+  total, ROI, $/hour, fills, and sessions won / lost.
 
-**Two tabs: Live and Paper.** Both run the same code with the same settings, side by side:
+**One bot: Live.** Its files are in `live\` and it trades real money only (see Live trading). A setting can be changed
+with a `BOTlive_` line in `.env`, e.g. `BOTlive_LOOP_S=30`.
 
-| Tab | Folder | Mode |
-|---|---|---|
-| **Live** (first) | `live\` | real money only (see Live trading) |
-| **Paper** | `paper\` | paper trading only, no money |
+**The paper bot was removed in v1.30**, like the $100 and $500 tabs before it (v1.17). Their files stay where they
+were (`paper\`, `paper-500\` and `state\` next to the exe) and are left out of Results. If one of those bots is still
+running, a note at the top of the window says so and **Stop them** ends it.
 
-Each tab has its own **Bankroll** and **Stop-loss** boxes (type any amount, and `10%` or a dollar amount), so you can
-run the paper bot with the same amount as the live one and compare. Each tab has its own Start / Pause / Stop, cards and
-Markets / Fills / Scanner / Event log, and only sees and stops its own process. A setting can be changed per tab with a
-`BOTpaper_` or `BOTlive_` line in `.env`, e.g. `BOTpaper_LOOP_S=30`.
-
-The $100 and $500 tabs were removed in v1.17. Their files stay where they were (`state\` next to the exe and
-`paper-500\`). If one of those bots is still running, a note at the top of the window says so and **Stop them** ends it.
-
-Closing the window asks whether to keep the bot running. Re-open the panel any time and it picks the bot back up, including
-one started with `start_paper.bat` (shown as "started outside the panel"; its numbers are live and Stop ends it).
+Closing the window asks whether to keep the bot running. Re-open the panel any time and it picks the bot back up,
+including one started outside the panel (its numbers are live and Stop ends it).
 
 Under the hood: the bot rewrites `state/bot_status.json` every cycle, pauses while `state/bot.pause` exists and stops when
 `state/bot.stop` appears. `RUN_FOR_S` makes it stop by itself after that many seconds. Console output goes to
@@ -166,16 +161,13 @@ python -m pytest -q                                      # unit tests for the qu
 python -m rewards_bot.bot run                            # dry run: reads live books, logs the orders it would place
 ```
 
-Paper trading (no wallet needed): set `MODE=paper` in `.env` and run `python -m rewards_bot.bot run`. The bot keeps
-virtual orders, fills them only when a real trade goes *through* our price (so we never assume queue priority), merges
-Yes+No pairs back to $1, and accrues the rewards our estimated share would earn each cycle. The $10 stop-loss applies.
-`python -m rewards_bot.bot report` prints the P&L so far (also written to `state/paper_report.json`). Reward estimates are
-optimistic: on Dec 3 Polymarket paid about half of the bot's estimate for the live run ($0.59 of $1.15).
+Reward estimates are optimistic: on Dec 3 Polymarket paid about half of the bot's estimate for the live run ($0.59 of
+$1.15).
 
 ### Live trading (Live tab)
 
 Live trading is only offered in the panel's **Live** tab, and its files are in `live\`. That tab always trades real
-money (paper tests run in the other tabs), and Start begins right away without a confirmation box. Pick how much the bot
+money, and Start begins right away without a confirmation box. Pick how much the bot
 may use in its **Bankroll** box: **Whole balance** (the bot reads your Polymarket cash when it starts) or any amount you
 type, e.g. `30`. In the **Stop-loss** box type a share of the bankroll (`10%`, the default) or a dollar amount (`3`).
 The rest scales with the bankroll: about 4% (at least $1) is kept back and the rest is split over 4 markets. For $25
@@ -216,7 +208,7 @@ Setting up with a Phantom wallet:
 
 **Position stop** (optional, off by default): sells one position at market when what the book pays for it (the best
 bid) falls a set distance under its average buy price: cents (`5c`) or a percent (`30%`). The market is then sell-only
-for 30 minutes. Both tabs have the box, so the paper bot can try a rule next to the live one. In a backtest of 4,509
+for 30 minutes. In a backtest of 4,509
 real maker fills over 7 days (24 h window, exits at entry + 1c), every stop lowered the average result: no stop
 -0.52c a share, 5c stop -1.34c, 10c -1.50c, 30% -1.27c, 50% -1.02c. A 5c stop cut the bad tail (worst 1% of fills
 -18c instead of -26c) but not the worst case (-42c), because prices that crash usually gap past the stop. Most dips
@@ -237,6 +229,11 @@ them off). They only read; orders still go through the REST API.
 - *Our fills (live only):* the user feed, signed in with the API key the bot already has, reports our trades the moment
   they match. The bot logs "Fill (live feed)", cancels the unfilled rest of that order, blocks new buys in that market
   until the positions feed shows the shares, and starts the Hedge after timer from the fill time.
+  A trade is taken from whichever of its messages arrives first (matched, mined or confirmed), so one lost message
+  no longer hides a fill (a 20-share buy on Dec 3 was only seen by the 20 s REST check).
+- *Fill prices:* a sale made by the hedge, kill switch or position stop is logged at the average price it really got
+  (0.06 for the SpaceX hedge on Dec 3, not the 0.075 mid), and a buy that shows up before Polymarket's average price
+  does is logged at our order's price.
 - *Hedge:* when the hedge time comes the bot runs a cycle at once, reads the book and sells at market (live: a
   fill-and-kill sell into the bids).
 - If a feed drops it reconnects by itself ("Live feed" in the Event log) and the 2 s REST check covers the gap.
@@ -251,13 +248,13 @@ never bids for more of that token, so one market holds at most one fill per side
 market is still allowed, since a Yes+No pair is worth $1. (Before v1.25 a market could keep buying until its budget
 was used, e.g. 20 G2 Yes at 13c and then 20 more at 10c.)
 
-**Money split by reward pool.** **Max markets** (default 4, no upper limit) sets how many markets the scanner picks. Markets where we still hold shares from an earlier pick are sold off on top of that (shown as "Selling held shares, no buys" and "selling N held" in the title); they place no buy orders. Each pick first
-gets what its minimum order costs, then the rest of the bankroll is shared in proportion to the markets' reward pools
-($/day), and orders grow to use it (bigger orders earn a bigger share of the pool). `SIZE_BY_POOL=false` goes back to
+**Money goes where it earns most.** **Max markets** (default 4, no upper limit) sets how many markets the scanner picks. Markets where we still hold shares from an earlier pick are sold off on top of that (shown as "Selling held shares, no buys" and "selling N held" in the title); they place no buy orders. Each pick first
+gets what its minimum order costs, then the rest of the bankroll goes to the markets with the best estimated $/day per $
+of order cost, with no market above 40% of the bankroll (the rest moves on to the next best), and orders grow to use it (bigger orders earn a bigger share of the pool). `SIZE_BY_POOL=false` goes back to
 minimum-size orders and an equal split. All the boxes (Run for, Bankroll, Stop-loss, Position stop, Max markets, Hedge after, Back off) are
 saved as the defaults for next time on every change, and updates keep them (`panel_settings.json`).
 
-Live trading keeps every paper-test rule: the jump guard, selling filled shares at entry + 1c or better, no buys
+Live trading keeps every rule from the paper tests: the jump guard, selling filled shares at entry + 1c or better, no buys
 above 0.90, the share cap, and the stop-loss.
 
 Other commands: `python -m rewards_bot.bot scan` ranks live rewarded markets by estimated $/day for a ~$50 two-sided quote.
@@ -267,7 +264,8 @@ Other commands: `python -m rewards_bot.bot scan` ranks live rewarded markets by 
 With `AUTO_MARKETS=true` (the default) the bot chooses its own markets instead of `markets.json`. When it starts and every
 `SCAN_EVERY_MIN` minutes (20) it pulls the ~1,000 highest-paying rewarded markets, drops the ones that don't fit (pool below
 `MIN_DAILY_RATE`, a minimum-size quote costs more than `MAX_MARKET_USD`, ends within `SCAN_MIN_DAYS_TO_END` days, price near 0
-or 1, moved more than `SCAN_MAX_DAY_MOVE` in a day, weather / sports / short-term crypto / one-day event markets), reads the
+or 1, moved more than `SCAN_MAX_DAY_MOVE` in a day, weather / sports / short-term crypto / one-day event markets, and short-lived events: esports and sports matches,
+tournament stages, "today" / "this week" markets), reads the
 order books of the top 250, skips books wider than `SCAN_MAX_SPREAD` (3c), estimates our share and $/day at the minimum size
 counting the share as at most `SCAN_MAX_SHARE` (50%), and picks the best until `MAX_MARKETS` (4) or
 `BANKROLL - RESERVE` is used up. Markets that fall out of the picks have their orders cancelled; if we hold shares there, the

@@ -37,6 +37,21 @@ class Book:
         return (self.best_bid + self.best_ask) / 2
 
 
+def exit_depth(book: Book, token: str, within: float = 0.02) -> float:
+    """Dollars of bids within `within` of the best bid for a token: what we could sell into
+    without moving the price more than that. YES bids are the book's bids; NO bids are the YES
+    asks (a NO bid at 1 - ask)."""
+    if token == "YES":
+        if not book.bids:
+            return 0.0
+        top = book.bids[0][0]
+        return sum(p * s for p, s in book.bids if top - p <= within + 1e-9)
+    if not book.asks:
+        return 0.0
+    top = book.asks[0][0]
+    return sum((1 - p) * s for p, s in book.asks if p - top <= within + 1e-9)
+
+
 @dataclass
 class RewardParams:
     min_size: float        # shares per order needed to score
