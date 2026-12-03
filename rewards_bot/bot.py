@@ -723,8 +723,8 @@ class Bot:
                 self.settings.back_ticks = c.back_ticks
             if new.get("max_markets") not in (None, ""):
                 markets = int(float(new["max_markets"]))
-                if not 1 <= markets <= 20:
-                    raise ValueError("max markets must be 1 to 20")
+                if markets < 1:
+                    raise ValueError("max markets must be 1 or more")
                 c.max_markets = markets
         except ValueError as e:
             self.log.event("settings_error", error=f"not applied: {e}"[:200])
@@ -1220,7 +1220,7 @@ class Bot:
 
 
 def _bot_version() -> str:
-    """The exe's version ("1.27") when packaged, "" from source."""
+    """The exe's version ("1.28") when packaged, "" from source."""
     try:
         import updater
         return updater.running_version()
