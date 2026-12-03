@@ -60,7 +60,10 @@ MODES = {                                        # label -> (MODE, DRY_RUN, shor
     "Live (REAL MONEY)": ("", "false", "live"),
 }
 MODE_NAMES = {"paper": "PAPER", "dry": "DRY RUN", "live": "LIVE"}
-QUIET_EVENTS = ("quote",)                        # hidden from the event log unless asked for
+QUIET_EVENTS = ("quote",)
+# Reward estimates are optimistic (our share of each pool is a guess), so the panel shows them
+# at 25% everywhere: rewards, total P&L, $/hour and ROI.
+REWARD_FACTOR = 0.25                        # hidden from the event log unless asked for
 
 
 # ---------------------------- small helpers ----------------------------------
@@ -562,7 +565,8 @@ def describe(rec):
     if ev == "paper_report":
         return (fmt_time(rec["_epoch"]), "Hourly report", "",
                 f"trading {money(rec.get('trading_pnl'), True)}, est. rewards "
-                f"{money(rec.get('est_rewards'))}, total {money(rec.get('total_pnl'), True)}, "
+                f"{money(rec.get('est_rewards'))} (25%: {money(0.25 * rec['est_rewards']) if isinstance(rec.get('est_rewards'), (int, float)) else '-'}), "
+                f"total at 25% {money(rec.get('total_pnl_if_rewards_25pct'), True)}, "
                 f"{rec.get('fills', 0)} fills")
     if ev == "quote":
         details = ", ".join(rec.get("quotes") or []) or "no quotes"
@@ -653,9 +657,9 @@ class Panel:
         self.cards = {}
         for i, (key, title) in enumerate([("equity", "Equity (cash + positions)"),
                                           ("trading", "Trading P&L"),
-                                          ("rewards", "Est. rewards"),
+                                          ("rewards", "Est. rewards (25%)"),
                                           ("total", "Total P&L"),
-                                          ("total25", "Total if rewards are 25%"),
+                                          ("total25", "Total if rewards are 100%"),
                                           ("hourly", "Per hour · ROI"),
                                           ("runtime", "Total run time"),
                                           ("stop", "Stop-loss room left")]):
@@ -683,10 +687,10 @@ class Panel:
         # markets
         mk = ttk.Frame(nb, padding=(0, 6, 0, 0))
         nb.add(mk, text="  Markets  ")
-        cols = [("market", "Market", 280), ("status", "Status", 180), ("mid", "Mid", 50),
+        cols = [("market", "Market", 250), ("status", "Status", 170), ("mid", "Mid", 50),
                 ("yes", "Yes held", 62), ("no", "No held", 62), ("orders", "Our orders", 200),
-                ("share", "Est. share", 72), ("day", "Est. $/day", 72),
-                ("earned", "Rewards", 72), ("updated", "Updated", 70)]
+                ("share", "Est. share", 72), ("day", "$/day (25%)", 92),
+                ("earned", "Rewards (25%)", 104), ("updated", "Updated", 70)]
         self.mk_tree = self.make_tree(mk, cols, right=("mid", "yes", "no", "share", "day",
                                                        "earned"), stretch=("market", "orders"))
         self.mk_tree.tag_configure("quoting", foreground=self.GREEN)
@@ -714,7 +718,7 @@ class Panel:
         nb.add(scf, text="  Scanner  ")
         self.scan_lbl = ttk.Label(scf, text="", anchor="w")
         self.scan_lbl.pack(fill="x", pady=(0, 4))
-        cols = [("pick", "", 26), ("market", "Market", 330), ("day", "Est. $/day", 80),
+        cols = [("pick", "", 26), ("market", "Market", 330), ("day", "$/day (25%)", 85),
                 ("cost", "Order cost", 80), ("share", "Est. share", 75), ("pool", "Pool $/day", 80),
                 ("min", "Min shares", 75), ("mid", "Mid", 55), ("end", "Ends", 90)]
         self.scan_tree = self.make_tree(scf, cols, right=("day", "cost", "share", "pool", "min",
@@ -938,10 +942,14 @@ class Panel:
              signed=False)
         show("trading", pnl, "positions at mid, no rewards")
         if paper:
-            show("rewards", rep.get("est_rewards"), f"{rep.get('days', 0):g} days, likely on the high side", signed=False, color=self.GREEN)
+            raw = rep.get("est_rewards")
+            r25 = REWARD_FACTOR * raw if isinstance(raw, (int, float)) else None
+            show("rewards", r25, f"25% of the raw estimate {money(raw)} "
+                 f"({rep.get('days', 0):g} days)", signed=False, color=self.GREEN)
             nf = rep.get("fills", 0)
-            show("total", rep.get("total_pnl"), f"{nf} fill{'s' * (nf != 1)}")
-            show("total25", rep.get("total_pnl_if_rewards_25pct"), "go / no-go yardstick")
+            show("total", rep.get("total_pnl_if_rewards_25pct"),
+                 f"trading + 25% of rewards, {nf} fill{'s' * (nf != 1)}")
+            show("total25", rep.get("total_pnl"), "raw estimate, likely too high", color=self.GREY)
         else:
             for k in ("rewards", "total", "total25"):
                 show(k, "-", "paper mode only", signed=False,
@@ -971,7 +979,7 @@ class Panel:
         else:
             show("runtime", "-", "starts counting with the first cycle", signed=False,
                  color=self.GREY)
-        total = rep.get("total_pnl") if rep else pnl
+        total = rep.get("total_pnl_if_rewards_25pct") if rep else pnl
         hours = secs / 3600
         if not isinstance(total, (int, float)) or hours < 0.05:
             show("hourly", "-", "after a few minutes of running", signed=False, color=self.GREY)
@@ -980,7 +988,7 @@ class Panel:
             and equity - pnl > 0 else self.p.setting("BANKROLL", 100)
         per_h = total / hours
         roi = 100 * total / base if base else 0.0
-        what = "incl. est. rewards" if rep else "trading only"
+        what = "trading + 25% of rewards" if rep else "trading only"
         sign = "+" if roi > 0 else ""
         color = self.GREEN if per_h > 0.0005 else self.RED if per_h < -0.0005 else "black"
         show("hourly", f"{money(per_h, True)}/h",
@@ -1013,7 +1021,7 @@ class Panel:
             picked = bool(r.get("picked"))
             name = pretty_market(r.get("slug")) + (f"  ({r['skip']})" if r.get("skip") else "")
             tree.insert("", "end", values=(
-                "✓" if picked else "", name, money(r.get("est_day")),
+                "✓" if picked else "", name, money(REWARD_FACTOR * r["est_day"]) if isinstance(r.get("est_day"), (int, float)) else "-",
                 money(r.get("cost")), f"{r.get('share', 0):.1%}", money(r.get("pool_day")),
                 f"{r.get('min_size', 0):g}", f"{r.get('mid', 0):.3f}", r.get("end", "")),
                 tags=("picked",) if picked else ())
@@ -1047,8 +1055,10 @@ class Panel:
                    ",  ".join(quotes) if (quotes and kind == "quoting") else "-",
                    f"{q['est_share']:.1%}" if isinstance(q.get("est_share"), (int, float))
                    and kind == "quoting" else "-",
-                   money(q.get("est_reward_day")) if kind == "quoting" else "-",
-                   money(earned.get(slug)) if slug in earned else "-",
+                   money(REWARD_FACTOR * q["est_reward_day"]) if kind == "quoting"
+                   and isinstance(q.get("est_reward_day"), (int, float)) else "-",
+                   money(REWARD_FACTOR * earned[slug]) if isinstance(earned.get(slug), (int, float))
+                   else "-",
                    fmt_time(max(ep, m["seen"]), "%H:%M:%S"))
             want.append((slug, row, tag))
         want.sort(key=lambda x: (x[2] != "quoting", x[0]))
