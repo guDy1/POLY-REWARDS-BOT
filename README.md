@@ -123,42 +123,38 @@ The repo is private, so the updater needs GitHub access: with [Git for Windows](
 through the browser the first time; without git, put a GitHub token with read access to the repo in `.env` as
 `GITHUB_TOKEN=...`.
 
-### Running in Docker, through Mullvad (Gluetun)
+### Live bot behind Mullvad (Docker + Gluetun)
 
-`docker-compose.yml` runs the bot headless (no control panel) in a container whose only network is a
-[Gluetun](https://github.com/qdm12/gluetun) container connected to Mullvad over WireGuard.
+The Live tab can run the bot inside Docker, with all of its connections going through Mullvad. Nothing else
+changes: same panel, same Start / Pause / Stop / Kill switch, same settings boxes, same Markets / Fills / Event log,
+same files in `live\`. The status line says "via Docker + Mullvad" while it runs.
 
-- **Kill switch:** the bot container uses `network_mode: service:gluetun`, so it has no network of its own.
-  Gluetun's firewall lets nothing out except the WireGuard tunnel: if the tunnel drops, the bot loses the internet
-  instead of falling back to your normal connection. The bot only starts once Gluetun reports the tunnel healthy, and
-  restarts with it.
-- **Secrets** stay in `.env` (ignored by git and by the Docker build). It is mounted read-only into the bot, so the keys
-  are not baked into the image or shown by `docker inspect`.
+- **Kill switch:** the bot's container has no network of its own (`network_mode: service:gluetun`). It uses
+  [Gluetun](https://github.com/qdm12/gluetun)'s, whose firewall lets nothing out except the WireGuard tunnel: if the
+  tunnel drops, the bot loses the internet instead of falling back to your normal connection. The bot only starts
+  once the tunnel is up; if it can't come up, Start says so and nothing trades. Orders still expire by themselves
+  5 minutes after the last renewal.
+- **Secrets** stay in `.env` next to the exe. It is mounted read-only into the container, never built into the image
+  or shown by `docker inspect`.
 - **Location check:** the bot still asks Polymarket whether trading is allowed, and now Polymarket sees the
   Mullvad exit. Set `MULLVAD_COUNTRIES` to a country where Polymarket allows trading (see
-  [geoblocking](https://docs.polymarket.com/polymarket-learn/FAQ/geoblocking)); Polymarket's terms don't allow using a
-  VPN to trade from a restricted country, and accounts that do can be frozen.
+  [geoblocking](https://docs.polymarket.com/polymarket-learn/FAQ/geoblocking)).
+- Only the bot goes through the VPN. The panel itself (Trade history, wallet balance, Update) still reads
+  Polymarket's public data and GitHub over your normal connection.
 
-Setup (Windows: install Docker Desktop with the WSL 2 backend; Linux: Docker Engine with the compose plugin):
+Setup (once):
 
-1. In your Mullvad account open **WireGuard configuration**, generate a key and download one Linux config file.
-2. In `.env` (copy of `.env.example`) set `MULLVAD_WG_PRIVATE_KEY` (the file's `PrivateKey`),
-   `MULLVAD_WG_ADDRESSES` (its IPv4 `Address`, e.g. `10.64.12.34/32`), `MULLVAD_COUNTRIES` (e.g. `Netherlands`) and
-   optionally `MULLVAD_CITIES`. Write no comments after these values.
-3. Start it:
+1. Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) (WSL 2 backend) and leave it running.
+2. In your Mullvad account open **WireGuard configuration**, generate a key and download one Linux config file.
+3. In `.env` next to the exe set `MULLVAD_WG_PRIVATE_KEY` (the file's `PrivateKey`), `MULLVAD_WG_ADDRESSES` (its IPv4
+   `Address`, e.g. `10.64.12.34/32`), `MULLVAD_COUNTRIES` (e.g. `Netherlands`) and optionally `MULLVAD_CITIES`. Write no
+   comments after these values.
+4. Press Start in the Live tab. The first start builds the bot's image (a minute or two); later starts take seconds.
 
-```bash
-docker compose up -d                           # VPN + live bot (real money, keys in .env)
-docker compose logs -f gluetun live            # Gluetun prints the public IP and country once connected
-docker compose exec live python -m rewards_bot.bot status
-docker compose stop live                       # cancels all orders, then exits (30 s allowed)
-```
-
-The bot writes the same files as before to `docker-data/live/state/` on your PC.
-Pause / Stop work through files there too: create `bot.pause` (delete it to resume) or `bot.stop`. The control panel
-doesn't show this bot; it only manages the ones it starts itself. Don't run the Docker live bot and the panel's Live
-tab at the same time: two live bots on one wallet cancel each other's orders. After an update, rebuild with
-`docker compose build` and start again.
+With `MULLVAD_WG_PRIVATE_KEY` set the Live tab always uses Docker; `LIVE_IN_DOCKER=false` in `.env` goes back to the
+plain local bot. The exe unpacks `docker-compose.yml`, the `Dockerfile` and the bot's code to `docker\` next to it,
+so the container always runs the same version as the panel. To check the VPN: `docker logs rewards-vpn` shows the
+public IP and country. From source, `docker compose up -d --build live` does the same as Start.
 
 ### Setup
 

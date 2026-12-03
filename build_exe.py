@@ -26,6 +26,12 @@ def main():
             "--windowed", "--name", "PolyRewardsBot",
             "--add-data", f"markets.json{sep}.",
             "--add-data", f"build_version.txt{sep}.",
+            # Live tab in Docker behind Mullvad: the panel unpacks these to docker\ (docker_runner.py)
+            "--add-data", f"Dockerfile{sep}docker_src",
+            "--add-data", f"docker-compose.yml{sep}docker_src",
+            "--add-data", f"requirements.txt{sep}docker_src",
+            "--add-data", f"markets.json{sep}docker_src",
+            "--add-data", f"rewards_bot{sep}docker_src/rewards_bot",
             "--hidden-import", "updater",
             "--collect-submodules", "rewards_bot",
             "--collect-submodules", "py_clob_client_v2",

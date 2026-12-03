@@ -1,9 +1,12 @@
-# Headless live rewards bot in Docker, with all of its traffic going through Mullvad (WireGuard) via Gluetun.
-# Settings and keys come from .env (never committed). The bot writes its state to
-# docker-data/live/state on the host, so you can read the numbers there.
+# The live rewards bot in Docker, with all of its connections going through Mullvad (WireGuard) via Gluetun.
 #
-#   docker compose up -d                        # VPN + live bot: real money, needs the keys in .env
-#   docker compose logs -f gluetun live
+# Normally you don't run this yourself: once MULLVAD_WG_PRIVATE_KEY is in .env, the control panel's
+# Live tab starts the bot this way when you press Start, and shows it exactly as before (the bot
+# writes its files to live\ next to the panel; Pause, Stop and the kill switch work through them).
+# By hand, from the repo folder:
+#
+#   docker compose up -d --build live           # VPN + live bot: real money, needs the keys in .env
+#   docker compose logs -f gluetun              # Gluetun prints the public IP and country once connected
 #   docker compose stop live                    # cancels its orders and exits
 #
 # Kill switch: the bot has no network of its own (network_mode: service:gluetun). It uses
@@ -12,8 +15,10 @@
 #
 # The bot keeps its location check, which now sees the Mullvad exit: pick a server
 # (MULLVAD_COUNTRIES / MULLVAD_CITIES) in a country where Polymarket allows trading.
-# Don't run this and the Windows panel's Live tab at the same time: two live bots on one
-# wallet cancel each other's orders.
+#
+# BOT_HOME is the folder with .env and live\ (the panel sets it; by hand it is this folder).
+
+name: polyrewards
 
 services:
   gluetun:
@@ -45,15 +50,31 @@ services:
       gluetun:
         condition: service_healthy    # don't start before the tunnel is up
         restart: true                 # restart the bot when Gluetun restarts (it would lose its network)
+    # Output goes to live/state_console.log, where the panel's Open log looks.
+    entrypoint: ["sh", "-c", "exec python -u -m rewards_bot.bot \"$$@\" >> /app/live/state_console.log 2>&1", "bot"]
+    command: ["run"]
+    env_file:
+      # the panel's Bankroll / Stop-loss / Run for ... boxes, written on each Start
+      - path: ${BOT_HOME:-.}/live/panel.env
+        required: false
     environment:
       MODE: live
       DRY_RUN: "false"
+      STATE_DIR: /app/live/state
+      BOT_IN_DOCKER: "1"
     volumes:
-      # .env is mounted read-only rather than passed with env_file: docker's env_file doesn't
-      # understand the `# comments` after values, and this keeps the keys out of `docker inspect`.
-      - ./.env:/app/.env:ro
-      - ./docker-data/live/state:/app/state
-    restart: unless-stopped
+      # .env is mounted read-only (not passed with env_file: docker's env_file doesn't understand
+      # the `# comments` after values), which also keeps the keys out of `docker inspect`.
+      - type: bind
+        source: ${BOT_HOME:-.}/.env
+        target: /app/.env
+        read_only: true
+      - type: bind
+        source: ${BOT_HOME:-.}/live
+        target: /app/live
+        bind: {create_host_path: true}
+    # A clean exit (Stop, Run for elapsed, stop-loss notice) stays stopped, like the panel's own bot.
+    restart: on-failure:3
     stop_grace_period: 30s            # time to cancel orders on the way out
     logging:
       driver: json-file
