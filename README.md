@@ -114,10 +114,12 @@ optimistic (see below), so the report also shows P&L with rewards cut to 25%.
 
 ### Live trading (Live tab)
 
-Live trading is only offered in the panel's **Live** tab, and its files are in `live\`. Pick how much the bot may use
-in its **Bankroll** box: **Whole balance** (live only: the bot reads your Polymarket cash when it starts) or any amount
-you type, e.g. `25`. Everything else scales with it: about 4% (at least $1) is kept back, the rest is split over 4
-markets, and the stop-loss is -10%. For $25 that is $1 reserve, 4 x $6 and a stop at -$2.50. At about $6 a market the
+Live trading is only offered in the panel's **Live** tab, and its files are in `live\`. That tab always trades real
+money (paper tests run in the other tabs), and Start begins right away without a confirmation box. Pick how much the bot
+may use in its **Bankroll** box: **Whole balance** (the bot reads your Polymarket cash when it starts) or any amount you
+type, e.g. `30`. In the **Stop-loss** box type a share of the bankroll (`10%`, the default) or a dollar amount (`3`).
+The rest scales with the bankroll: about 4% (at least $1) is kept back and the rest is split over 4 markets. For $25
+that is $1 reserve, 4 x $6 and, at 10%, a stop at -$2.50. At about $6 a market the
 bot can only afford one side of the book (a 20-share bid on the cheaper token), which earns about a third of a two-sided
 quote's reward, so the scanner only picks markets where that side fits. Only one tab can trade live, because two live
 bots on one wallet would cancel each other's orders.
@@ -136,9 +138,12 @@ Setting up with a Phantom wallet:
    - `FUNDER_ADDRESS`: the account wallet address in Polymarket's profile menu (not your Phantom address).
    - `SIGNATURE_TYPE=3` for a Polymarket account created on or after May 4 2026 (deposit wallet), or `2` for an older
      account made with a browser wallet.
-3. In the Live tab, run **Dry run** first, then choose **Live** and press Start. Before the first order, the bot checks
-   your location, signs in, and reads the balance. If anything is wrong it stops and says why in the header, for example a
-   wrong key or address, or no pUSD.
+3. In the Live tab press Start. Before the first order, the bot checks your location, signs in, and reads the balance.
+   With a deposit wallet (`SIGNATURE_TYPE=3`) it also asks the wallet on Polygon, read-only, whether it accepts the
+   order signature, and names the problem if not: the wallet is not set up on-chain yet, or `PRIVATE_KEY` is not the
+   key that owns it. If the wallet takes the owner's plain signature instead, the bot signs that way. If Polymarket
+   rejects 3 orders in a row for their signature, the bot cancels everything and stops. If anything is wrong it stops
+   and says why in the header. `POLYGON_RPC` in `.env` can point the check at your own Polygon node.
 4. Kill switch: **Stop**, which cancels all orders, or `python -m rewards_bot.bot cancel-all`. Orders also expire by
    themselves 5 minutes after the last renewal.
 

@@ -63,12 +63,25 @@ MODE_NAMES = {"paper": "PAPER", "dry": "DRY RUN", "live": "LIVE"}
 WHOLE_BALANCE = "Whole balance"
 
 
-def live_sizing(bankroll, markets=4):
+DEFAULT_STOP = "10%"
+
+
+def stop_loss_usd(spec, bankroll):
+    """Same rule as rewards_bot.config.stop_loss_usd: "10%" of the bankroll or a dollar amount."""
+    txt = str(spec or "").strip().replace("$", "").replace(",", ".").replace(" ", "")
+    if not txt:
+        return round(0.10 * bankroll, 2)
+    if txt.endswith("%"):
+        return round(float(txt[:-1]) / 100 * bankroll, 2)
+    return round(float(txt), 2)
+
+
+def live_sizing(bankroll, markets=4, stop_loss=DEFAULT_STOP):
     """Same rule as rewards_bot.config.live_sizing (kept here so the panel needs no bot import)."""
     reserve = round(max(1.0, 0.04 * bankroll), 2)
     return {"bankroll": round(bankroll, 2), "reserve": reserve, "max_markets": markets,
             "max_market_usd": round(max(0.0, bankroll - reserve) / markets, 2),
-            "max_loss": round(0.10 * bankroll, 2)}
+            "max_loss": stop_loss_usd(stop_loss, bankroll)}
 QUIET_EVENTS = ("quote",)
 # Reward estimates are optimistic (our share of each pool is a guess), so the panel shows them
 # at 25% everywhere: rewards, total P&L, $/hour and ROI.
@@ -151,8 +164,10 @@ class BotProfile:
     def summary(self):
         f = self.setting
         if str(self.settings().get("BANKROLL", "")).lower() == "all":
+            stop = str(self.settings().get("STOP_LOSS") or DEFAULT_STOP).strip()
+            stop = stop if stop.endswith("%") else f"${stop.lstrip('$')}"
             return (f"whole account balance, split over {f('MAX_MARKETS', 4):g} markets with ~4% kept "
-                    "back, stop-loss at -10% (sized when it starts)")
+                    f"back, stop-loss at -{stop} (sized when it starts)")
         return (f"${f('BANKROLL', 100):g} bankroll, ${f('RESERVE', 15):g} kept in reserve, up to "
                 f"{f('MAX_MARKETS', 4):g} markets at ${f('MAX_MARKET_USD', 50):g} each, "
                 f"stop-loss at -${f('MAX_LOSS', 10):g}")
@@ -176,14 +191,14 @@ PROFILES = [
                settings={"BANKROLL": "500", "RESERVE": "50", "MAX_MARKETS": "20",
                          "MAX_MARKET_USD": "50", "MAX_LOSS": "50"},
                modes=PAPER_MODES),
-    # The only tab with live trading: two live bots on one wallet would cancel each other's
-    # orders. Small caps for a first real test; the stop-loss is 10% like the others.
+    # The only tab with live trading, and it only trades live (paper tests run in the other
+    # tabs): two live bots on one wallet would cancel each other's orders. Small caps for a first real test; the stop-loss is 10% like the others.
     # The amount is picked in the tab (Bankroll box) and spread over 4 markets to keep the
     # variance down; reserve, per-market cap and stop-loss scale with it (config.live_sizing).
     BotProfile("live", "Live", os.path.join(BASE_DIR, "live"),
                settings={"BANKROLL": "25", "RESERVE": "1", "MAX_MARKETS": "4",
                          "MAX_MARKET_USD": "6", "MAX_LOSS": "2.5"},
-               modes=PAPER_MODES + ["Live (REAL MONEY)"], sizable=True),
+               modes=["Live (REAL MONEY)"], sizable=True),
 ]
 
 
@@ -651,26 +666,41 @@ class Panel:
             b.pack(side="left", padx=(0, 10))
         opts = ttk.Frame(btns)
         opts.pack(side="left", padx=(12, 0))
-        ttk.Label(opts, text="Mode:").grid(row=0, column=0, sticky="e", padx=(0, 4))
+        row = 0
         self.mode_var = tk.StringVar(value=profile.modes[0])
-        self.mode_box = ttk.Combobox(opts, textvariable=self.mode_var, state="readonly",
-                                     values=profile.modes, width=20)
-        self.mode_box.grid(row=0, column=1, pady=(0, 4))
-        ttk.Label(opts, text="Run for:").grid(row=1, column=0, sticky="e", padx=(0, 4))
+        self.mode_box = None
+        if len(profile.modes) > 1:            # the Live tab has one mode: no box to pick it
+            ttk.Label(opts, text="Mode:").grid(row=row, column=0, sticky="e", padx=(0, 4))
+            self.mode_box = ttk.Combobox(opts, textvariable=self.mode_var, state="readonly",
+                                         values=profile.modes, width=20)
+            self.mode_box.grid(row=row, column=1, pady=(0, 4))
+            row += 1
+        ttk.Label(opts, text="Run for:").grid(row=row, column=0, sticky="e", padx=(0, 4))
         self.duration = tk.StringVar(value="Until I press Stop")
         self.duration_box = ttk.Combobox(opts, textvariable=self.duration, state="readonly",
                                          values=list(DURATIONS), width=20)
-        self.duration_box.grid(row=1, column=1)
-        self.bank_box = None
+        self.duration_box.grid(row=row, column=1)
+        self.bank_box = self.stop_box = None
         if profile.sizable:
-            ttk.Label(opts, text="Bankroll:").grid(row=2, column=0, sticky="e", padx=(0, 4))
-            self.bank_var = tk.StringVar(value=self.load_choice())
-            self.bank_box = ttk.Combobox(opts, textvariable=self.bank_var, width=20,
-                                         values=[WHOLE_BALANCE, "$25", "$50", "$100", "$200"])
-            self.bank_box.grid(row=2, column=1, pady=(4, 0))
-            ttk.Label(opts, text="or type any amount", foreground=self.GREY).grid(
-                row=2, column=2, sticky="w", padx=(6, 0))
-            self.bank_var.trace_add("write", lambda *_: self.apply_choice())
+            saved = self.load_choice()
+            self.bank_var = tk.StringVar(value=saved["bankroll"])
+            self.stop_var = tk.StringVar(value=saved["stop_loss"])
+            for i, (label, var, values, hint) in enumerate([
+                    ("Bankroll:", self.bank_var, [WHOLE_BALANCE, "$25", "$50", "$100", "$200"],
+                     "or type an amount"),
+                    ("Stop-loss:", self.stop_var, ["10%", "5%", "15%", "20%", "$2", "$5"],
+                     "type % or $")]):
+                r = row + 1 + i
+                ttk.Label(opts, text=label).grid(row=r, column=0, sticky="e", padx=(0, 4))
+                box = ttk.Combobox(opts, textvariable=var, width=20, values=values)
+                box.grid(row=r, column=1, pady=(4, 0))
+                ttk.Label(opts, text=hint, foreground=self.GREY).grid(
+                    row=r, column=2, sticky="w", padx=(6, 0))
+                var.trace_add("write", lambda *_: self.apply_choice())
+                if i == 0:
+                    self.bank_box = box
+                else:
+                    self.stop_box = box
             self.apply_choice()
         ttk.Button(btns, text="Open log", command=lambda: self.open_file(self.p.log)) \
             .pack(side="right")
@@ -908,7 +938,7 @@ class Panel:
         else:
             detail = f"Press Start to begin. Settings: {self.p.summary()}."
             if self.p.sizable and self.choice_error():
-                detail = f"Bankroll: {self.choice_error()}"
+                detail = self.choice_error()
         self.detail_lbl.config(text=detail)
         if self.records:
             t, what, mkt, det = describe(self.records[-1])
@@ -921,8 +951,12 @@ class Panel:
         live = mode in ("running", "paused", "starting", "stale")
         idle = mode in ("stopped", "crashed")
         self.start_btn.state(["!disabled"] if idle else ["disabled"])
-        for box in (self.mode_box, self.duration_box) + ((self.bank_box,) if self.bank_box else ()):
-            box.state(["!disabled", "readonly"] if idle else ["disabled"])
+        for box in (self.mode_box, self.duration_box):
+            if box is not None:
+                box.state(["!disabled", "readonly"] if idle else ["disabled"])
+        for box in (self.bank_box, self.stop_box):       # typed into: never read-only
+            if box is not None:
+                box.state(["!disabled", "!readonly"] if idle else ["disabled"])
         self.pause_btn.config(text="▶  Resume" if mode == "paused" else "❚❚  Pause")
         self.pause_btn.state(["!disabled"] if mode in ("running", "paused") else ["disabled"])
         self.stop_btn.state(["!disabled"] if (live or mode == "external") else ["disabled"])
@@ -958,6 +992,12 @@ class Panel:
             except ValueError:
                 cash = equity = pnl = None
         max_loss = self.p.setting("MAX_LOSS", 10.0)
+        chosen_stop = str(self.p.chosen.get("STOP_LOSS", "")).strip()
+        if self.p.chosen.get("BANKROLL") == "all" and chosen_stop and not chosen_stop.endswith("%"):
+            try:                                    # whole balance with a fixed $ stop-loss
+                max_loss = stop_loss_usd(chosen_stop, 0)
+            except ValueError:
+                pass
         if self.managed_alive() and isinstance(self.status.get("max_loss"), (int, float)) \
                 and self.status["max_loss"] > 0:
             max_loss = float(self.status["max_loss"])     # what the running bot actually uses
@@ -1185,13 +1225,6 @@ class Panel:
                 messagebox.showerror("Bankroll", err)
                 return
             self.save_choice()
-        if short == "live":
-            if not messagebox.askyesno(
-                    "Trade with real money?",
-                    f"LIVE mode: the {self.p.title} tab places real orders on Polymarket with the "
-                    f"wallet in .env.\n\nSettings: {self.p.summary()}.\n\nStart live trading?",
-                    icon="warning"):
-                return
         os.makedirs(self.p.state_dir, exist_ok=True)
         remove(self.p.pause_file)
         remove(self.p.stop_file)
@@ -1366,13 +1399,16 @@ class Panel:
         return os.path.join(self.p.dir, "panel_settings.json")
 
     def load_choice(self):
-        return str(read_json(self.choice_path()).get("bankroll") or WHOLE_BALANCE)
+        d = read_json(self.choice_path())
+        return {"bankroll": str(d.get("bankroll") or WHOLE_BALANCE),
+                "stop_loss": str(d.get("stop_loss") or DEFAULT_STOP)}
 
     def save_choice(self):
         try:
             os.makedirs(self.p.dir, exist_ok=True)
             with open(self.choice_path(), "w", encoding="utf-8") as f:
-                json.dump({"bankroll": self.bank_var.get().strip()}, f)
+                json.dump({"bankroll": self.bank_var.get().strip(),
+                           "stop_loss": self.stop_var.get().strip()}, f)
         except OSError:
             pass
 
@@ -1384,17 +1420,27 @@ class Panel:
         return float(txt.replace("$", "").replace(",", "."))
 
     def choice_error(self, short=None):
+        """What is wrong with the Bankroll / Stop-loss boxes, or None."""
         try:
             amount = self.parse_choice()
         except ValueError:
-            return "type an amount in dollars, e.g. 25, or pick Whole balance."
-        if amount is None:
-            if short in ("paper", "dry"):
-                return ("Whole balance needs the real account, so it only works in Live mode. Type an "
-                        "amount (e.g. 25) for paper or dry runs.")
-            return None
-        if amount < 5:
-            return "use at least $5 (most markets need 20 shares, about $2-6 on one side)."
+            return "Bankroll: type an amount in dollars, e.g. 25, or pick Whole balance."
+        if amount is None and short in ("paper", "dry"):
+            return ("Bankroll: Whole balance needs the real account, so it only works in Live "
+                    "mode. Type an amount (e.g. 25) for paper or dry runs.")
+        if amount is not None and amount < 5:
+            return "Bankroll: use at least $5 (most markets need 20 shares, about $2-6 on one side)."
+        stop = self.stop_var.get().strip()
+        try:
+            loss = stop_loss_usd(stop, amount if amount is not None else 100.0)
+        except ValueError:
+            return "Stop-loss: type a percent like 10% or a dollar amount like 3."
+        if loss <= 0:
+            return "Stop-loss: it has to be more than 0."
+        if stop.endswith("%") and loss > (amount if amount is not None else 100.0):
+            return "Stop-loss: use 100% or less."
+        if amount is not None and loss > amount:
+            return f"Stop-loss: ${loss:g} is more than the ${amount:g} bankroll."
         return None
 
     def apply_choice(self):
@@ -1403,11 +1449,15 @@ class Panel:
             amount = self.parse_choice()
         except ValueError:
             return
+        stop = self.stop_var.get().strip() or DEFAULT_STOP
         if amount is None:
-            self.p.chosen = {"BANKROLL": "all", "MAX_MARKETS": "4"}
-        else:
-            from_cfg = live_sizing(amount)
-            self.p.chosen = {k.upper(): f"{v:g}" for k, v in from_cfg.items()}
+            self.p.chosen = {"BANKROLL": "all", "MAX_MARKETS": "4", "STOP_LOSS": stop}
+            return
+        try:
+            from_cfg = live_sizing(amount, stop_loss=stop)
+        except ValueError:
+            return
+        self.p.chosen = {k.upper(): f"{v:g}" for k, v in from_cfg.items()}
 
     def open_folder(self):
         os.makedirs(self.p.dir, exist_ok=True)
@@ -1693,12 +1743,20 @@ def ensure_markets_file():
         shutil.copyfile(src, dest)
 
 
+def fill_env(prof, env):
+    """The panel already put this tab's settings (with the Bankroll / Stop-loss choice) in the
+    bot's environment; only fill in what is missing, or the tab defaults would undo that choice
+    (before v1.14 "Whole balance" ran as the $25 default)."""
+    for k, v in prof.settings().items():
+        env.setdefault(k, str(v))
+
+
 def run_bot():
     """`PolyRewardsBot.exe --run-bot [--bot KEY]`: run one bot, logging to its state_console.log."""
     prof = profile_by_key(bot_key(" ".join(sys.argv[1:])))
     os.chdir(BASE_DIR)
     ensure_markets_file()
-    os.environ.update(prof.settings())
+    fill_env(prof, os.environ)
     os.makedirs(prof.state_dir, exist_ok=True)
     log = open(prof.log, "a", encoding="utf-8", buffering=1)
     sys.stdout = sys.stderr = log
@@ -1712,7 +1770,8 @@ def selftest():
     import traceback
     out = os.path.join(BASE_DIR, "selftest.txt")
     try:
-        for mod in ("requests", "dotenv", "rewards_bot.bot", "rewards_bot.paper", "updater",
+        for mod in ("requests", "dotenv", "rewards_bot.bot", "rewards_bot.paper", "rewards_bot.wallet",
+                    "updater", "eth_abi", "eth_account",
                     "py_clob_client_v2"):
             importlib.import_module(mod)
         from py_clob_client_v2 import (ApiCreds, AssetType, BalanceAllowanceParams,  # noqa

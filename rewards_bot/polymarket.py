@@ -141,6 +141,9 @@ def make_client(cfg):
     creds = None
     if cfg.api_key and cfg.api_secret and cfg.api_passphrase:
         creds = ApiCreds(api_key=cfg.api_key, api_secret=cfg.api_secret, api_passphrase=cfg.api_passphrase)
+    if int(cfg.signature_type) == 3:              # deposit wallet: lets the bot check signatures
+        from . import wallet
+        wallet.install_hooks()
     client = ClobClient(CLOB, chain_id=CHAIN_ID, key=cfg.private_key, creds=creds,
                         signature_type=cfg.signature_type, funder=cfg.funder or None)
     if creds is None:

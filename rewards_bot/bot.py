@@ -99,6 +99,9 @@ class Bot:
         self.last_error = ""
         self.last_region = 0.0
         self.region_ok = True
+        self.refused = False
+        self.sig_checked = False      # deposit wallet: signature format checked on Polygon
+        self.sig_rejects = 0          # orders Polymarket rejected for their signature, in a row
         if not cfg.dry_run:
             self.live_preflight()
 
@@ -119,6 +122,7 @@ class Bot:
         return True, ""
 
     def refuse(self, why: str):
+        self.refused = True
         self.last_error = why
         self.log.event("live_refused", why=why)
         self.write_status("crashed", error=why)
@@ -155,7 +159,8 @@ class Bot:
                         "polymarket.com with, and FUNDER_ADDRESS is the address in your Polymarket "
                         "profile menu. A deposit can take a few minutes to show.")
         if self.cfg.bankroll_all:                 # "Whole balance": size everything from the cash
-            for k, v in config_mod.live_sizing(cash, self.cfg.max_markets).items():
+            for k, v in config_mod.live_sizing(cash, self.cfg.max_markets,
+                                                        self.cfg.stop_loss or "10%").items():
                 setattr(self.cfg, k, v)
             self.settings.max_market_usd = self.cfg.max_market_usd
             self.log.event("bankroll_set", bankroll=self.cfg.bankroll, reserve=self.cfg.reserve,
@@ -279,13 +284,67 @@ class Bot:
         if self.client is None:
             return None
         from py_clob_client_v2 import OrderArgs, OrderType
-        order = self.client.create_order(OrderArgs(token_id=token_id, price=q.price, size=q.size, side=q.side,
-                                                   expiration=expiration))
-        resp = self.client.post_order(order, OrderType.GTD if expiration else OrderType.GTC, post_only=True)
+
+        def build():
+            return self.client.create_order(OrderArgs(token_id=token_id, price=q.price, size=q.size,
+                                                      side=q.side, expiration=expiration))
+        order = build()
+        if int(self.cfg.signature_type) == 3 and not self.sig_checked:
+            if self.check_wallet_signature(order):
+                order = build()
+        try:
+            resp = self.client.post_order(order, OrderType.GTD if expiration else OrderType.GTC,
+                                          post_only=True)
+        except Exception as e:
+            self.note_rejection(str(e))
+            raise
         if not resp or not resp.get("success", True) or resp.get("errorMsg"):
+            self.note_rejection(str((resp or {}).get("errorMsg", "")))
             self.log.event("post_failed", market=info.slug, quote=q.__dict__, resp=resp)
             return None
+        self.sig_rejects = 0
         return resp.get("orderID") or resp.get("orderId")
+
+    SIG_REJECT_LIMIT = 3
+
+    def note_rejection(self, text: str):
+        """Stop instead of retrying forever when Polymarket keeps rejecting our signatures."""
+        if "signature" not in text.lower():
+            return
+        self.sig_rejects += 1
+        if self.sig_rejects >= self.SIG_REJECT_LIMIT:
+            try:
+                self.client.cancel_all()
+            except Exception:
+                pass
+            self.refuse(f"Polymarket rejected {self.sig_rejects} orders in a row because of their "
+                        f"signature ({text[:160]}). Stopped; no orders are left open. Check "
+                        "PRIVATE_KEY, FUNDER_ADDRESS and SIGNATURE_TYPE in .env (README, Live trading).")
+
+    def check_wallet_signature(self, order) -> bool:
+        """Before the first deposit-wallet order: ask the wallet on Polygon whether it accepts the
+        signature. Returns True when the order must be signed again (switched to plain signing).
+        Refuses to trade when the wallet accepts neither format."""
+        from eth_account import Account
+
+        from . import wallet
+        self.sig_checked = True
+        if wallet.last_typed is None:
+            return False
+        key_addr = Account.from_key(self.cfg.private_key).address
+        res = wallet.diagnose(self.cfg.funder, key_addr, wallet.last_typed, order.signature,
+                              self.cfg.private_key)
+        self.log.event("wallet_check", verdict=res["verdict"], why=res.get("why", ""),
+                       key=wallet.short(key_addr), wallet=wallet.short(self.cfg.funder),
+                       owner=wallet.short(res.get("owner") or ""))
+        if res["verdict"] == "plain":
+            wallet.plain_signatures = True
+            self.log.event("signing_switched", note="the account wallet takes the owner's plain "
+                                                    "signature; orders are signed that way now")
+            return True
+        if res["verdict"] == "bad":
+            self.refuse(wallet.explain(res, self.cfg.funder, key_addr))
+        return False
 
     # ----- main loop -----
     def run_scan(self):
@@ -600,7 +659,10 @@ class Bot:
                             self.log.event("fast_check_error", error=repr(e))
                     time.sleep(min(0.5, max(0.0, end - time.time())))
         finally:
-            self.write_status("stop_loss" if self.state.stopped else "stopped")
+            if self.refused:
+                self.write_status("crashed", error=self.last_error)
+            else:
+                self.write_status("stop_loss" if self.state.stopped else "stopped")
             try:
                 self.stop_file.unlink()
             except FileNotFoundError:

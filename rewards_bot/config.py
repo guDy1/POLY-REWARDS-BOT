@@ -12,13 +12,25 @@ except ImportError:  # optional
     load_dotenv = None
 
 
-def live_sizing(bankroll: float, markets: int = 4) -> dict:
+def stop_loss_usd(spec, bankroll: float) -> float:
+    """The stop-loss in dollars from what was typed: "10%" is a share of the bankroll, "3" or
+    "$3" is a fixed amount. Empty means the default 10%. ValueError if it is not a number."""
+    txt = str(spec or "").strip().replace("$", "").replace(",", ".").replace(" ", "")
+    if not txt:
+        return round(0.10 * bankroll, 2)
+    if txt.endswith("%"):
+        return round(float(txt[:-1]) / 100 * bankroll, 2)
+    return round(float(txt), 2)
+
+
+def live_sizing(bankroll: float, markets: int = 4, stop_loss="10%") -> dict:
     """Settings that scale with the money the live bot may use: keep ~4% (at least $1) back,
-    split the rest evenly over `markets`, and stop at -10%. $25 -> $1 reserve, 4 x $6, -$2.50."""
+    split the rest evenly over `markets`, and stop at -10% (or the typed stop-loss).
+    $25 -> $1 reserve, 4 x $6, -$2.50."""
     reserve = round(max(1.0, 0.04 * bankroll), 2)
     return {"bankroll": round(bankroll, 2), "reserve": reserve, "max_markets": markets,
             "max_market_usd": round(max(0.0, bankroll - reserve) / markets, 2),
-            "max_loss": round(0.10 * bankroll, 2)}
+            "max_loss": stop_loss_usd(stop_loss, bankroll)}
 
 
 def _f(name: str, default: float) -> float:
@@ -39,6 +51,7 @@ class Config:
 
     bankroll: float = 100.0         # total $ this bot may use
     bankroll_all: bool = False      # BANKROLL=all: live, use the whole account balance (sized at start)
+    stop_loss: str = ""             # with BANKROLL=all: "10%" of the balance or a dollar amount
     reserve: float = 15.0           # $ never committed to orders
     max_loss: float = 10.0          # stop everything when equity falls this far below the start
     max_market_usd: float = 50.0    # cap on buy orders per market
@@ -85,6 +98,7 @@ def load(markets_path: str = "markets.json") -> Config:
         api_passphrase=os.getenv("CLOB_PASSPHRASE", ""),
         bankroll_all=os.getenv("BANKROLL", "").strip().lower() == "all",
         bankroll=0.0 if os.getenv("BANKROLL", "").strip().lower() == "all" else _f("BANKROLL", 100.0),
+        stop_loss=os.getenv("STOP_LOSS", "").strip(),
         reserve=_f("RESERVE", 15.0),
         max_loss=_f("MAX_LOSS", 10.0),
         max_market_usd=_f("MAX_MARKET_USD", 50.0),
@@ -116,6 +130,10 @@ def load(markets_path: str = "markets.json") -> Config:
     if c.bankroll_all and c.dry_run:
         raise SystemExit("BANKROLL=all (whole balance) only works in live mode; give an amount for "
                          "paper or dry runs.")
+    try:
+        stop_loss_usd(c.stop_loss, 100.0)
+    except ValueError:
+        raise SystemExit(f"STOP_LOSS={c.stop_loss!r} is not a number: use e.g. 10% or 3 (dollars).")
     if not c.dry_run:
         missing = [n for n, v in (("PRIVATE_KEY", c.private_key), ("FUNDER_ADDRESS", c.funder)) if not v]
         if missing:
