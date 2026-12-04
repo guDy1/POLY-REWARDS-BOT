@@ -177,3 +177,19 @@ def test_never_buys_below_min_buy_price():
     q = desired_quotes(book, RewardParams(20, 4.5, 300), 0.01, 0, 0,
                        QuoteSettings(max_market_usd=50, min_buy_price=0.20, max_buy_price=0.80), 1.0)
     assert q == []                                                   # NO at 88c is above the cap
+
+
+def test_sides_info_says_why_only_one_side_is_quoted():
+    from rewards_bot.strategy import Book, RewardParams, QuoteSettings, Quote, sides_info
+    book = Book(bids=[(0.11, 500)], asks=[(0.12, 500)])
+    p = RewardParams(20, 4.5, 300)
+    s = QuoteSettings(max_market_usd=4.73)
+    assert sides_info(book, p, 0.01, 0, 0, s, 1.0, [Quote("YES", "BUY", 0.11, 43)]) == \
+        ("YES only", "NO min $17.60 > $4.73")
+    assert sides_info(book, p, 0.01, 0, 0, QuoteSettings(max_market_usd=50, max_buy_price=0.8), 1.0,
+                      [Quote("YES", "BUY", 0.11, 43)])[1] == "NO 88c > max buy 80c"
+    assert sides_info(book, p, 0.01, 0, 0, QuoteSettings(max_market_usd=50), 1.0,
+                      [Quote("YES", "BUY", 0.11, 300)])[1] == "one side scores more per $"
+    assert sides_info(book, p, 0.01, 0, 0, s, 1.0,
+                      [Quote("YES", "BUY", 0.11, 20), Quote("NO", "BUY", 0.88, 20)]) == ("YES + NO", "")
+    assert sides_info(book, p, 0.01, 0, 20, s, 1.0, [Quote("NO", "SELL", 0.89, 20)]) == ("sell held NO", "")

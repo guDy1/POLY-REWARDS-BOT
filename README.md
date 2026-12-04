@@ -111,8 +111,14 @@ Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's 
   fewest shares that earn rewards there.
 - The **Scanner** tab shows each candidate's **Min cost** and **Vol 24h** (dollars traded in the last day), and in orange the best pools it left out because their
   minimum order costs more than one market's share of the bankroll, with what a minimum order there would earn.
-- A **Results** tab adds up every session of the live bot (current and archived): run time, trading P&L, rewards paid,
-  total, ROI, $/hour, fills, and sessions won / lost.
+- A **Results** tab adds up every session of the live bot (current and archived): run time, start and end equity,
+  trading P&L, rewards **earned** (a day's total split over the sessions that ran that day) and **received** (what
+  Polymarket actually sent to the wallet, just after midnight UTC), total, ROI, $/hour, max drawdown, average $
+  deployed (buy orders + shares held), reward per $ per day, P&L per fill, fills, hedges / kill switches, markets
+  quoted, and sessions won / lost. A payout that lands while a session runs is not counted as trading profit.
+- The cards show **Rewards earned** this session and **Rewards received** (all payouts sent to the wallet).
+- **Markets** and **Scanner** show **Sides** (YES + NO, or one side and why, e.g. "NO min $17.60 > $4.73") and
+  **Depth ±5c** ($ resting within 5c of the mid, what the thin-book floor checks).
 
 **One bot: Live.** Its files are in `live\` and it trades real money only (see Live trading). A setting can be changed
 with a `BOTlive_` line in `.env`, e.g. `BOTlive_LOOP_S=30`.

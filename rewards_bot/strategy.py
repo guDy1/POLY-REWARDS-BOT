@@ -125,6 +125,60 @@ def spend_budget(budget: float, size: int, mid: float, bid: float, ask: float, m
     return best[1:]
 
 
+def quote_prices(book: Book, params: RewardParams, tick: float, settings: QuoteSettings):
+    """(bid, ask) in Yes terms: join the best bid / ask (minus back_ticks), inside the scoring band."""
+    mid = book.mid
+    v = params.max_spread / 100.0
+    bid = floor_tick(book.best_bid - settings.back_ticks * tick, tick)
+    lo_band = ceil_tick(mid - v + tick / 2, tick)          # strictly inside max spread
+    bid = max(bid, lo_band)
+    bid = min(bid, floor_tick(book.best_ask - tick, tick))
+    ask = ceil_tick(book.best_ask + settings.back_ticks * tick, tick)
+    hi_band = floor_tick(mid + v - tick / 2, tick)
+    ask = min(ask, hi_band)
+    ask = max(ask, ceil_tick(book.best_bid + tick, tick))
+    return bid, ask
+
+
+def sides_info(book: Book, params: RewardParams, tick: float, yes_pos: float, no_pos: float,
+               settings: QuoteSettings, min_order: float, wanted: list) -> tuple[str, str]:
+    """Which sides a market is quoted on and why only one, for the panel: ("YES + NO", ""),
+    ("YES only", "NO min $17.60 > $4.73"), ... Sell orders on held shares count as a side."""
+    if book.mid is None:
+        return "-", ""
+    buys = {q.token for q in wanted if q.side == "BUY"}
+    sells = {q.token for q in wanted if q.side == "SELL"}
+    if not buys and not sells:
+        return "none", ""
+    # Bid side (Yes terms): BUY YES or SELL NO; ask side: BUY NO or SELL YES.
+    bid_side = "YES" in buys or "NO" in sells
+    ask_side = "NO" in buys or "YES" in sells
+    if bid_side and ask_side:
+        if not buys:
+            return "selling only", "both tokens held"
+        return ("YES + NO" if len(buys) == 2 else
+                f"{next(iter(buys))} + sell held {next(iter(sells))}"), ""
+    if not buys:
+        return f"sell held {next(iter(sells))}", ""
+    have = next(iter(buys))
+    other = "NO" if have == "YES" else "YES"
+    bid, ask = quote_prices(book, params, tick, settings)
+    px = round(1 - ask, 6) if other == "NO" else bid
+    size = max(math.ceil(params.min_size * settings.size_mult), math.ceil(min_order))
+    held = yes_pos if other == "YES" else no_pos
+    if held > 0.01:
+        why = f"{other} already held"
+    elif px > settings.max_buy_price + EPS:
+        why = f"{other} {px * 100:.0f}c > max buy {settings.max_buy_price * 100:.0f}c"
+    elif px < settings.min_buy_price - EPS:
+        why = f"{other} {px * 100:.0f}c < min buy {settings.min_buy_price * 100:.0f}c"
+    elif size * px > settings.max_market_usd + EPS:
+        why = f"{other} min ${size * px:.2f} > ${settings.max_market_usd:.2f}"
+    else:
+        why = "one side scores more per $"
+    return f"{have} only", why
+
+
 def desired_quotes(book: Book, params: RewardParams, tick: float, yes_pos: float, no_pos: float,
                    settings: QuoteSettings, min_order: float = 5.0,
                    yes_entry: float | None = None, no_entry: float | None = None) -> list[Quote]:
@@ -141,19 +195,8 @@ def desired_quotes(book: Book, params: RewardParams, tick: float, yes_pos: float
     mid = book.mid
     if mid is None:
         return []
-    v = params.max_spread / 100.0
     size = max(math.ceil(params.min_size * settings.size_mult), math.ceil(min_order))
-
-    # Yes-terms bid price: join best bid (minus back_ticks), but stay inside the scoring band and below the ask.
-    bid = floor_tick(book.best_bid - settings.back_ticks * tick, tick)
-    lo_band = ceil_tick(mid - v + tick / 2, tick)          # strictly inside max spread
-    bid = max(bid, lo_band)
-    bid = min(bid, floor_tick(book.best_ask - tick, tick))
-    # Yes-terms ask price, symmetric.
-    ask = ceil_tick(book.best_ask + settings.back_ticks * tick, tick)
-    hi_band = floor_tick(mid + v - tick / 2, tick)
-    ask = min(ask, hi_band)
-    ask = max(ask, ceil_tick(book.best_bid + tick, tick))
+    bid, ask = quote_prices(book, params, tick, settings)
 
     quotes: list[Quote] = []
     budget = settings.max_market_usd

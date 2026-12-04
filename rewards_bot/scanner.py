@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import polymarket as pm
-from .strategy import Book, QuoteSettings, RewardParams, desired_quotes, estimate_share, our_q
+from .strategy import Book, QuoteSettings, RewardParams, desired_quotes, estimate_share, our_q, sides_info
 
 # Markets the research says to avoid: fast, news/tick-driven prices that pick off resting quotes.
 # Each entry is one regular expression (case-insensitive); the panel's Rules tab can edit both lists
@@ -197,10 +197,9 @@ def evaluate(m: dict, cfg) -> dict | None:
         return None
     rate = _rate(m)
     params = RewardParams(float(m["rewards_min_size"]), float(m["rewards_max_spread"]), rate)
-    quotes = desired_quotes(book, params, 0.01, 0, 0, QuoteSettings(max_market_usd=cfg.max_market_usd,
-                                                                    max_buy_price=cfg.max_buy_price,
-                                                                    min_buy_price=getattr(cfg, "min_buy_price", 0.0),
-                                                                    back_ticks=cfg.back_ticks))
+    qs = QuoteSettings(max_market_usd=cfg.max_market_usd, max_buy_price=cfg.max_buy_price,
+                       min_buy_price=getattr(cfg, "min_buy_price", 0.0), back_ticks=cfg.back_ticks)
+    quotes = desired_quotes(book, params, 0.01, 0, 0, qs)
     if not quotes:
         return None
     cost = sum(q.price * q.size for q in quotes)
@@ -211,10 +210,12 @@ def evaluate(m: dict, cfg) -> dict | None:
     if est <= 0:
         return None
     end = _end(m)
+    side_txt, side_why = sides_info(book, params, 0.01, 0, 0, qs, 5.0, quotes)
     return {"condition_id": m["condition_id"], "slug": m.get("market_slug", ""),
             "question": m.get("question", ""), "pool_day": round(rate, 2),
             "min_size": params.min_size, "max_spread": params.max_spread, "mid": round(book.mid, 4),
             "spread": round(book.best_ask - book.best_bid, 4), "sides": len(quotes),
+            "sides_txt": side_txt, "sides_why": side_why,
             "cost": round(cost, 2), "share": round(share, 4), "est_day": round(est, 2),
             "min_cost": round(min_cost(m), 2), "depth": round(book_depth(book), 2),
             "end": end.strftime("%Y-%m-%d") if end else "", "volume_24h": round(float(m.get("volume_24hr") or 0))}
