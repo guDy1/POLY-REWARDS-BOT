@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import polymarket as pm
-from .strategy import Book, QuoteSettings, RewardParams, desired_quotes, estimate_share, our_q, sides_info
+from .strategy import Book, QuoteSettings, RewardParams, desired_quotes, estimate_share, our_q, sides_info, fit_exit_depth
 
 # Markets the research says to avoid: fast, news/tick-driven prices that pick off resting quotes.
 # Each entry is one regular expression (case-insensitive); the panel's Rules tab can edit both lists
@@ -168,6 +168,8 @@ def book_depth(book: Book, within: float = 0.05) -> float:
 
 def thin(r: dict, cfg) -> str | None:
     """Why a candidate's book is too thin to quote (exits there cost too much), or None."""
+    if r.get("exit_ok") is False:
+        return f"thin exit ({r.get('exit_note', '')})"
     if r.get("depth", 0) < cfg.min_book_depth:
         return f"thin book (${r.get('depth', 0):.0f} near the mid)"
     if r.get("volume_24h", 0) < cfg.min_volume_24h:
@@ -211,11 +213,15 @@ def evaluate(m: dict, cfg) -> dict | None:
         return None
     end = _end(m)
     side_txt, side_why = sides_info(book, params, 0.01, 0, 0, qs, 5.0, quotes)
+    mult = getattr(cfg, "exit_depth_mult", 0.0)
+    _fit, depth_note = fit_exit_depth(quotes, book, mult, params.min_size)
+    exit_ok = not mult or bool([q for q in _fit if q.side == "BUY"])
     return {"condition_id": m["condition_id"], "slug": m.get("market_slug", ""),
             "question": m.get("question", ""), "pool_day": round(rate, 2),
             "min_size": params.min_size, "max_spread": params.max_spread, "mid": round(book.mid, 4),
             "spread": round(book.best_ask - book.best_bid, 4), "sides": len(quotes),
             "sides_txt": side_txt, "sides_why": side_why,
+            "exit_ok": exit_ok, "exit_note": depth_note,
             "cost": round(cost, 2), "share": round(share, 4), "est_day": round(est, 2),
             "min_cost": round(min_cost(m), 2), "depth": round(book_depth(book), 2),
             "end": end.strftime("%Y-%m-%d") if end else "", "volume_24h": round(float(m.get("volume_24hr") or 0))}

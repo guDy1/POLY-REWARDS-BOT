@@ -48,6 +48,11 @@ def fetch_activity(address: str, pages: int = 10) -> list[dict]:
     return sorted(out, key=lambda r: r.get("timestamp", 0))
 
 
+def fetch_reward_payouts(address: str) -> list[dict]:
+    """Reward payouts Polymarket sent to the wallet (REWARD rows of its activity), newest first."""
+    return _rows(_get("/v2/activity", {"user": address, "type": "REWARD", "limit": 100}))
+
+
 def fetch_positions(address: str) -> list[dict]:
     return _rows(_get("/v2/positions", {"user": address, "limit": 500}))
 

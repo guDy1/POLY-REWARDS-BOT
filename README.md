@@ -27,8 +27,8 @@ What the bot does every `LOOP_S` seconds, for each enabled market in `markets.js
    on 40 rewarded markets (121 jumps), 77% of the volume that hit the resting side during a jump settled in the same
    block as the first jump trade, which no polling speed can avoid; 0.5 s instead of 2 s saves roughly 4% of the rest.
 5. **Budget:** buy orders never exceed `MAX_MARKET_USD` per market, and total buy orders stay under `BANKROLL - RESERVE`.
-   It never buys a token priced above `MAX_BUY_PRICE` (0.90); in a backtest those fills lost the most (about 5c per share). `MIN_BUY_PRICE` (Rules tab, off by default) sets a floor the same way.
-6. **Stop-loss:** marked equity (cash + positions at mid, rewards excluded) is compared with the value at the first live run;
+   It never buys a token priced above `MAX_BUY_PRICE` (0.90); in a backtest those fills lost the most (about 5c per share). `MIN_BUY_PRICE` (Rules tab, off by default) sets a floor the same way. `EXIT_DEPTH_MULT` (Rules tab, off by default; 10 when switched on) buys only while the bids within 2c on that token are worth at least that many times the order: a bigger order is cut down to fit, and below the reward minimum the market is skipped (Scanner: "thin exit").
+6. **Stop-loss:** marked equity (cash + positions at mid, rewards excluded: reward payouts sent to the wallet during the session are taken out, since v1.40) is compared with the value at the first live run;
    at `-MAX_LOSS` ($10) it cancels everything, writes `stopped` to `state/state.json` and exits. It won't restart until you delete
    that file.
 7. **Self-expiring orders:** every order is GTD and expires about 5 min after posting (`ORDER_TTL_S`) unless the bot renews

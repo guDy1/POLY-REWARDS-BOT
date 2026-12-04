@@ -187,6 +187,8 @@ RULES = [
     ("MAX_MARKET_SHARE", "Money", "Max share of the bankroll in one market", "pct", 40, True, 100,
      "%: the rest moves to the next best market"),
     ("MAX_BUY_PRICE", "Money", "Never buy a token above", "price", 0.90, True, None, "price (0-1)"),
+    ("EXIT_DEPTH_MULT", "Risk", "Exit depth: bids within 2c must be at least", "num", 10, False, 0,
+     "x our order (else the order is cut down, or the market skipped)"),
     ("MIN_BUY_PRICE", "Money", "Never buy a token below", "price", 0.20, False, 0,
      "price (0-1); off: cheap tokens give the most reward per $ at small bankrolls"),
     ("EXIT_EDGE", "Money", "Sell held shares at least this over their buy price", "cents", 1, True, None,
@@ -2097,11 +2099,15 @@ class Panel:
             show("open", "-", "no shares held", signed=False, color=self.GREY)
         self.render_rate(total, pnl, equity)
         if pnl is not None:
-            room = max(0.0, max_loss + pnl)
+            # Reward payouts sent to the wallet this session raise equity but give no stop-loss
+            # room: the bot takes them out too (v1.40).
+            payouts = sum(u for ts, u in (got or []) if start is not None and ts >= start)
+            room = max(0.0, max_loss + pnl - payouts)
             pct = 100 * room / max_loss if max_loss else 0
             color = self.GREEN if pct > 50 else "#d97706" if pct > 20 else self.RED
             show("stop", f"${room:,.2f}", f"of ${max_loss:g}, stops at "
-                 f"{money((equity - pnl) - max_loss) if equity is not None else '?'}",
+                 f"{money((equity - pnl) + payouts - max_loss) if equity is not None else '?'}"
+                 + (f" (rewards received {money(payouts)} not counted)" if payouts else ""),
                  signed=False, color=color)
             self.stop_bar["value"] = pct
         else:
