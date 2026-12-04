@@ -86,6 +86,7 @@ class Config:
     max_market_share: float = 0.40  # no market gets more than this share of the bankroll
     hedge_cooldown_s: float = 1800.0   # after a hedge: no new buys in that market for this long
     pos_stop_pause_s: float = 1800.0   # after a position stop: the same
+    tick_log: bool = True           # log every trade / best-price change of our markets (state/ticks/)
     hold_drop_pct: float = 0.20     # big-drop hold: at hedge time a bid this far under entry is not sold at market...
     hold_max_s: float = 21600.0     # ...until the shares have been held this long (0.20 / 6 h; HOLD_DROP_PCT=0 = off)
     hedge_after_s: float = 180.0    # after a fill: sell at entry + 1c for this long, then at market (0 = off)
@@ -157,6 +158,7 @@ def load(markets_path: str = "markets.json") -> Config:
         pos_stop_pause_s=_f("POS_STOP_PAUSE_MIN", 30.0) * 60,
         hedge_after_s=_f("HEDGE_AFTER_MIN", 3.0) * 60,
         hold_drop_pct=_f("HOLD_DROP_PCT", 0.20),
+        tick_log=os.getenv("TICK_LOG", "true").strip().lower() not in ("0", "false", "no", "off"),
         hold_max_s=_f("HOLD_MAX_H", 6.0) * 3600,
         size_by_pool=os.getenv("SIZE_BY_POOL", "true").strip().lower() not in ("0", "false", "no", "off"),
         reserve=_f("RESERVE", 15.0),

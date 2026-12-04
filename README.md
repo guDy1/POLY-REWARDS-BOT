@@ -94,6 +94,7 @@ Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's 
   what the wallet holds now.
 - Columns can be dragged to any width (a scrollbar appears when they don't fit), and to a new place: drag a column's
   heading onto another. Widths and order are remembered in `live\column_widths.json`.
+- The Run time box shows when the session started ("since 03 Dec 20:46", your local time).
 - **Markets** ends with a totals row: the money in orders (and its share of the bankroll), the est. $/day, and the 1d
   ROI of the whole (est. $/day ÷ order cost). An **Age** column shows how old each market is (Scanner too, next to
   **Swing 1h**, the price range of the last hour).
@@ -217,6 +218,13 @@ Big-drop hold (`HOLD_DROP_PCT`, 20%, and `HOLD_MAX_H`, 6 h; Rules → Risk): whe
 makes no new buys in that market; if they are still held after 6 h it sells at market then. Each hold is tracked: when the shares are gone, `holds.csv` gets what they closed at against what the market sell would have paid (Event log "Big-drop hold: result"; the Fills tab shows the running total). Research (Dec 4, 7,515
 replayed fills): after a 20%+ drop, selling at market lost 8-20c a share against 2-11c for holding, and holding did
 worse only 10-25% of the time. The kill switch, the stop-loss and the Fills tab's Close position still sell at once.
+
+A deposit made while the bot was stopped, or while an older version ran, is found the same way on the first check
+after a restart: that check covers everything since the last one (or since the session started).
+
+Trade log (`TICK_LOG`, on; Rules → Risk): the bot writes every trade and every best bid / ask change in the markets it
+quotes, with its own bid at the time, to `state\ticks\<date>.jsonl` (past days gzipped, 14 days kept). It is data for
+testing later whether pulling our bid when a big sell sweeps toward it would pay.
 
 Deposits and withdrawals while the bot runs don't count as profit or loss: every 5 minutes the bot compares the change
 in cash with what the wallet's own Polymarket activity moved (trades, rewards, redemptions); anything over $1 beyond

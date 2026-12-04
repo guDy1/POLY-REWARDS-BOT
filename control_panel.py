@@ -211,6 +211,8 @@ RULES = [
     ("FAST_CHECK_S", "Risk", "Fast price check every", "num", 0.5, True, 0, "seconds, between cycles"),
     ("STREAM", "Risk", "Live websocket feeds (prices and our fills)", "flag", None, True, None,
      "off: REST checks only"),
+    ("TICK_LOG", "Risk", "Log every trade and best-price change of our markets", "flag", None, True, None,
+     "state\\ticks\\, one file a day, 14 days kept: data to test pulling the bid before a sweep"),
 ]
 RULE_SCALE = {"pct": 100.0, "cents": 100.0}
 
@@ -1283,6 +1285,7 @@ class RunClock:
         self.secs = 0.0
         self.runs = 0
         self.run_start = None
+        self.first = None              # when this session's first row was written (its start)
 
     def update(self):
         try:
@@ -1308,6 +1311,8 @@ class RunClock:
             ep = to_epoch(ts)
             if not ep:
                 continue
+            if self.first is None:
+                self.first = ep
             if self.last is not None and 0 <= ep - self.last <= self.GAP_S:
                 self.secs += ep - self.last
             else:
@@ -2277,7 +2282,8 @@ class Panel:
         secs = self.clock.secs
         if secs > 0:
             self.rt_val.config(text=human_duration(secs), fg=self.GREEN if live else "black")
-            self.rt_sub.config(text="this session" + (" · running" if live else ""))
+            since = f"since {fmt_time(self.clock.first, '%d %b %H:%M')}" if self.clock.first else "this session"
+            self.rt_sub.config(text=since + (" · running" if live else ""))
         else:
             self.rt_val.config(text="-", fg=self.GREY)
             self.rt_sub.config(text="starts with the first cycle")

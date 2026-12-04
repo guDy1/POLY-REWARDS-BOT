@@ -195,3 +195,43 @@ def test_activity_error_keeps_the_window_for_later(tmp_path, monkeypatch):
     monkeypatch.setattr(history, "fetch_activity", lambda addr, pages=1: [])
     b.check_balance(23.0, 900)
     assert b.state.data["deposits"] == 11.0
+
+
+def test_tick_log_records_trades_and_top_changes(tmp_path):
+    from rewards_bot.stream import Feed, TickLog
+    ticks = TickLog(tmp_path / "ticks")
+    feed = Feed(ticks=ticks)
+    feed.assets = ["tokA"]
+    ticks.ours["tokA"] = 0.18
+    feed.handle("market", {"event_type": "last_trade_price", "asset_id": "tokA", "price": "0.17",
+                           "size": "120", "side": "SELL", "timestamp": "1796353389000"})
+    feed.handle("market", {"event_type": "last_trade_price", "asset_id": "other", "price": "0.5",
+                           "size": "1", "side": "BUY"})
+    for _ in range(2):                                  # the same top twice: logged once
+        feed.handle("market", {"event_type": "price_change", "price_changes": [
+            {"asset_id": "tokA", "price": "0.17", "side": "BUY", "size": "0", "best_bid": "0.16",
+             "best_ask": "0.19"}]})
+    ticks.close()
+    lines = [json.loads(x) for f in (tmp_path / "ticks").glob("*.jsonl") for x in f.read_text().splitlines()]
+    assert [r["k"] for r in lines] == ["trade", "top"]
+    assert lines[0]["price"] == 0.17 and lines[0]["size"] == 120 and lines[0]["our_bid"] == 0.18
+    assert lines[1]["bid"] == 0.16 and lines[1]["ask"] == 0.19
+
+
+def test_old_tick_days_are_compressed(tmp_path):
+    from rewards_bot.stream import TickLog
+    d = tmp_path / "ticks"
+    d.mkdir()
+    (d / "2000-01-01.jsonl").write_text('{"k":"top"}\n')
+    t = TickLog(d)
+    t.write({"k": "trade"})
+    t.close()
+    assert (d / "2000-01-01.jsonl.gz").exists() and not (d / "2000-01-01.jsonl").exists()
+
+
+def test_run_clock_knows_when_the_session_started(tmp_path):
+    p = tmp_path / "equity.csv"
+    p.write_text("ts,cash,equity,pnl\n2026-12-03T23:46:49Z,12,12,0\n2026-12-03T23:47:09Z,12,12,0\n")
+    c = cp.RunClock(str(p))
+    c.update()
+    assert c.first == cp.to_epoch("2026-12-03T23:46:49Z") and c.secs == 20

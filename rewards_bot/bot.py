@@ -1018,9 +1018,10 @@ class Bot:
         if not self.cfg.stream or self.cfg.dry_run:
             return
         try:
-            from .stream import Feed
+            from .stream import Feed, TickLog
             creds = getattr(self.client, "creds", None) if self.client is not None else None
-            self.feed = Feed(log=self.log, creds=creds)
+            ticks = TickLog(self.cfg.state_dir / "ticks") if self.cfg.tick_log else None
+            self.feed = Feed(log=self.log, creds=creds, ticks=ticks)
             self.feed.start()
         except Exception as e:
             self.feed = None
@@ -1299,6 +1300,12 @@ class Bot:
                     self.my_orders[oid] = {"cid": cid, "side": q.side, "token": tokens[q.token],
                                            "price": q.price,
                                            "until": time.time() + ttl + 60 if ttl > 0 else float("inf")}
+            if self.feed is not None and self.feed.ticks is not None:     # our bid, for the tick log
+                for t in (info.yes_token, info.no_token):
+                    self.feed.ticks.ours.pop(t, None)
+                for q in wanted:
+                    if q.side == "BUY":
+                        self.feed.ticks.ours[tokens[q.token]] = q.price
             if any(q.side == "BUY" for q in wanted):
                 self.quoting.add(cid)
             else:
