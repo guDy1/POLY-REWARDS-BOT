@@ -31,8 +31,9 @@ def _rows(d) -> list:
     return d.get("data", []) if isinstance(d, dict) else (d or [])
 
 
-def fetch_activity(address: str, pages: int = 10) -> list[dict]:
-    """The wallet's trades, merges and redemptions, oldest first."""
+def fetch_activity(address: str, pages: int = 10, since: float | None = None) -> list[dict]:
+    """The wallet's trades, merges and redemptions, oldest first. With since (epoch), stops paging
+    once a page reaches back past it."""
     out, cursor = [], None
     for _ in range(pages):
         params = {"user": address, "limit": 500}
@@ -44,6 +45,8 @@ def fetch_activity(address: str, pages: int = 10) -> list[dict]:
         pg = (d.get("pagination") if isinstance(d, dict) else None) or {}
         cursor = pg.get("next_cursor")
         if not rows or not pg.get("has_more") or not cursor:
+            break
+        if since is not None and min(float(r.get("timestamp") or 0) for r in rows) < since:
             break
     return sorted(out, key=lambda r: r.get("timestamp", 0))
 

@@ -220,7 +220,13 @@ replayed fills): after a 20%+ drop, selling at market lost 8-20c a share against
 worse only 10-25% of the time. The kill switch, the stop-loss and the Fills tab's Close position still sell at once.
 
 A deposit made while the bot was stopped, or while an older version ran, is found the same way on the first check
-after a restart: that check covers everything since the last one (or since the session started).
+after a restart: that check covers everything since the last one (or since the session started), and it runs one
+minute after the start (not five).
+
+Every deposit and withdrawal found is kept in `live\transfers.csv` (date, amount, running total, P&L baseline after
+it; it outlives Reset session), and the Results tab lists them under "Deposits & withdrawals": the first start, each
+deposit/withdrawal, and any change of balance between one session's end and the next one's start, with the net
+money put in and the real result (equity now − money put in). The sessions table has a Deposits column.
 
 Trade log (`TICK_LOG`, on; Rules → Risk): the bot writes every trade and every best bid / ask change in the markets it
 quotes, with its own bid at the time, to `state\ticks\<date>.jsonl` (past days gzipped, 14 days kept). It is data for
