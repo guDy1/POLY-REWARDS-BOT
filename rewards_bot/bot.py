@@ -105,6 +105,7 @@ class Bot:
         self.last_rewards = 0.0
         self.reward_seen: dict[str, str] = {}         # day -> last rewards answer logged (log changes only)
         self.payouts: dict[str, float] = {}           # payout tx -> USDC, sent to the wallet this session
+        self.hold_logged: set[str] = set()            # tokens kept by the big-drop hold (logged once)
         self.no_hedge: set[str] = set()               # "slug|YES": held by hand from the panel's Fills tab
         self.cash_snaps: list[tuple[float, float]] = []   # (time, cash) at each balance check
         self.last_balance = time.time()               # the start already read the balance
@@ -898,6 +899,25 @@ class Bot:
                 if bid is None or bid <= 0:
                     continue
                 entry = self.entry.get(token)
+                drop = (entry - bid) / entry if entry else 0.0
+                if self.cfg.hold_drop_pct > 0 and drop >= self.cfg.hold_drop_pct - 1e-9 \
+                        and now - since < self.cfg.hold_max_s:
+                    # Big-drop hold: research (Dec 4, 7,515 replayed fills) found that after a drop of
+                    # 20%+ from entry the price comes back about half way: selling at market lost
+                    # 8-20c a share vs 2-11c holding, and holding did worse only 10-25% of the time.
+                    # Keep the shares (the resting exit sell stays); sell at market after HOLD_MAX_H.
+                    self.pos_stop_until[cid] = max(self.pos_stop_until.get(cid, 0), since + self.cfg.hold_max_s)
+                    if token not in self.hold_logged:
+                        self.hold_logged.add(token)
+                        self.log.event("hedge_held", market=info.slug, token=name, size=round(size, 4),
+                                       entry=round(entry, 4), bid=round(bid, 4), drop=round(drop, 3),
+                                       until=dt.datetime.fromtimestamp(since + self.cfg.hold_max_s,
+                                                                       dt.timezone.utc).strftime("%H:%MZ"),
+                                       note=f"bid {drop:.0%} under entry: holding instead of selling at "
+                                            f"market; market sell after {self.cfg.hold_max_s / 3600:g} h if "
+                                            "still held; no buys here meanwhile")
+                    continue
+                self.hold_logged.discard(token)
                 self.pos_stop_fired[token] = now
                 # like a position stop: no new buys in this market for 30 min (on Dec 3 the bot
                 # bid again in the SpaceX market seconds after hedging out of it)

@@ -199,6 +199,9 @@ RULES = [
     ("JUMP_THRESHOLD", "Risk", "Jump guard: pull quotes when the mid moves", "cents", 3, True, 100, "cents ..."),
     ("JUMP_WINDOW_S", "Risk", "  ... within", "num", 60, True, None, "seconds ..."),
     ("JUMP_COOLDOWN_S", "Risk", "  ... then pause that market for", "num", 600, True, None, "seconds"),
+    ("HOLD_DROP_PCT", "Risk", "Big-drop hold: don't hedge at market when the bid is under entry by", "pct", 20,
+     True, 0, "%: hold, keep the resting sell (after 20%+ drops, holding lost 2-11c vs 8-20c selling)"),
+    ("HOLD_MAX_H", "Risk", "  ... but sell at market once held for", "num", 6, True, None, "hours"),
     ("HEDGE_COOLDOWN_MIN", "Risk", "No new buys in a market after a hedge", "num", 30, True, 0, "minutes"),
     ("POS_STOP_PAUSE_MIN", "Risk", "No new buys in a market after a position stop", "num", 30, True, 0,
      "minutes"),
@@ -1340,6 +1343,10 @@ def describe(rec):
     elif ev in ("deposit", "withdrawal"):
         details = (f"{money(abs(rec.get('usdc') or 0))} {'added to' if ev == 'deposit' else 'taken from'} the "
                    f"wallet (total {money(rec.get('total'), True)}): not counted as profit or loss")
+    elif ev == "hedge_held":
+        details = (f"{rec.get('token')} {rec.get('size')} bought at {rec.get('entry')}, bid {rec.get('bid')} "
+                   f"({(rec.get('drop') or 0):.0%} under): not selling at market; resting sell stays, "
+                   f"market sell at {rec.get('until', '?')} if still held, no buys there meanwhile")
     elif ev == "no_hedge":
         held = rec.get("positions") or []
         details = ("holding by hand, no automatic sells: " + "; ".join(
@@ -1371,7 +1378,8 @@ def describe(rec):
              "hedge": "Hedge after fill", "hedge_sell": "Hedge: market sell", "kill_done": "Kill: done",
              "buy_filled_wait": "Buy filled, waiting", "fill_seen": "Fill (live feed)", "feed": "Live feed",
              "feed_check_error": "Live feed error", "manual_close": "Closed by hand: market sell",
-             "deposit": "Deposit", "withdrawal": "Withdrawal", "no_hedge": "Don't hedge"}
+             "deposit": "Deposit", "withdrawal": "Withdrawal", "no_hedge": "Don't hedge",
+             "hedge_held": "Big drop: holding"}
     return (fmt_time(rec["_epoch"]), names.get(ev, ev), pretty_market(rec["market"])
             if rec.get("market") else "", details)
 

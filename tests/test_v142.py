@@ -118,3 +118,32 @@ def test_markets_totals_and_position_key():
     assert cp.markets_totals([]) == (0, 0, None)
     assert cp.position_key({"market": "p256", "token": "yes"}) == "p256|YES"
     assert cp.slug_of_iid("m:__total__") == ""
+
+
+def test_big_drop_is_held_instead_of_market_sold(tmp_path):
+    """v1.43: a hedge due with the bid 20%+ under entry keeps the shares until HOLD_MAX_H."""
+    b = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path, hedge_after_s=180))
+    info = pm.MarketInfo("c1", "p256", "", "y", "n", 0.01, 5, 20, 3.5, 50, True, None)
+    b.infos = {"c1": info}
+    b.entry["y"] = 0.15
+    crash = Book(bids=[(0.065, 100)], asks=[(0.075, 100)])
+    pos = {"y": 39.0}
+    b.held_since["y"] = time.time() - 300
+    b.check_hedges(pos, {"c1": crash})
+    assert not events(tmp_path, "hedge") and events(tmp_path, "hedge_held")[0]["drop"] == 0.567
+    assert b.pos_stop_until["c1"] > time.time() + 3600      # no buys there while holding
+    b.check_hedges(pos, {"c1": crash})
+    assert len(events(tmp_path, "hedge_held")) == 1         # logged once
+    b.held_since["y"] = time.time() - 7 * 3600              # past HOLD_MAX_H: sell at market now
+    b.check_hedges(pos, {"c1": crash})
+    assert events(tmp_path, "hedge")
+
+
+def test_small_drop_is_still_hedged(tmp_path):
+    b = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path, hedge_after_s=180))
+    info = pm.MarketInfo("c1", "m", "", "y", "n", 0.01, 5, 20, 3.5, 50, True, None)
+    b.infos = {"c1": info}
+    b.entry["y"] = 0.15
+    b.held_since["y"] = time.time() - 300
+    b.check_hedges({"y": 20.0}, {"c1": Book(bids=[(0.13, 100)], asks=[(0.14, 100)])})
+    assert events(tmp_path, "hedge") and not events(tmp_path, "hedge_held")
