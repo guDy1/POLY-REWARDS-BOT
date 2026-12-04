@@ -105,6 +105,7 @@ class Bot:
         self.last_rewards = 0.0
         self.reward_seen: dict[str, str] = {}         # day -> last rewards answer logged (log changes only)
         self.payouts: dict[str, float] = {}           # payout tx -> USDC, sent to the wallet this session
+        self.hold_logged: set[str] = set()            # tokens kept by the big-drop hold (logged once)
         self.no_hedge: set[str] = set()               # "slug|YES": held by hand from the panel's Fills tab
         self.cash_snaps: list[tuple[float, float]] = []   # (time, cash) at each balance check
         self.last_balance = time.time()               # the start already read the balance
@@ -876,6 +877,7 @@ class Bot:
         token and merging). In a backtest of 4,509 fills this halved the worst 1% of losses
         (-26c -> -13c a share) and lifted the average from -0.52c to -0.30c a share."""
         now = time.time()
+        self.close_holds(pos, now)
         for token in [t for t in self.held_since if pos.get(t, 0.0) < 0.01]:
             self.held_since.pop(token)
         for token in [t for t, ts in self.fill_time.items() if pos.get(t, 0.0) < 0.01 and now - ts > 600]:
@@ -898,6 +900,33 @@ class Bot:
                 if bid is None or bid <= 0:
                     continue
                 entry = self.entry.get(token)
+                drop = (entry - bid) / entry if entry else 0.0
+                if self.cfg.hold_drop_pct > 0 and drop >= self.cfg.hold_drop_pct - 1e-9 \
+                        and now - since < self.cfg.hold_max_s:
+                    # Big-drop hold: research (Dec 4, 7,515 replayed fills) found that after a drop of
+                    # 20%+ from entry the price comes back about half way: selling at market lost
+                    # 8-20c a share vs 2-11c holding, and holding did worse only 10-25% of the time.
+                    # Keep the shares (the resting exit sell stays); sell at market after HOLD_MAX_H.
+                    self.pos_stop_until[cid] = max(self.pos_stop_until.get(cid, 0), since + self.cfg.hold_max_s)
+                    holds = self.state.data.setdefault("holds", {})
+                    if token not in holds:       # what the market sell would have paid now (tracking)
+                        holds[token] = {"market": info.slug, "token": name, "size": round(size, 4),
+                                        "entry": round(entry, 4), "bid_at_hold": round(bid, 4),
+                                        "held_at": now_iso(), "t": now, "last_bid": round(bid, 4)}
+                        self.state.save()
+                    else:
+                        holds[token]["last_bid"] = round(bid, 4)
+                    if token not in self.hold_logged:
+                        self.hold_logged.add(token)
+                        self.log.event("hedge_held", market=info.slug, token=name, size=round(size, 4),
+                                       entry=round(entry, 4), bid=round(bid, 4), drop=round(drop, 3),
+                                       until=dt.datetime.fromtimestamp(since + self.cfg.hold_max_s,
+                                                                       dt.timezone.utc).strftime("%H:%MZ"),
+                                       note=f"bid {drop:.0%} under entry: holding instead of selling at "
+                                            f"market; market sell after {self.cfg.hold_max_s / 3600:g} h if "
+                                            "still held; no buys here meanwhile")
+                    continue
+                self.hold_logged.discard(token)
                 self.pos_stop_fired[token] = now
                 # like a position stop: no new buys in this market for 30 min (on Dec 3 the bot
                 # bid again in the SpaceX market seconds after hedging out of it)
@@ -914,6 +943,30 @@ class Bot:
                            "size": size, "price": bid}
                     self.kill_sell(row, {cid: info.protocol}, event="hedge_sell")
                 pos[token] = 0.0
+
+    def close_holds(self, pos: dict[str, float], now: float):
+        """Big-drop hold tracking: once a held position is gone, compare what its shares were sold
+        for (our last sell fill, else the last bid seen) with what the market sell at hold time would
+        have paid. One row per hold in holds.csv and a "hold_result" event, for evaluating the rule."""
+        holds = self.state.data.get("holds") or {}
+        gone = [t for t in holds if pos.get(t, 0.0) < 0.01]
+        for token in gone:
+            h = holds.pop(token)
+            px = self.fill_px.get(token)
+            if px and px[1] == "SELL" and px[0] >= h.get("t", 0) - 1:
+                exit_px, how = px[2], "sold"
+            else:
+                exit_px, how = h.get("last_bid"), "last bid seen"
+            saved = round((exit_px - h["bid_at_hold"]) * h["size"], 4) if exit_px is not None else None
+            row = {"held_at": h.get("held_at"), "closed_at": now_iso(), "market": h["market"],
+                   "token": h["token"], "size": h["size"], "entry": h["entry"],
+                   "bid_at_hold": h["bid_at_hold"], "exit_price": exit_px, "exit_from": how,
+                   "held_min": round((now - h.get("t", now)) / 60, 1), "saved_vs_market_sell": saved}
+            self.log.row("holds.csv", row)
+            self.log.event("hold_result", **{k: v for k, v in row.items() if k != "market"},
+                           market=h["market"])
+        if gone:
+            self.state.save()
 
     def run_kill_file(self):
         """The Kill switch pressed while this bot runs: it is signed in already, so sell right

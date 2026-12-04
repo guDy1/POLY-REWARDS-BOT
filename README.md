@@ -212,6 +212,12 @@ bot can only afford one side of the book (a 20-share bid on the cheaper token), 
 quote's reward, so the scanner only picks markets where that side fits. Only one tab can trade live, because two live
 bots on one wallet would cancel each other's orders.
 
+Big-drop hold (`HOLD_DROP_PCT`, 20%, and `HOLD_MAX_H`, 6 h; Rules → Risk): when a fill's hedge is due and the bid is
+20% or more under the buy price, the bot doesn't sell at market. It keeps the shares with the usual resting sell and
+makes no new buys in that market; if they are still held after 6 h it sells at market then. Each hold is tracked: when the shares are gone, `holds.csv` gets what they closed at against what the market sell would have paid (Event log "Big-drop hold: result"; the Fills tab shows the running total). Research (Dec 4, 7,515
+replayed fills): after a 20%+ drop, selling at market lost 8-20c a share against 2-11c for holding, and holding did
+worse only 10-25% of the time. The kill switch, the stop-loss and the Fills tab's Close position still sell at once.
+
 Deposits and withdrawals while the bot runs don't count as profit or loss: every 5 minutes the bot compares the change
 in cash with what the wallet's own Polymarket activity moved (trades, rewards, redemptions); anything over $1 beyond
 that is money added or taken out, and it moves the P&L baseline (Event log: "Deposit"; the Equity card shows the
