@@ -147,3 +147,19 @@ def test_small_drop_is_still_hedged(tmp_path):
     b.held_since["y"] = time.time() - 300
     b.check_hedges({"y": 20.0}, {"c1": Book(bids=[(0.13, 100)], asks=[(0.14, 100)])})
     assert events(tmp_path, "hedge") and not events(tmp_path, "hedge_held")
+
+
+def test_big_drop_hold_result_is_tracked(tmp_path):
+    b = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path, hedge_after_s=180))
+    info = pm.MarketInfo("c1", "p256", "", "y", "n", 0.01, 5, 20, 3.5, 50, True, None)
+    b.infos = {"c1": info}
+    b.entry["y"] = 0.15
+    b.held_since["y"] = time.time() - 300
+    b.check_hedges({"y": 39.0}, {"c1": Book(bids=[(0.065, 100)], asks=[(0.075, 100)])})
+    assert b.state.data["holds"]["y"]["bid_at_hold"] == 0.065
+    b.fill_px["y"] = (time.time(), "SELL", 0.11)             # the resting sell filled later
+    b.check_hedges({"y": 0.0}, {"c1": Book(bids=[(0.10, 100)], asks=[(0.12, 100)])})
+    assert b.state.data["holds"] == {}
+    r = events(tmp_path, "hold_result")[0]
+    assert r["exit_price"] == 0.11 and r["saved_vs_market_sell"] == 1.755
+    assert cp.holds_summary(str(tmp_path / "holds.csv")) == (1, 1.755)

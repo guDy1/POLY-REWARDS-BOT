@@ -1205,6 +1205,23 @@ def session_start(profile, sessions):
     return None
 
 
+def holds_summary(path):
+    """Big-drop holds closed so far (holds.csv): (how many, $ saved vs the market sell at hold time)."""
+    n, saved = 0, 0.0
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            import csv
+            for r in csv.DictReader(f):
+                try:
+                    saved += float(r.get("saved_vs_market_sell") or "")
+                    n += 1
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    return n, saved
+
+
 def position_key(fill):
     """"slug|YES": how the panel and the bot name one held position (Fills tab actions)."""
     return f"{fill.get('market', '')}|{str(fill.get('token', '')).upper()}"
@@ -1347,6 +1364,11 @@ def describe(rec):
         details = (f"{rec.get('token')} {rec.get('size')} bought at {rec.get('entry')}, bid {rec.get('bid')} "
                    f"({(rec.get('drop') or 0):.0%} under): not selling at market; resting sell stays, "
                    f"market sell at {rec.get('until', '?')} if still held, no buys there meanwhile")
+    elif ev == "hold_result":
+        sv = rec.get("saved_vs_market_sell")
+        details = (f"{rec.get('token')} {rec.get('size')}: closed at {rec.get('exit_price')} ({rec.get('exit_from')}) "
+                   f"vs {rec.get('bid_at_hold')} the market sell would have paid: "
+                   f"{money(sv, True) if sv is not None else '?'} after {rec.get('held_min')} min")
     elif ev == "no_hedge":
         held = rec.get("positions") or []
         details = ("holding by hand, no automatic sells: " + "; ".join(
@@ -1379,7 +1401,7 @@ def describe(rec):
              "buy_filled_wait": "Buy filled, waiting", "fill_seen": "Fill (live feed)", "feed": "Live feed",
              "feed_check_error": "Live feed error", "manual_close": "Closed by hand: market sell",
              "deposit": "Deposit", "withdrawal": "Withdrawal", "no_hedge": "Don't hedge",
-             "hedge_held": "Big drop: holding"}
+             "hedge_held": "Big drop: holding", "hold_result": "Big-drop hold: result"}
     return (fmt_time(rec["_epoch"]), names.get(ev, ev), pretty_market(rec["market"])
             if rec.get("market") else "", details)
 
@@ -1596,6 +1618,8 @@ class Panel:
         self.hold_btn.pack(side="left", padx=(6, 0))
         ttk.Label(fbar, text="Kill switch and stop-loss still apply to held positions.",
                   foreground=self.GREY).pack(side="left", padx=(10, 0))
+        self.holds_lbl = ttk.Label(fbar, text="", foreground="#2563eb")
+        self.holds_lbl.pack(side="right")
         cols = [("time", "Bought", 130), ("market", "Market", 380), ("token", "Token", 60),
                 ("price", "Buy price", 70), ("size", "Shares held", 85),
                 ("value", "Cost", 90), ("auto", "Auto-sell", 110), ("now", "Now", 260)]
@@ -2491,6 +2515,12 @@ class Panel:
         rows = open_buy_fills(self.feed.fills, h["open"] if h else None)
         tree = self.fill_tree
         hold = self.no_hedge_keys()
+        st = read_json(os.path.join(self.p.state_dir, "state.json"))
+        drops = {f"{h.get('market')}|{h.get('token')}": h for h in ((st.get("holds") or {}).values()
+                                                                    if isinstance(st, dict) else [])}
+        n, saved = holds_summary(os.path.join(self.p.state_dir, "holds.csv"))
+        self.holds_lbl.config(text=f"Big-drop holds: {n} closed, {money(saved, True)} vs selling at market"
+                              if n else ("Big-drop holds: none closed yet" if drops else ""))
         selected = {position_key(self.fill_recs[i]) for i in tree.selection() if i in self.fill_recs}
         tree.delete(*tree.get_children())
         self.fill_recs = {}
@@ -2504,10 +2534,12 @@ class Panel:
             iid = f"f{i}|{f.get('market', '')}"
             self.fill_recs[iid] = f
             kept = position_key(f) in hold
-            tree.insert("", "end", iid=iid, tags=("held",) if kept else ("BUY",), values=(
+            big = drops.get(position_key(f))
+            auto = "off: held by hand" if kept else \
+                f"big-drop hold (market paid {big['bid_at_hold']:g})" if big else "hedge on"
+            tree.insert("", "end", iid=iid, tags=("held",) if kept or big else ("BUY",), values=(
                 fmt_time(f["_epoch"]), pretty_market(f.get("market")), f.get("token", ""),
-                f"{p:g}" if p else "", f"{held:g}", money(cost),
-                "off: held by hand" if kept else "hedge on", now_txt))
+                f"{p:g}" if p else "", f"{held:g}", money(cost), auto, now_txt))
             if position_key(f) in selected:
                 tree.selection_add(iid)
         self.place_empty(tree, self.fill_empty)
