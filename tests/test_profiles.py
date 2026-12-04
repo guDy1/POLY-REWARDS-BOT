@@ -389,3 +389,11 @@ def test_payout_during_a_session_is_not_trading_profit():
     s = [{"start": 100.0, "end": 200.0, "pnl": 3.84, "rewards": 0.07, "start_equity": 12.83, "secs": 600}]
     cp.exclude_payouts(s, [(150.0, 3.84), (500.0, 1.0)])
     assert s[0]["pnl"] == pytest.approx(0.0) and s[0]["total"] == pytest.approx(0.07)
+
+
+def test_exit_depth_rule_is_off_by_default():
+    env = cp.rules_env(cp.rule_defaults())
+    assert env["EXIT_DEPTH_MULT"] == "0"
+    rules = cp.rule_defaults()
+    rules["EXIT_DEPTH_MULT"] = {"on": True, "value": 10}
+    assert cp.rules_env(rules)["EXIT_DEPTH_MULT"] == "10"

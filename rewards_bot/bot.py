@@ -20,9 +20,14 @@ from pathlib import Path
 
 from . import config as config_mod
 from . import polymarket as pm
+from . import history
 from . import scanner
 from .strategy import (Book, JumpGuard, QuoteSettings, RewardParams, desired_quotes, diff_orders, sides_info,
+                       fit_exit_depth,
                        estimate_share, exit_depth, our_q)
+
+
+REWARDS_EVERY_S = 60       # read rewards earned this often (2 calls; far under the rate limits)
 
 
 def now_iso() -> str:
@@ -97,6 +102,8 @@ class Bot:
         self.last_pos: dict[str, float] = {}
         self.feed = None                              # stream.Feed while running with STREAM on
         self.last_rewards = 0.0
+        self.reward_seen: dict[str, str] = {}         # day -> last rewards answer logged (log changes only)
+        self.payouts: dict[str, float] = {}           # payout tx -> USDC, sent to the wallet this session
         self.running = True
         # Control files used by control_panel.py (they live in the state dir).
         self.pause_file = cfg.state_dir / "bot.pause"
@@ -965,7 +972,8 @@ class Bot:
         if self.client is not None:
             self.note_live_fills(pos, mids)
 
-        # Stop-loss on marked equity (rewards are tracked separately and not counted here).
+        # Stop-loss on marked equity. Reward payouts land in the wallet as cash; they are taken
+        # out here so they don't give the stop-loss extra room (Dec 4: $6.34 room of a $2.50 limit).
         eq = self.equity(cash, pos, mids)
         if not self.cfg.dry_run:
             if "start_equity" not in self.state.data:
@@ -975,6 +983,7 @@ class Bot:
             drawdown = eq - self.state.data["start_equity"]
             self.log.row("equity.csv", {"ts": now_iso(), "cash": round(cash, 4), "equity": round(eq, 4),
                                         "pnl": round(drawdown, 4)})
+            drawdown -= sum(self.payouts.values())
             if drawdown <= -self.cfg.max_loss:
                 self.cancel_all()
                 self.state.data.update(stopped=True, stopped_at=now_iso(), stop_equity=eq)
@@ -1040,6 +1049,10 @@ class Bot:
             self.settings.max_market_usd = max(0.0, min(cap - held_cost, available))
             wanted = desired_quotes(book, params, info.tick, yes_pos, no_pos, self.settings, info.min_order,
                                     yes_entry=self.entry.get(info.yes_token), no_entry=self.entry.get(info.no_token))
+            depth_note = ""
+            if self.cfg.exit_depth_mult > 0:
+                floor = max(math.ceil(info.min_size * self.settings.size_mult), math.ceil(info.min_order))
+                wanted, depth_note = fit_exit_depth(wanted, book, self.cfg.exit_depth_mult, floor)
             if cid in self.exiting or self.pos_stop_until.get(cid, 0) > time.time():
                 wanted = [q for q in wanted if q.side == "SELL"]     # sell-only (also after a position stop)
             available -= sum(q.price * q.size for q in wanted if q.side == "BUY")
@@ -1087,7 +1100,7 @@ class Bot:
                            est_share=round(share, 3), est_reward_day=round(share * info.daily_rate, 2),
                            min_size=info.min_size,
                            pool_day=round(info.daily_rate, 2),
-                           sides=side_txt, sides_why=side_why,
+                           sides=side_txt, sides_why=depth_note or side_why,
                            book_depth=round(scanner.book_depth(book), 2),
                            **({"exit_depth": round(depth, 2)} if depth is not None else {}),
                            **({"exit_depth_1c": round(depth1, 2)} if depth1 is not None else {}),
@@ -1098,17 +1111,51 @@ class Bot:
                            **({"on_book": on_book} if on_book is not None else {}),
                            mode=self.mode)
 
-        if self.client is not None and time.time() - self.last_rewards > 3600:
+        if self.client is not None and time.time() - self.last_rewards > REWARDS_EVERY_S:
             self.log_rewards()
 
     def log_rewards(self):
-        for day in (dt.date.today() - dt.timedelta(days=1), dt.date.today()):
+        """Today's and yesterday's rewards so far (Polymarket's days are UTC), every minute; an
+        event is logged only when the answer changed. Also notes reward payouts to the wallet."""
+        self.last_rewards = time.time()
+        today = dt.datetime.now(dt.timezone.utc).date()
+        for day in (today - dt.timedelta(days=1), today):
             try:
                 r = self.client.get_total_earnings_for_user_for_day(day.isoformat())
-                self.log.event("rewards", date=day.isoformat(), data=r)
             except Exception as e:
-                self.log.event("rewards_error", error=str(e))
-        self.last_rewards = time.time()
+                self.log.event("rewards_error", error=str(e)[:200])
+                continue
+            key = json.dumps(r, sort_keys=True, default=str)
+            if self.reward_seen.get(day.isoformat()) != key:
+                self.reward_seen[day.isoformat()] = key
+                self.log.event("rewards", date=day.isoformat(), data=r)
+        self.check_payouts()
+
+    def check_payouts(self):
+        """Reward payouts sent to the wallet since this session's baseline (kept out of the stop-loss)."""
+        if not self.cfg.funder:
+            return
+        try:
+            start = dt.datetime.fromisoformat(str(self.state.data.get("started", "")).replace("Z", "+00:00"))
+        except ValueError:
+            return
+        try:
+            rows = history.fetch_reward_payouts(self.cfg.funder)
+        except Exception as e:
+            self.log.event("payouts_error", error=str(e)[:200])
+            return
+        for r in rows:
+            tx = str(r.get("transaction_hash") or r.get("timestamp"))
+            try:
+                usdc = float(r.get("usdc_size") or r.get("usdcSize") or 0)
+                ts = float(r.get("timestamp") or 0)
+            except (TypeError, ValueError):
+                continue
+            if ts >= start.timestamp() and usdc > 0 and tx not in self.payouts:
+                self.payouts[tx] = usdc
+                self.log.event("payout", usdc=round(usdc, 4), at=dt.datetime.fromtimestamp(
+                    ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    note="reward payout to the wallet: not counted toward the stop-loss")
 
     @property
     def mode(self) -> str:

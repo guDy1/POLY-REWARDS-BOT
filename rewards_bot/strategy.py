@@ -140,6 +140,27 @@ def quote_prices(book: Book, params: RewardParams, tick: float, settings: QuoteS
     return bid, ask
 
 
+def fit_exit_depth(wanted: list, book: Book, mult: float, min_size: float) -> tuple[list, str]:
+    """Exit-depth floor: a buy is allowed only while the bids within 2c on its token are worth at
+    least `mult` times the order, so a fill can be sold without a big price hit. Too big an order
+    is cut down to fit; below the reward minimum it is dropped. (quotes, note); mult 0 = off."""
+    if not mult or mult <= 0:
+        return wanted, ""
+    out, notes = [], []
+    for q in wanted:
+        if q.side == "BUY" and q.price > 0:
+            depth = exit_depth(book, q.token)
+            if q.price * q.size > depth / mult + EPS:
+                n = math.floor(depth / mult / q.price + EPS)
+                if n < min_size:
+                    notes.append(f"exit depth ${depth:,.0f} < {mult:g}x a {q.token} order")
+                    continue
+                notes.append(f"{q.token} cut to {n} shares (exit depth ${depth:,.0f})")
+                q = Quote(q.token, q.side, q.price, n)
+        out.append(q)
+    return out, "; ".join(notes)
+
+
 def sides_info(book: Book, params: RewardParams, tick: float, yes_pos: float, no_pos: float,
                settings: QuoteSettings, min_order: float, wanted: list) -> tuple[str, str]:
     """Which sides a market is quoted on and why only one, for the panel: ("YES + NO", ""),

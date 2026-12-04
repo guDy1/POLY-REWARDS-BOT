@@ -116,6 +116,7 @@ class Config:
     scan_max_share: float = 0.50    # rank markets as if our share were at most this
     max_buy_price: float = 0.90     # never buy a token priced above this (those fills lost the most)
     min_buy_price: float = 0.0      # never buy a token priced below this (0 = off)
+    exit_depth_mult: float = 0.0    # buy only if bids within 2c on the token are >= this x the order (0 = off)
     region_check_min: float = 30.0  # live: re-check Polymarket's location rules this often
     exit_edge: float = 0.01         # sell held shares at no less than their average buy price + this
 
@@ -177,6 +178,7 @@ def load(markets_path: str = "markets.json") -> Config:
         scan_max_share=_f("SCAN_MAX_SHARE", 0.50),
         max_buy_price=_f("MAX_BUY_PRICE", 0.90),
         min_buy_price=_f("MIN_BUY_PRICE", 0.0),
+        exit_depth_mult=_f("EXIT_DEPTH_MULT", 0.0),
         exit_edge=_f("EXIT_EDGE", 0.01),
         region_check_min=_f("REGION_CHECK_MIN", 30.0),
         state_dir=Path(os.getenv("STATE_DIR", "state")),

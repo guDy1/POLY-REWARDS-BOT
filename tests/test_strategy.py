@@ -193,3 +193,30 @@ def test_sides_info_says_why_only_one_side_is_quoted():
     assert sides_info(book, p, 0.01, 0, 0, s, 1.0,
                       [Quote("YES", "BUY", 0.11, 20), Quote("NO", "BUY", 0.88, 20)]) == ("YES + NO", "")
     assert sides_info(book, p, 0.01, 0, 20, s, 1.0, [Quote("NO", "SELL", 0.89, 20)]) == ("sell held NO", "")
+
+
+def test_exit_depth_floor_cuts_or_drops_buys():
+    from rewards_bot.strategy import Book, Quote, fit_exit_depth
+    # Curve25519 on Dec 4: ~$24 of YES bids within 2c against a $4.68 order
+    book = Book(bids=[(0.09, 200), (0.08, 75)], asks=[(0.11, 500)])
+    want = [Quote("YES", "BUY", 0.09, 52)]
+    assert fit_exit_depth(want, book, 0, 20) == (want, "")                 # off
+    q, note = fit_exit_depth(want, book, 10, 20)                            # $2.40 fits 26 shares
+    assert q[0].size == 26 and note == "YES cut to 26 shares (exit depth $24)"
+    q, note = fit_exit_depth(want, book, 15, 20)                            # $1.60: under 20 shares
+    assert q == [] and note.startswith("exit depth $24 < 15x")
+    q, note = fit_exit_depth(want, book, 2, 20)                             # $24 / 2 = $12 >= $4.68
+    assert q == want and note == ""
+    q, note = fit_exit_depth([Quote("YES", "BUY", 0.09, 200)], book, 2, 20)
+    assert q[0].size == 133 and "cut to 133" in note                       # $12 / 0.09
+    sell = [Quote("NO", "SELL", 0.9, 20)]
+    assert fit_exit_depth(sell, book, 10, 20)[0] == sell                    # sells are never cut
+
+
+def test_scanner_skips_a_thin_exit():
+    from types import SimpleNamespace
+    from rewards_bot import scanner
+    cfg = SimpleNamespace(min_book_depth=0, min_volume_24h=0, max_volume_24h=0, min_day_roi=0)
+    r = {"exit_ok": False, "exit_note": "exit depth $24 < 10x a YES order", "depth": 600}
+    assert scanner.thin(r, cfg) == "thin exit (exit depth $24 < 10x a YES order)"
+    assert scanner.thin({"exit_ok": True, "depth": 600}, cfg) is None
