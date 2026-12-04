@@ -163,3 +163,35 @@ def test_big_drop_hold_result_is_tracked(tmp_path):
     r = events(tmp_path, "hold_result")[0]
     assert r["exit_price"] == 0.11 and r["saved_vs_market_sell"] == 1.755
     assert cp.holds_summary(str(tmp_path / "holds.csv")) == (1, 1.755)
+
+
+def test_deposit_made_before_a_restart_is_found(tmp_path, monkeypatch):
+    """v1.44: Dec 4, $11 deposited at 03:47 UTC while v1.41 ran (no deposit check); the bot was
+    restarted on v1.43 and the Results tab still counted it as profit."""
+    (tmp_path / "equity.csv").write_text("ts,cash,equity,pnl\n2026-12-03T23:46:49Z,12.8265,12.8265,0.0\n")
+    cfg = config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path, funder="0xabc")
+    b = bot_mod.Bot(cfg)
+    b.state.data.update(start_equity=12.826494, started="2026-12-03T23:46:49Z")
+    t_start = 1796341609.0                               # 23:46:49Z
+    act = [{"type": "REWARD", "usdc_size": 3.8449, "timestamp": t_start + 800},
+           {"type": "TRADE", "side": "BUY", "usdc_size": 5.0862, "timestamp": t_start + 11000}]
+    monkeypatch.setattr(history, "fetch_activity", lambda addr, pages=1: act)
+    now = t_start + 17000
+    b.seed_balance(22.5852, now)
+    b.check_balance(22.5852, now + 300)                  # the window from the first row to the restart
+    assert b.state.data["deposits"] == round(22.5852 - 12.8265 - 3.8449 + 5.0862, 2)
+    assert round(b.state.data["start_equity"], 2) == round(12.826494 + b.state.data["deposits"], 2)
+    assert b.state.data["deposits_checked"] == [now, 22.5852]
+
+
+def test_activity_error_keeps_the_window_for_later(tmp_path, monkeypatch):
+    b = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path, funder="0x"))
+    b.state.data["start_equity"] = 12.0
+    def boom(addr, pages=1):
+        raise RuntimeError("down")
+    monkeypatch.setattr(history, "fetch_activity", boom)
+    for t, c in ((0, 12.0), (300, 23.0), (600, 23.0)):
+        b.check_balance(c, t)
+    monkeypatch.setattr(history, "fetch_activity", lambda addr, pages=1: [])
+    b.check_balance(23.0, 900)
+    assert b.state.data["deposits"] == 11.0
