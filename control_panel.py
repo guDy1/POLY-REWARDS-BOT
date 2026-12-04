@@ -158,7 +158,7 @@ def env_float(name, default):
         return default
 
 
-# ---- Rules tab: every rule the bot uses, with on/off and values (saved in <bot folder>\rules.json)
+# ---- Rules window: every rule the bot uses, with on/off and values (saved in <bot folder>\rules.json)
 # (env name, group, label, kind, default value, on by default, value when off, help)
 # kinds: flag (on/off only), terms (list of regexes), pct (typed 25 -> 0.25), cents (3 -> 0.03),
 # usd / num / price (as typed). "off" None: the rule can't be switched off, only changed.
@@ -224,7 +224,7 @@ def rules_path(folder):
 
 
 def load_rules(folder):
-    """The Rules tab's choices (defaults for anything not saved)."""
+    """The Rules window's choices (defaults for anything not saved)."""
     out = rule_defaults()
     saved = read_json(rules_path(folder))
     for env, rec in saved.items():
@@ -305,7 +305,7 @@ class BotProfile:
             for k, v in src.items():
                 if k.startswith(prefix) and v not in (None, ""):
                     out[k[len(prefix):]] = v
-        if self.sizable:                     # the Rules tab (live bot)
+        if self.sizable:                     # the Rules window (live bot)
             out.update(rules_env(load_rules(self.dir)))
         out.update(self.chosen)
         out["STATE_DIR"] = self.state_dir
@@ -1310,7 +1310,7 @@ def describe(rec):
         details = (f"{rec.get('token')} {rec.get('size')} bought at {rec.get('entry')} not sold at "
                    f"entry + 1c within {rec.get('held_min')} min: selling at the bid {rec.get('bid')} "
                    f"({money(rec.get('result'), True) if rec.get('result') is not None else '?'}), "
-                   f"then no new buys there for the hedge cooldown (Rules tab)")
+                   f"then no new buys there for the hedge cooldown (Rules)")
     elif ev in ("kill_sell", "position_stop_sell", "hedge_sell"):
         if rec.get("ok"):
             avg = rec.get("avg_price")
@@ -1495,13 +1495,12 @@ class Panel:
         for i, (key, title) in enumerate([("equity", "Equity (cash + positions)"),
                                           ("trading", "Trading P&L"),
                                           ("rewards", "Rewards earned"),
-                                          ("received", "Rewards received"),
                                           ("total", "Total P&L"),
                                           ("open", "Open positions"),
                                           ("stop", "Stop-loss room left")]):
             box = tk.Frame(cards, highlightthickness=1, highlightbackground="#dadce0",
                            padx=12, pady=5)
-            row, col = divmod(i, 4)                 # two rows of four
+            row, col = divmod(i, 3)                 # two rows of three
             box.grid(row=row, column=col, sticky="nsew", padx=(0 if col == 0 else 8, 0),
                      pady=(0 if row == 0 else 6, 0))
             cards.columnconfigure(col, weight=1, uniform="cards")
@@ -1528,9 +1527,10 @@ class Panel:
                 ("sides", "Sides", 190),
                 ("cost", "Order cost", 80), ("min", "Min shares", 75), ("share", "Est. share", 72),
                 ("day", "Est$/day", 70), ("roi", "1d ROI%", 62), ("pool", "Pool $/day", 78),
-                ("depth", "Depth ±5c", 75), ("exit2", "Exit ±2c", 70), ("exit1", "Exit ±1c", 70)]
+                ("vol", "Vol 24h", 75), ("depth", "Depth ±5c", 75), ("exit2", "Exit ±2c", 70),
+                ("exit1", "Exit ±1c", 70)]
         self.mk_tree = self.make_tree("markets", mk, cols, right=("mid", "yes", "no", "cost", "min", "share", "day",
-                                                                  "roi", "pool", "depth", "exit2", "exit1"),
+                                                                  "roi", "pool", "vol", "depth", "exit2", "exit1"),
                                       stretch=("orders", "market"))
         self.mk_tree.tag_configure("quoting", foreground=self.GREEN)
         self.mk_tree.tag_configure("skipped", foreground=self.GREY)
@@ -1608,15 +1608,35 @@ class Panel:
         self.ev_tree.tag_configure("good", foreground=self.GREEN)
         self.ev_tree.tag_configure("quiet", foreground="#9aa0a6")
 
-        # rules
-        if profile.sizable:
-            ruf = ttk.Frame(nb, padding=(0, 6, 0, 0))
-            nb.add(ruf, text="  Rules  ")
-            self.build_rules(ruf)
+        # Rules open in their own window from the Rules button next to Update… (v1.41)
+        self.rules_win = None
 
         self.load_events()
         self.refresh_external(force=True)
         self.tick()
+
+    def open_rules(self):
+        """The Rules window (one at a time): every rule the bot uses, editable."""
+        if not self.p.sizable:
+            return
+        if self.rules_win is not None and self.rules_win.winfo_exists():
+            self.rules_win.deiconify()
+            self.rules_win.lift()
+            self.rules_win.focus_force()
+            return
+        win = tk.Toplevel(self.app.root)
+        win.title(f"Rules - {self.p.title} bot")
+        win.geometry("1180x760")
+        frame = ttk.Frame(win, padding=(16, 12, 16, 12))
+        frame.pack(fill="both", expand=True)
+        self.build_rules(frame)
+
+        def close():
+            self.rules_fixed = None
+            self.rules_win = None
+            win.destroy()
+        win.protocol("WM_DELETE_WINDOW", close)
+        self.rules_win = win
 
     def build_rules(self, frame):
         """Every rule the bot uses, with on/off and values. Saved in rules.json next to the bot's
@@ -2062,21 +2082,12 @@ class Panel:
         est = sum(REWARD_FACTOR * (m["quote"] or {}).get("est_reward_day", 0)
                   for m in self.feed.markets.values()
                   if (m["status"] or ("",))[0] == "quoting" and m["quote"])
+        hours = self.clock.secs / 3600
+        per_h = f"{money(paid / hours)}/h earned" if paid is not None and hours >= 0.1 else "-/h earned"
         show("rewards", paid if paid is not None else ("-" if self.hist is not None else "…"),
-             f"this session, sent after midnight UTC · "
-             f"est. {money(est)}/day now", signed=False, color=self.GREEN if paid else self.GREY)
-        got = self.hist.get("received") if self.hist is not None else None
-        if got is None:
-            show("received", "-" if self.hist is not None else "…",
-                 "wallet record not available" if self.hist is not None else "loading…",
-                 signed=False, color=self.GREY)
-        else:
-            mine = sum(u for ts, u in got if start is not None and ts >= start)
-            last = (f" · last {money(got[-1][1])} on {fmt_time(got[-1][0], '%d %b %H:%M')}"
-                    if got else "")
-            show("received", sum(u for _, u in got),
-                 f"sent to the wallet, all time · this session {money(mine)}{last}",
-                 signed=False, color=self.GREEN if got else self.GREY)
+             f"this session · {per_h} · est. {money(est)}/day now", signed=False,
+             color=self.GREEN if paid else self.GREY)
+        got = self.hist.get("received") if self.hist is not None else None   # payouts (stop-loss)
         total = trading + (paid or 0) if isinstance(trading, (int, float)) else None
         if total is not None:
             show("total", total, "trading + rewards, this session (all sessions: Results)")
@@ -2105,13 +2116,11 @@ class Panel:
             room = max(0.0, max_loss + pnl - payouts)
             pct = 100 * room / max_loss if max_loss else 0
             color = self.GREEN if pct > 50 else "#d97706" if pct > 20 else self.RED
-            show("stop", f"${room:,.2f}", f"of ${max_loss:g}, stops at "
-                 f"{money((equity - pnl) + payouts - max_loss) if equity is not None else '?'}"
-                 + (f" (rewards received {money(payouts)} not counted)" if payouts else ""),
+            show("stop", f"${room:,.2f}", "",
                  signed=False, color=color)
             self.stop_bar["value"] = pct
         else:
-            show("stop", "-", f"limit ${max_loss:g}", signed=False, color=self.GREY)
+            show("stop", "-", "", signed=False, color=self.GREY)
             self.stop_bar["value"] = 100
 
     def open_positions(self):
@@ -2221,6 +2230,7 @@ class Panel:
         self.scan_mtime = mt
         data = read_json(path)
         self.scan_pools = {r.get("slug"): r.get("pool_day") for r in (data.get("candidates") or [])}
+        self.scan_vols = {r.get("slug"): r.get("volume_24h") for r in (data.get("candidates") or [])}
         tree = self.scan_tree
         tree.delete(*tree.get_children())
         if not data:
@@ -2259,6 +2269,7 @@ class Panel:
         tree = self.mk_tree
         # pool $/day from the last scan, for quotes logged before the bot wrote it itself
         pools = getattr(self, "scan_pools", {})
+        vols = getattr(self, "scan_vols", {})          # 24 h volume, from the last scan
         now = time.time()
         want = []
         for slug, m in self.feed.markets.items():
@@ -2298,6 +2309,7 @@ class Panel:
                    day_roi_text(q.get("est_reward_day"), orders_cost(quotes))
                    if (quotes and kind == "quoting") else "-",
                    pool_text(q.get("pool_day", pools.get(slug))),
+                   f"${vols[slug]:,.0f}" if isinstance(vols.get(slug), (int, float)) else "-",
                    f"${q['book_depth']:,.0f}" if isinstance(q.get("book_depth"), (int, float)) else "-",
                    f"${q['exit_depth']:,.0f}" if isinstance(q.get("exit_depth"), (int, float)) else "-",
                    f"${q['exit_depth_1c']:,.0f}" if isinstance(q.get("exit_depth_1c"), (int, float))
@@ -3053,6 +3065,8 @@ class App:
                   foreground=Panel.GREY).pack(side="left")
         self.update_btn = ttk.Button(bar, text="Update…", command=self.run_update)
         self.update_btn.pack(side="right")
+        self.rules_btn = ttk.Button(bar, text="Rules", command=self.open_rules)
+        self.rules_btn.pack(side="right", padx=(0, 8))
         # These act on the open bot tab.
         self.log_btn = ttk.Button(bar, text="Open log",
                                   command=lambda: self.on_panel(lambda p: p.open_file(p.p.log)))
@@ -3085,6 +3099,11 @@ class App:
         self.tabs.add(frame, text="  Results  ")
         self.results = ResultsTab(self, frame)
         self.tabs.bind("<<NotebookTabChanged>>", self.on_tab_changed)
+
+    def open_rules(self):
+        p = self.current_panel() or (self.panels[0] if self.panels else None)
+        if p is not None:
+            p.open_rules()
 
     def current_panel(self):
         try:
