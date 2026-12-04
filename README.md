@@ -92,8 +92,15 @@ Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's 
   one (Polymarket has paid about half of the estimate so far). The
   Fills tab drops a buy once the wallet no longer holds it, and when the bot is stopped the Open positions card shows
   what the wallet holds now.
-- Columns can be dragged to any width (a scrollbar appears when they don't fit); the widths are remembered in
-  `live\column_widths.json`.
+- Columns can be dragged to any width (a scrollbar appears when they don't fit), and to a new place: drag a column's
+  heading onto another. Widths and order are remembered in `live\column_widths.json`.
+- **Markets** ends with a totals row: the money in orders (and its share of the bankroll), the est. $/day, and the 1d
+  ROI of the whole (est. $/day ÷ order cost). An **Age** column shows how old each market is (Scanner too, next to
+  **Swing 1h**, the price range of the last hour).
+- **Fills** has two buttons for the selected position: **Close position** (the running bot sells it at market now,
+  then makes no new buys there for the hedge cooldown) and **Don't hedge** (keep holding: no hedge, position stop or
+  resting exit sell for it; **Resume hedging** undoes it; the kill switch and the stop-loss still apply). Kept
+  positions show "off: held by hand" under Auto-sell.
 - A **Rules** button (next to Update…) opens a window that lists every rule the bot uses, with an on/off box and its value where that makes sense, saved in
   `live\rules.json` and given to the bot when you press Start (a running bot keeps its rules until Stop + Start):
   - Picking markets: skip sports / esports matches and short events, and weather / sports lines / short-term crypto /
@@ -196,13 +203,21 @@ $1.15).
 
 Live trading is only offered in the panel's **Live** tab, and its files are in `live\`. That tab always trades real
 money, and Start begins right away without a confirmation box. Pick how much the bot
-may use in its **Bankroll** box: **Whole balance** (the bot reads your Polymarket cash when it starts) or any amount you
+may use in its **Bankroll** box: **Whole balance** (the bot reads your Polymarket cash + positions when it starts and
+again every 5 minutes while it runs, so a deposit is used without a restart) or any amount you
 type, e.g. `30`. In the **Stop-loss** box type a share of the bankroll (`10%`, the default) or a dollar amount (`3`).
 The rest scales with the bankroll: about 4% (at least $1) is kept back and the rest is split over 4 markets. For $25
 that is $1 reserve, 4 x $6 and, at 10%, a stop at -$2.50. At about $6 a market the
 bot can only afford one side of the book (a 20-share bid on the cheaper token), which earns about a third of a two-sided
 quote's reward, so the scanner only picks markets where that side fits. Only one tab can trade live, because two live
 bots on one wallet would cancel each other's orders.
+
+Deposits and withdrawals while the bot runs don't count as profit or loss: every 5 minutes the bot compares the change
+in cash with what the wallet's own Polymarket activity moved (trades, rewards, redemptions); anything over $1 beyond
+that is money added or taken out, and it moves the P&L baseline (Event log: "Deposit"; the Equity card shows the
+total). It is judged one 5-minute window late, so Polymarket's record has every trade of it; stop the bot before a
+withdrawal so the stop-loss doesn't see it as a loss in between. With a % stop-loss the limit is a share of the start
+plus deposits.
 
 Polymarket only accepts orders from permitted locations. Live mode asks Polymarket's own location check
 (`https://polymarket.com/api/geoblock`) before signing in and every `REGION_CHECK_MIN` minutes (30). If the answer is
@@ -293,11 +308,16 @@ Other commands: `python -m rewards_bot.bot scan` ranks live rewarded markets by 
 With `AUTO_MARKETS=true` (the default) the bot chooses its own markets instead of `markets.json`. When it starts and every
 `SCAN_EVERY_MIN` minutes (20) it pulls the ~1,000 highest-paying rewarded markets, drops the ones that don't fit (pool below
 `MIN_DAILY_RATE`, a minimum-size quote costs more than `MAX_MARKET_USD`, ends within `SCAN_MIN_DAYS_TO_END` days, price near 0
-or 1, moved more than `SCAN_MAX_DAY_MOVE` in a day, weather / sports / short-term crypto / one-day event markets, and short-lived events: esports and sports matches,
+or 1, moved more than `SCAN_MAX_DAY_MOVE` in a day (Polymarket shows 0 for markets under a day old, so the swing pause
+below covers those), weather / sports / short-term crypto / one-day event markets, and short-lived events: esports and sports matches,
 tournament stages, "today" / "this week" markets), reads the
 order books of the top 250, skips books wider than `SCAN_MAX_SPREAD` (3c), estimates our share and $/day at the minimum size
 counting the share as at most `SCAN_MAX_SHARE` (50%), and picks the best until `MAX_MARKETS` (4) or
-`BANKROLL - RESERVE` is used up. Markets that fall out of the picks have their orders cancelled; if we hold shares there, the
+`BANKROLL - RESERVE` is used up. Before picking a market it reads the last hour of its price history and skips it if
+the price ranged more than `MAX_SWING_1H` (20c; Rules window); the bot also stops quoting a market it already has
+while its mid ranges more than that over the last hour (Markets: "Skipped: swing 46c in 1h"). Research (Dec 4, 7-day
+replay of 263 markets): fills after a 20c+ swing lost $1.93 each against about $0.75 otherwise; a 1 h window at 20c
+came out best of 270 settings (+$90/week); a minimum market age lost money. Markets that fall out of the picks have their orders cancelled; if we hold shares there, the
 bot keeps quoting only the sell side until they are gone. Results are in `state/scanner.json` and the panel's **Scanner** tab.
 Set `AUTO_MARKETS=false` to quote the markets in `markets.json` instead.
 

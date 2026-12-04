@@ -193,3 +193,19 @@ def recent_trades(condition_id: str, since: float, max_pages: int = 10) -> list[
             break
         cur = pg.get("next_cursor")
     return out
+
+
+def price_history(token_id: str, start: float, end: float | None = None) -> list[tuple[float, float]]:
+    """(time, price) points of a token's mid from `start` (CLOB prices-history, 1-minute fidelity)."""
+    end = end or time.time()
+    d = _get(f"{CLOB}/prices-history", {"market": token_id, "startTs": int(start), "endTs": int(end),
+                                         "fidelity": 1}, tries=2)
+    return [(float(p["t"]), float(p["p"])) for p in (d or {}).get("history") or []
+            if p.get("t") is not None and p.get("p") is not None]
+
+
+def swing(points, now: float | None = None, window_s: float = 3600) -> float:
+    """High minus low of the prices seen in the last `window_s` seconds (0 with fewer than 2)."""
+    now = now or time.time()
+    ps = [p for t, p in points if t >= now - window_s]
+    return round(max(ps) - min(ps), 4) if len(ps) >= 2 else 0.0

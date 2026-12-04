@@ -10,7 +10,8 @@ Every SCAN_EVERY_MIN minutes the bot calls `scan()`. It
   3. reads each remaining order book, skips books wider than SCAN_MAX_SPREAD (3c), and estimates our
      share of the pool and $/day for a quote at the minimum size (same formula the bot uses while
      quoting), counting the share as at most SCAN_MAX_SHARE (50%),
-  4. picks the best $/day markets until MAX_MARKETS or the bankroll (BANKROLL - RESERVE) is used up.
+  4. picks the best $/day markets until MAX_MARKETS or the bankroll (BANKROLL - RESERVE) is used up,
+     skipping any whose price ranged more than MAX_SWING_1H in the last hour (swing pause).
 
 The result is written to state/scanner.json for the control panel.
 """
@@ -186,6 +187,38 @@ def thin(r: dict, cfg) -> str | None:
     return None
 
 
+def age_hours(m: dict, now: float | None = None) -> float | None:
+    """Hours since the market was created (rewards feed `created_at`), or None if unknown."""
+    raw = (m.get("created_at") or m.get("createdAt") or "").strip()
+    if not raw:
+        return None
+    try:
+        d = dt.datetime.fromisoformat(raw.replace("Z", "+00:00").replace(" ", "T"))
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=dt.timezone.utc)
+    return round(((now or time.time()) - d.timestamp()) / 3600, 1)
+
+
+def swing_check(r: dict, cfg, yes_token: str | None) -> str | None:
+    """Swing pause (MAX_SWING_1H): why to skip a market whose price ranged more than that in the
+    last hour, or None. Research (Dec 4, 7-day replay of 263 markets): fills after a 20c+ swing
+    lost $1.93 each vs ~$0.75; pausing on a 1 h range over 20c came out best (+$90/week).
+    The rewards feed shows a new market's day move as 0, so the day-move filter can't see them."""
+    lim = getattr(cfg, "max_swing_1h", 0)
+    if not lim or not yes_token:
+        return None
+    try:
+        sw = pm.swing(pm.price_history(yes_token, time.time() - 3600))
+    except Exception:
+        return None                                   # no history: don't block on a blip
+    r["swing"] = sw
+    if sw > lim + 1e-9:
+        return f"swing {sw * 100:.0f}c in 1h (max {lim * 100:.0f}c)"
+    return None
+
+
 def evaluate(m: dict, cfg) -> dict | None:
     """Read the book and estimate our $/day for a minimum-size quote within MAX_MARKET_USD."""
     toks = {t["outcome"].upper(): t["token_id"] for t in m["tokens"]}
@@ -224,7 +257,8 @@ def evaluate(m: dict, cfg) -> dict | None:
             "exit_ok": exit_ok, "exit_note": depth_note,
             "cost": round(cost, 2), "share": round(share, 4), "est_day": round(est, 2),
             "min_cost": round(min_cost(m), 2), "depth": round(book_depth(book), 2),
-            "end": end.strftime("%Y-%m-%d") if end else "", "volume_24h": round(float(m.get("volume_24hr") or 0))}
+            "end": end.strftime("%Y-%m-%d") if end else "", "volume_24h": round(float(m.get("volume_24hr") or 0)),
+            "age_h": age_hours(m), "yes_token": toks["YES"]}
 
 
 def scan(cfg, log=None, max_books: int = 250, exclude=()) -> dict:
@@ -278,6 +312,10 @@ def scan(cfg, log=None, max_books: int = 250, exclude=()) -> dict:
             continue
         if r["cost"] > budget + 1e-9:
             r["skip"] = "over the remaining budget"
+            continue
+        why_swing = swing_check(r, cfg, r.get("yes_token"))
+        if why_swing:
+            r["skip"] = why_swing
             continue
         try:
             info = pm.market_info(r["condition_id"])

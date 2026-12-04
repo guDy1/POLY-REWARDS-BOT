@@ -1,0 +1,120 @@
+"""v1.42: swing pause, market age, deposits kept out of P&L, whole balance re-read while running,
+Fills tab actions (close position / don't hedge), Markets totals."""
+import json
+import time
+
+import control_panel as cp
+from rewards_bot import bot as bot_mod
+from rewards_bot import config as config_mod
+from rewards_bot import history
+from rewards_bot import polymarket as pm
+from rewards_bot import scanner
+from rewards_bot.strategy import Book
+
+
+def events(tmp_path, kind):
+    path = tmp_path / "events.jsonl"
+    return [json.loads(x) for x in path.read_text().splitlines() if f'"event": "{kind}"' in x] \
+        if path.exists() else []
+
+
+def test_swing_is_the_range_of_the_last_hour():
+    now = 10_000
+    pts = [(now - 5000, 0.10), (now - 3000, 0.44), (now - 1000, 0.90), (now - 10, 0.86)]
+    assert pm.swing(pts, now) == 0.46                     # the 0.10 point is over an hour old
+    assert pm.swing([(now, 0.5)], now) == 0.0
+
+
+def test_scanner_skips_a_market_that_swung_more_than_the_limit(monkeypatch):
+    cfg = config_mod.Config(max_swing_1h=0.20)
+    monkeypatch.setattr(pm, "price_history", lambda tok, start, end=None: [(time.time() - 60, 0.44),
+                                                                           (time.time(), 0.90)])
+    r = {}
+    assert scanner.swing_check(r, cfg, "tok") == "swing 46c in 1h (max 20c)"
+    assert r["swing"] == 0.46
+    monkeypatch.setattr(pm, "price_history", lambda tok, start, end=None: [(time.time() - 60, 0.50),
+                                                                           (time.time(), 0.60)])
+    assert scanner.swing_check({}, cfg, "tok") is None
+    assert scanner.swing_check({}, config_mod.Config(max_swing_1h=0), "tok") is None   # off
+
+
+def test_market_age_from_created_at():
+    now = 1796353389                                      # 2026-12-04 03:03 UTC
+    assert scanner.age_hours({"created_at": "2026-12-03T17:56:00Z"}, now) == 9.1
+    assert scanner.age_hours({}, now) is None
+    assert cp.age_text(9.1) == "9h" and cp.age_text(72) == "3d" and cp.age_text(None) == "-"
+
+
+def test_bot_pauses_a_swinging_market(tmp_path, monkeypatch):
+    b = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path))
+    info = pm.MarketInfo("c1", "congress", "", "y", "n", 0.01, 5, 20, 3.5, 50, True, None)
+    now = time.time()
+    monkeypatch.setattr(pm, "price_history", lambda tok, start, end=None: [(now - 1800, 0.44)])
+    assert b.swing_why("c1", info, 0.90, now) == "swing 46c in 1h (max 20c)"
+    b2 = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path))
+    monkeypatch.setattr(pm, "price_history", lambda tok, start, end=None: [(now - 1800, 0.80)])
+    assert b2.swing_why("c1", info, 0.86, now) is None
+
+
+def test_cash_flows_count_the_wallets_own_activity():
+    act = [{"type": "TRADE", "side": "BUY", "usdc_size": 5.85, "timestamp": 110},
+           {"type": "TRADE", "side": "SELL", "usdc_size": 1.95, "timestamp": 150},
+           {"type": "REWARD", "usdc_size": 3.84, "timestamp": 160},
+           {"type": "TRADE", "side": "SELL", "usdc_size": 9.0, "timestamp": 500}]     # outside
+    assert round(history.cash_flows(act, 100, 200), 2) == -0.06
+
+
+def test_deposit_moves_the_baseline_and_whole_balance_is_read_again(tmp_path, monkeypatch):
+    cfg = config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path, funder="0xabc",
+                            bankroll=12.0, bankroll_all=True, stop_loss="20%", max_markets=2)
+    b = bot_mod.Bot(cfg)
+    b.state.data["start_equity"] = 12.0
+    monkeypatch.setattr(history, "fetch_activity", lambda addr, pages=1: [
+        {"type": "TRADE", "side": "BUY", "usdc_size": 2.0, "timestamp": 1100}])
+    monkeypatch.setattr(b, "whole_balance", lambda: 26.0)
+    b.check_balance(12.0, 1000)
+    b.check_balance(24.0, 1300)                # +$14 deposited, $2 spent on a buy in that window
+    assert b.state.data.get("deposits") is None           # judged one window late
+    b.check_balance(24.0, 1600)
+    assert b.state.data["deposits"] == 14.0
+    assert b.state.data["start_equity"] == 26.0
+    assert events(tmp_path, "deposit")[0]["usdc"] == 14.0
+    assert cfg.bankroll == 26.0 and cfg.max_market_usd == round((26.0 - 1.04) / 2, 2)
+    assert cfg.max_loss == 5.2                             # 20% of start + deposits
+
+
+def test_small_cash_differences_are_not_deposits(tmp_path, monkeypatch):
+    b = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path, funder="0x"))
+    b.state.data["start_equity"] = 12.0
+    monkeypatch.setattr(history, "fetch_activity", lambda addr, pages=1: [])
+    for t, c in ((0, 12.0), (300, 12.4), (600, 12.4)):
+        b.check_balance(c, t)
+    assert "deposits" not in b.state.data
+
+
+def test_no_hedge_and_close_requests(tmp_path):
+    b = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path, hedge_after_s=60))
+    info = pm.MarketInfo("c1", "p256", "", "y", "n", 0.01, 5, 20, 3.5, 50, True, None)
+    b.infos = {"c1": info}
+    book = Book(bids=[(0.06, 100)], asks=[(0.07, 100)])
+    (tmp_path / "no_hedge.json").write_text(json.dumps({"p256|YES": 1}))
+    pos = {"y": 39.0}
+    b.held_since["y"] = time.time() - 600
+    b.position_actions(pos, {"c1": book})
+    assert b.no_hedge == {"p256|YES"}
+    b.check_hedges(pos, {"c1": book})
+    assert not events(tmp_path, "hedge")                  # kept: no hedge
+    (tmp_path / "close-p256_YES-1.req").write_text("p256|YES")
+    b.position_actions(pos, {"c1": book})
+    assert not list(tmp_path.glob("close-*.req"))
+    ev = events(tmp_path, "manual_close")
+    assert ev and ev[0]["market"] == "p256" and ev[0]["note"] == "not live: nothing to sell"
+    assert b.pos_stop_until["c1"] > time.time()           # no new buys there for the cooldown
+
+
+def test_markets_totals_and_position_key():
+    cost, est, roi = cp.markets_totals([(5.0, 2.0), (10.0, 1.0), (None, None)])
+    assert (cost, est, round(roi, 2)) == (15.0, 3.0, 0.2)
+    assert cp.markets_totals([]) == (0, 0, None)
+    assert cp.position_key({"market": "p256", "token": "yes"}) == "p256|YES"
+    assert cp.slug_of_iid("m:__total__") == ""
