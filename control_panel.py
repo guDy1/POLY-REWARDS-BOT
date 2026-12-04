@@ -819,7 +819,8 @@ def paid_total(data):
 
 
 SESSION_KEYS = ('"event": "start"', '"event": "fill"', '"event": "rewards"', '"event": "bankroll_set"',
-                '"event": "quote"', '"event": "hedge"', '"event": "kill_switch"')
+                '"event": "quote"', '"event": "hedge"', '"event": "kill_switch"',
+                '"event": "deposit"', '"event": "withdrawal"')
 
 
 def quote_value(q):
@@ -859,6 +860,7 @@ def session_summary(state_dir):
         pass
     mode, fills, buys, paid, first_set = "", 0, 0, {}, None
     hedges = kills = 0
+    transfers = []                   # (epoch, usdc): deposits (+) and withdrawals (-) the bot found
     quoted = set()
     minutes = {}                     # minute -> {market: $ tied up}, for the average deployed
     try:
@@ -884,6 +886,12 @@ def session_summary(state_dir):
                     hedges += 1
                 elif ev == "kill_switch":
                     kills += 1
+                elif ev in ("deposit", "withdrawal"):
+                    try:
+                        transfers.append((to_epoch(r.get("ts")) or 0, float(r.get("usdc") or 0),
+                                          to_epoch(r.get("since")), to_epoch(r.get("until"))))
+                    except (TypeError, ValueError):
+                        pass
                 elif ev == "quote":
                     mk = r.get("market", "")
                     if any(str(s).startswith("BUY") for s in r.get("quotes") or []):
@@ -923,10 +931,40 @@ def session_summary(state_dir):
             "markets": len(quoted), "quoted": quoted,
             "start_equity": start_eq, "end_equity": rows[-1][2], "pnl": pnl, "rewards": rewards,
             "start_cash": rows[0][1], "end_cash": rows[-1][1],
+            "transfers": transfers, "deposits": sum(x[1] for x in transfers),
             "rewards_kind": "earned" if paid else "-",
             "total": total, "fills": fills, "buys": buys, "paid_days": paid,
             "roi": total / start_eq if start_eq > 0 else None,
             "per_h": total / (secs / 3600) if secs >= 180 else None}
+
+
+def transfer_rows(sess):
+    """The money put in and taken out, oldest first, for the Results list: the first session's
+    start, each deposit/withdrawal the bot found, and any change of balance between one session's
+    end and the next one's start (money moved while the bot was reset, or prices moving while it
+    was stopped). Returns (rows, net put in)."""
+    rows, net = [], 0.0
+    for i, sm in enumerate(sess):
+        if i == 0:
+            net = sm["start_equity"]
+            rows.append({"t": sm["start"], "type": "start", "usdc": net, "net": net,
+                         "what": "equity at the first session's start"})
+        else:
+            gap = sm["start_equity"] - (sess[i - 1].get("end_equity") or 0.0)
+            if abs(gap) >= 1.0:
+                net += gap
+                rows.append({"t": sm["start"], "type": "between", "usdc": gap, "net": net,
+                             "what": "balance changed between sessions (a deposit/withdrawal, or "
+                                     "shares moving in price while stopped)"})
+        for t, u, *when in sorted(sm.get("transfers") or [], key=lambda x: x[0]):
+            net += u
+            since, until = (list(when) + [None, None])[:2]
+            span = (f"made between {fmt_time(since, '%d %b %H:%M')} and {fmt_time(until or t, '%d %b %H:%M')}; "
+                    if since else "")
+            rows.append({"t": t, "type": "deposit" if u > 0 else "withdrawal", "usdc": u, "net": net,
+                         "what": span + "found by the bot: cash changed by more than the wallet's trades "
+                                        "and rewards explain"})
+    return rows, net
 
 
 HISTORY_EVENTS = ("hedge_sell", "kill_sell", "position_stop_sell", "manual_close", "fill", "quote", "rewards")
@@ -3128,12 +3166,16 @@ class Panel:
 class ResultsTab:
     """Lifetime results: every session of the live bot, with totals. Read from the state folders and state_archive\\ on disk."""
     COLS = [("session", "Session started", 130), ("time", "Run time", 70),
-            ("start", "Start equity", 80), ("end", "End equity", 80), ("pnl", "Trading P&L", 80),
+            ("start", "Start equity", 80), ("end", "End equity", 80),
+            ("dep", "Deposits", 75), ("pnl", "Trading P&L", 80),
             ("earned", "Rewards earned", 95), ("received", "Rewards received", 105),
             ("total", "Total", 70), ("roi", "ROI", 65), ("perh", "$/hour", 65),
             ("dd", "Max drawdown", 90), ("deployed", "Avg deployed", 85),
             ("rpd", "Reward/$/day", 85), ("ppf", "P&L per fill", 80), ("fills", "Fills (buys)", 80),
             ("hk", "Hedges / kills", 90), ("markets", "Markets", 65)]
+
+    TCOLS = [("date", "Date", 150), ("type", "Type", 190), ("usdc", "Amount", 80),
+             ("net", "Net put in", 90), ("what", "Details", 520)]
 
     def __init__(self, app, frame):
         self.app, self.frame = app, frame
@@ -3171,6 +3213,23 @@ class ResultsTab:
         self.tree.tag_configure("total", font=(app.font, 10, "bold"), background="#eef3fb")
         self.tree.tag_configure("pos", foreground="#1e8e3e")
         self.tree.tag_configure("neg", foreground="#c5221f")
+        tf = ttk.Frame(frame, padding=(16, 0, 16, 8))
+        tf.pack(fill="x")
+        ttk.Label(tf, text="Deposits & withdrawals", font=(app.font, 12, "bold")).pack(anchor="w")
+        self.money_lbl = ttk.Label(tf, text="", foreground="#5f6368", justify="left", wraplength=1100)
+        self.money_lbl.pack(anchor="w", pady=(0, 4))
+        self.ttree = ttk.Treeview(tf, columns=[c[0] for c in self.TCOLS], show="headings", height=5)
+        for key, title, w in self.TCOLS:
+            self.ttree.heading(key, text=title)
+            self.ttree.column(key, width=w, anchor="e" if key in ("usdc", "net") else "w",
+                              stretch=key == "what")
+        tsb = ttk.Scrollbar(tf, orient="vertical", command=self.ttree.yview)
+        self.ttree.configure(yscrollcommand=tsb.set)
+        self.ttree.pack(side="left", fill="x", expand=True)
+        tsb.pack(side="right", fill="y")
+        self.ttree.tag_configure("pos", foreground="#1e8e3e")
+        self.ttree.tag_configure("neg", foreground="#c5221f")
+        self.ttree.tag_configure("gap", foreground="#5f6368")
         ttk.Label(frame, text="Total = trading P&L (positions at mid) + rewards earned. Earned: what Polymarket "
                               "counts for the session (a day's total split over the sessions that ran that day). "
                               "Received: what it actually sent to the wallet (after midnight UTC). "
@@ -3182,6 +3241,8 @@ class ResultsTab:
     def refresh(self):
         self.last = time.time()
         self.tree.delete(*self.tree.get_children())
+        self.ttree.delete(*self.ttree.get_children())
+        self.money_lbl.config(text="")
         # the paper bots are left out (removed in v1.30; their files stay on disk)
         for prof in PROFILES:
             sess = all_sessions(prof)
@@ -3207,6 +3268,7 @@ class ResultsTab:
             self.tree.insert("", "end", values=self.row(tot, label=f"Total · {len(sess)} session"
                                                                    f"{'s' * (len(sess) != 1)}"),
                              tags=("total",))
+            self.show_transfers(sess)
             if prof.key in self.card_lbls:
                 big, sub = self.card_lbls[prof.key]
                 big.config(text=money(tot["total"], True),
@@ -3221,9 +3283,27 @@ class ResultsTab:
                                 f"  ·  {tot['fills']} fills  ·  "
                                 f"sessions won/lost {tot['won']}/{tot['lost']}")
 
+    def show_transfers(self, sess):
+        rows, put_in = transfer_rows(sess)
+        for r in reversed(rows):                               # newest first
+            tag = "gap" if r["type"] in ("between", "start") else "pos" if r["usdc"] > 0 else "neg"
+            self.ttree.insert("", "end", tags=(tag,), values=(
+                fmt_time(r["t"], "%d %b %Y %H:%M"),
+                {"start": "Start", "deposit": "Deposit", "withdrawal": "Withdrawal",
+                 "between": "Change between sessions"}[r["type"]],
+                money(r["usdc"], r["type"] != "start"), money(r["net"]), r["what"]))
+        now_eq = sess[-1].get("end_equity") or 0.0
+        real = now_eq - put_in
+        self.money_lbl.config(text=f"Put in {money(put_in)} (first start + deposits − withdrawals)  ·  "
+                                   f"equity now {money(now_eq)}  ·  real result {money(real, True)} "
+                                   f"(everything: trades, rewards received, open shares at mid; rewards earned but "
+                                   f"not paid yet are not in it). Deposits never count as profit: they move "
+                                   f"the P&L baseline.")
+
     @staticmethod
     def totals(sess):
-        t = {k: sum(x[k] for x in sess) for k in ("secs", "pnl", "rewards", "total", "fills", "buys")}
+        t = {k: sum(x.get(k) or 0 for x in sess)
+             for k in ("secs", "pnl", "rewards", "total", "fills", "buys", "deposits")}
         days = {}
         for x in sess:                 # a day logged by two sessions counts once (its latest total)
             days.update(x.get("paid_days") or {})
@@ -3256,6 +3336,7 @@ class ResultsTab:
         return (label or fmt_time(sm["start"], "%d %b %Y %H:%M"),
                 human_duration(sm["secs"]), money(sm["start_equity"]),
                 money(sm["end_equity"]) if isinstance(sm.get("end_equity"), (int, float)) else "-",
+                money(sm["deposits"], True) if abs(sm.get("deposits") or 0) >= 0.01 else "-",
                 money(sm["pnl"], True),
                 "-" if sm.get("rewards_kind") == "-" else money(sm["rewards"]),
                 money(rec) if isinstance(rec, (int, float)) else "-",

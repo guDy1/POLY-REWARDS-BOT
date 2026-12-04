@@ -755,6 +755,26 @@ class Bot:
                 since = None
         if since:
             self.cash_snaps = [(float(since[0]), float(since[1])), (now, cash)]
+            # check the time the bot was stopped a minute from now, not after the full 5 minutes
+            # (a restart every few minutes never got to it)
+            self.last_balance = now - self.cfg.balance_every_s + 60
+
+    def record_transfer(self, t0, t1, usdc, total, c0, c1):
+        """One row per deposit or withdrawal in transfers.csv (next to state/, so it outlives Reset
+        session): when, how much, the running total, and the P&L baseline after it."""
+        path = self.cfg.state_dir.parent / "transfers.csv"
+        iso = lambda t: dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            new = not path.exists()
+            with open(path, "a", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                if new:
+                    w.writerow(["ts", "type", "usdc", "session_total", "between", "cash_before", "cash_after",
+                                "start_equity"])
+                w.writerow([iso(t1), "deposit" if usdc > 0 else "withdrawal", f"{usdc:.2f}", f"{total:.2f}",
+                            iso(t0), f"{c0:.4f}", f"{c1:.4f}", f"{self.state.data.get('start_equity', 0):.4f}"])
+        except OSError as e:
+            self.log.event("transfers_error", error=str(e)[:160])
 
     def check_balance(self, cash: float, now: float):
         """Live, every BALANCE_EVERY_MIN (5) minutes:
@@ -769,7 +789,7 @@ class Bot:
         if len(self.cash_snaps) >= 3 and self.cfg.funder:
             (t0, c0), (t1, c1) = self.cash_snaps[-3], self.cash_snaps[-2]
             try:
-                act = history.fetch_activity(self.cfg.funder, pages=1)
+                act = history.fetch_activity(self.cfg.funder, pages=20, since=t0)
             except Exception as e:
                 act = None
                 self.log.event("activity_error", error=str(e)[:160])
@@ -783,9 +803,12 @@ class Bot:
                     self.state.save()
                     self.log.event("deposit" if extra > 0 else "withdrawal", usdc=extra, since=dt.datetime
                                    .fromtimestamp(t0, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                   until=dt.datetime.fromtimestamp(t1, dt.timezone.utc)
+                                   .strftime("%Y-%m-%dT%H:%M:%SZ"),
                                    total=d["deposits"],
                                    note="money added to / taken from the wallet: moved the P&L "
                                         "baseline, not counted as profit or loss")
+                    self.record_transfer(t0, t1, extra, d["deposits"], c0, c1)
                 self.state.save()
                 self.cash_snaps = self.cash_snaps[-2:]
             else:                                # no record now: check the longer window next time

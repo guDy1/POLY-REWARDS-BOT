@@ -69,7 +69,7 @@ def test_deposit_moves_the_baseline_and_whole_balance_is_read_again(tmp_path, mo
                             bankroll=12.0, bankroll_all=True, stop_loss="20%", max_markets=2)
     b = bot_mod.Bot(cfg)
     b.state.data["start_equity"] = 12.0
-    monkeypatch.setattr(history, "fetch_activity", lambda addr, pages=1: [
+    monkeypatch.setattr(history, "fetch_activity", lambda addr, **k: [
         {"type": "TRADE", "side": "BUY", "usdc_size": 2.0, "timestamp": 1100}])
     monkeypatch.setattr(b, "whole_balance", lambda: 26.0)
     b.check_balance(12.0, 1000)
@@ -86,7 +86,7 @@ def test_deposit_moves_the_baseline_and_whole_balance_is_read_again(tmp_path, mo
 def test_small_cash_differences_are_not_deposits(tmp_path, monkeypatch):
     b = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path, funder="0x"))
     b.state.data["start_equity"] = 12.0
-    monkeypatch.setattr(history, "fetch_activity", lambda addr, pages=1: [])
+    monkeypatch.setattr(history, "fetch_activity", lambda addr, **k: [])
     for t, c in ((0, 12.0), (300, 12.4), (600, 12.4)):
         b.check_balance(c, t)
     assert "deposits" not in b.state.data
@@ -175,7 +175,7 @@ def test_deposit_made_before_a_restart_is_found(tmp_path, monkeypatch):
     t_start = 1796341609.0                               # 23:46:49Z
     act = [{"type": "REWARD", "usdc_size": 3.8449, "timestamp": t_start + 800},
            {"type": "TRADE", "side": "BUY", "usdc_size": 5.0862, "timestamp": t_start + 11000}]
-    monkeypatch.setattr(history, "fetch_activity", lambda addr, pages=1: act)
+    monkeypatch.setattr(history, "fetch_activity", lambda addr, **k: act)
     now = t_start + 17000
     b.seed_balance(22.5852, now)
     b.check_balance(22.5852, now + 300)                  # the window from the first row to the restart
@@ -187,12 +187,12 @@ def test_deposit_made_before_a_restart_is_found(tmp_path, monkeypatch):
 def test_activity_error_keeps_the_window_for_later(tmp_path, monkeypatch):
     b = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path, funder="0x"))
     b.state.data["start_equity"] = 12.0
-    def boom(addr, pages=1):
+    def boom(addr, **k):
         raise RuntimeError("down")
     monkeypatch.setattr(history, "fetch_activity", boom)
     for t, c in ((0, 12.0), (300, 23.0), (600, 23.0)):
         b.check_balance(c, t)
-    monkeypatch.setattr(history, "fetch_activity", lambda addr, pages=1: [])
+    monkeypatch.setattr(history, "fetch_activity", lambda addr, **k: [])
     b.check_balance(23.0, 900)
     assert b.state.data["deposits"] == 11.0
 
