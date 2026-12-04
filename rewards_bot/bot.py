@@ -109,6 +109,7 @@ class Bot:
         self.no_hedge: set[str] = set()               # "slug|YES": held by hand from the panel's Fills tab
         self.cash_snaps: list[tuple[float, float]] = []   # (time, cash) at each balance check
         self.last_balance = time.time()               # the start already read the balance
+        self.balance_seeded = False
         self.running = True
         # Control files used by control_panel.py (they live in the state dir).
         self.pause_file = cfg.state_dir / "bot.pause"
@@ -733,6 +734,28 @@ class Bot:
             self.log.event("positions_error", error=str(e)[:160])
         return cash + held
 
+    def seed_balance(self, cash: float, now: float):
+        """At the first cycle of a session that goes on from before (a restart): the first deposit
+        check covers everything since the last one, so money added while the bot was stopped, or
+        before v1.42 (which didn't look), moves the baseline too. From the last checked point in
+        state.json, else the session's first equity.csv row."""
+        self.balance_seeded = True
+        if "start_equity" not in self.state.data:
+            return                                   # a new session: its baseline is the cash now
+        since = self.state.data.get("deposits_checked")
+        if not (isinstance(since, list) and len(since) == 2):
+            since = None
+            try:
+                with open(self.cfg.state_dir / "equity.csv", encoding="utf-8") as f:
+                    for row in csv.DictReader(f):
+                        since = [dt.datetime.fromisoformat(row["ts"].replace("Z", "+00:00")).timestamp(),
+                                 float(row["cash"])]
+                        break
+            except (OSError, ValueError, KeyError, TypeError):
+                since = None
+        if since:
+            self.cash_snaps = [(float(since[0]), float(since[1])), (now, cash)]
+
     def check_balance(self, cash: float, now: float):
         """Live, every BALANCE_EVERY_MIN (5) minutes:
         - deposits and withdrawals: the cash change over the window before last, minus what the
@@ -752,16 +775,21 @@ class Bot:
                 self.log.event("activity_error", error=str(e)[:160])
             if act is not None:
                 extra = round((c1 - c0) - history.cash_flows(act, t0, t1), 2)
+                self.state.data["deposits_checked"] = [t1, c1]
                 if abs(extra) >= 1.0 and "start_equity" in self.state.data:
                     d = self.state.data
                     d["start_equity"] = d["start_equity"] + extra
                     d["deposits"] = round(d.get("deposits", 0.0) + extra, 2)
                     self.state.save()
-                    self.log.event("deposit" if extra > 0 else "withdrawal", usdc=extra,
+                    self.log.event("deposit" if extra > 0 else "withdrawal", usdc=extra, since=dt.datetime
+                                   .fromtimestamp(t0, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                                    total=d["deposits"],
                                    note="money added to / taken from the wallet: moved the P&L "
                                         "baseline, not counted as profit or loss")
-            self.cash_snaps = self.cash_snaps[-2:]
+                self.state.save()
+                self.cash_snaps = self.cash_snaps[-2:]
+            else:                                # no record now: check the longer window next time
+                self.cash_snaps = [self.cash_snaps[-3], self.cash_snaps[-1]]
         if not self.cfg.bankroll_all:
             return
         base = self.whole_balance()
@@ -990,9 +1018,10 @@ class Bot:
         if not self.cfg.stream or self.cfg.dry_run:
             return
         try:
-            from .stream import Feed
+            from .stream import Feed, TickLog
             creds = getattr(self.client, "creds", None) if self.client is not None else None
-            self.feed = Feed(log=self.log, creds=creds)
+            ticks = TickLog(self.cfg.state_dir / "ticks") if self.cfg.tick_log else None
+            self.feed = Feed(log=self.log, creds=creds, ticks=ticks)
             self.feed.start()
         except Exception as e:
             self.feed = None
@@ -1160,6 +1189,8 @@ class Bot:
         if self.client is not None:
             self.note_live_fills(pos, mids)
 
+        if self.client is not None and not self.balance_seeded:
+            self.seed_balance(cash, now)
         if self.client is not None and now - self.last_balance >= self.cfg.balance_every_s:
             self.check_balance(cash, now)
 
@@ -1269,6 +1300,12 @@ class Bot:
                     self.my_orders[oid] = {"cid": cid, "side": q.side, "token": tokens[q.token],
                                            "price": q.price,
                                            "until": time.time() + ttl + 60 if ttl > 0 else float("inf")}
+            if self.feed is not None and self.feed.ticks is not None:     # our bid, for the tick log
+                for t in (info.yes_token, info.no_token):
+                    self.feed.ticks.ours.pop(t, None)
+                for q in wanted:
+                    if q.side == "BUY":
+                        self.feed.ticks.ours[tokens[q.token]] = q.price
             if any(q.side == "BUY" for q in wanted):
                 self.quoting.add(cid)
             else:

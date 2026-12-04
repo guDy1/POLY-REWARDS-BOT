@@ -59,11 +59,91 @@ class BookState:
         return bid, ask
 
 
+class TickLog:
+    """Trade-by-trade record of the markets we quote, for testing later whether pulling our bid
+    when a sell sweeps toward it would pay (TICK_LOG). One JSON line per trade print and per change
+    of the best bid / ask, with our bid price on that token at the time, in
+    <state>/ticks/<UTC date>.jsonl; past days are gzipped, and files over KEEP_DAYS old deleted."""
+    KEEP_DAYS = 14
+
+    def __init__(self, folder):
+        import pathlib
+        self.dir = pathlib.Path(folder)
+        self.ours: dict[str, float] = {}        # token -> our resting bid price (set by the bot)
+        self.last_top: dict[str, tuple] = {}
+        self.day = None
+        self.fh = None
+        self.lock = threading.Lock()
+
+    def _file(self, now: float):
+        import datetime as dt
+        day = dt.datetime.fromtimestamp(now, dt.timezone.utc).strftime("%Y-%m-%d")
+        if day != self.day:
+            if self.fh is not None:
+                self.fh.close()
+            self.dir.mkdir(parents=True, exist_ok=True)
+            self.day = day
+            self.fh = open(self.dir / f"{day}.jsonl", "a", encoding="utf-8")
+            self._tidy(day, now)
+        return self.fh
+
+    def _tidy(self, today: str, now: float):
+        import gzip
+        import shutil
+        for f in self.dir.glob("*.jsonl"):
+            if f.stem < today:                   # a finished day: compress it
+                try:
+                    with open(f, "rb") as src, gzip.open(f.with_suffix(".jsonl.gz"), "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    f.unlink()
+                except OSError:
+                    pass
+        for f in self.dir.glob("*.jsonl.gz"):
+            try:
+                if now - f.stat().st_mtime > self.KEEP_DAYS * 86400:
+                    f.unlink()
+            except OSError:
+                pass
+
+    def write(self, rec: dict):
+        now = time.time()
+        rec = {"t": round(now, 3), **rec}
+        tok = rec.get("token")
+        if tok in self.ours:
+            rec["our_bid"] = self.ours[tok]
+        try:
+            with self.lock:
+                fh = self._file(now)
+                fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                fh.flush()
+        except OSError:
+            pass
+
+    def top(self, token: str, bid, ask):
+        """Log a best bid / ask only when it changed."""
+        if self.last_top.get(token) == (bid, ask):
+            return
+        self.last_top[token] = (bid, ask)
+        self.write({"k": "top", "token": token, "bid": bid, "ask": ask})
+
+    def trade(self, msg: dict):
+        self.write({"k": "trade", "token": str(msg.get("asset_id", "")), "price": _f(msg.get("price"), None),
+                    "size": _f(msg.get("size"), None), "side": str(msg.get("side", "")).upper(),
+                    "ts": msg.get("timestamp")})
+
+    def close(self):
+        with self.lock:
+            if self.fh is not None:
+                self.fh.close()
+                self.fh = None
+
+
 class Feed:
     """Both feeds, plus what the bot asks of them: mids, and fills since it last looked."""
 
-    def __init__(self, log=None, creds=None, connect=None):
+    def __init__(self, log=None, creds=None, connect=None, ticks=None):
         self.log = log
+        self.ticks = ticks                   # TickLog or None (TICK_LOG)
         self.creds = creds                   # ApiCreds for the user feed (live only); never logged
         self._connect = connect              # test hook: replaces websocket.create_connection
         self.lock = threading.Lock()
@@ -135,6 +215,8 @@ class Feed:
 
     def stop(self):
         self.running = False
+        if self.ticks is not None:
+            self.ticks.close()
         for s in list(self.socks.values()):
             try:
                 s.close()
@@ -232,6 +314,11 @@ class Feed:
             self._user(et, msg)
 
     def _market(self, et: str, msg: dict):
+        if self.ticks is not None:
+            try:
+                self._tick(et, msg)
+            except Exception:
+                pass
         with self.lock:
             if et == "book":
                 tok = str(msg.get("asset_id", ""))
@@ -257,6 +344,22 @@ class Feed:
                     b.best_ask = _f(msg.get("best_ask"), None)
                     b.updated = time.time()
                     self.wake.set()
+
+    def _tick(self, et: str, msg: dict):
+        """Trade-by-trade logging (TICK_LOG) of the tokens we watch."""
+        if et == "last_trade_price":
+            if str(msg.get("asset_id", "")) in self.assets:
+                self.ticks.trade(msg)
+            return
+        if et == "price_change":
+            for c in msg.get("price_changes") or []:
+                tok = str(c.get("asset_id", ""))
+                if tok in self.assets and (c.get("best_bid") is not None or c.get("best_ask") is not None):
+                    self.ticks.top(tok, _f(c.get("best_bid"), None), _f(c.get("best_ask"), None))
+        elif et == "best_bid_ask":
+            tok = str(msg.get("asset_id", ""))
+            if tok in self.assets:
+                self.ticks.top(tok, _f(msg.get("best_bid"), None), _f(msg.get("best_ask"), None))
 
     def _user(self, et: str, msg: dict):
         """A trade of ours. We quote as a maker, so our side is in maker_orders; a trade where we
