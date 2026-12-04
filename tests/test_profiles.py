@@ -166,7 +166,7 @@ def test_lifetime_results_add_up_sessions(tmp_path):
                   [{"event": "start", "mode": "live"}])
     sess = cp.all_sessions(p)
     assert [round(s["total"], 2) for s in sess] == [-0.5, 1.0]
-    assert sess[0]["rewards_kind"] == "paid" and sess[0]["fills"] == 1
+    assert sess[0]["rewards_kind"] == "earned" and sess[0]["fills"] == 1
     assert sess[0]["secs"] == 0          # rows an hour apart: a gap, not run time
     t = cp.ResultsTab.totals(sess)
     assert round(t["total"], 2) == 0.5 and (t["won"], t["lost"]) == (1, 1)
@@ -356,3 +356,36 @@ def test_hist_trading_since_counts_only_trades_closed_this_session():
     assert cp.hist_trading(h, since=150) == pytest.approx(1.0 - 1.0)
     assert cp.hist_trading(h, since=float("inf")) == pytest.approx(-1.0)
     assert cp.hist_trading(h) == pytest.approx(-4.0)
+
+
+def test_rewards_split_over_the_sessions_of_a_day_and_payouts_shared():
+    base = {"fills": 0, "buys": 0, "start": 0}
+    sess = [{"pnl": 0.0, "secs": 600, "start_equity": 12.0, "paid_days": {"2026-12-03": 3.0}},
+            {"pnl": 0.0, "secs": 600, "start_equity": 12.0, "paid_days": {"2026-12-03": 3.6}},
+            {"pnl": -1.0, "secs": 600, "start_equity": 12.0, "paid_days": {"2026-12-03": 3.6, "2026-12-04": 0.2}}]
+    for s in sess:
+        s.update(base)
+    cp.split_rewards(sess)
+    assert [round(s["rewards"], 2) for s in sess] == [3.0, 0.6, 0.2]     # not 3.0 / 3.6 / 3.8
+    assert sess[2]["total"] == pytest.approx(-0.8)
+    paid = cp.to_epoch("2026-12-04T00:00:12Z")
+    left = cp.split_received(sess, [(paid, 3.6)])
+    assert left == 0 and [round(s["received"], 2) for s in sess] == [3.0, 0.6, 0.0]
+    assert cp.ResultsTab.totals(sess)["rewards"] == pytest.approx(3.8)
+
+
+def test_rewards_received_reads_reward_rows_of_the_activity():
+    act = [{"type": "TRADE", "usdc_size": 2.0, "timestamp": 5},
+           {"type": "REWARD", "usdc_size": 3.8449, "timestamp": 1796342412}]
+    assert cp.rewards_received(act) == [(1796342412.0, 3.8449)]
+
+
+def test_quote_value_counts_buy_orders_and_held_shares():
+    q = {"quotes": ["BUY YES 43@0.11", "SELL NO 20@0.9"], "mid": 0.115, "pos_yes": 0, "pos_no": 20}
+    assert cp.quote_value(q) == pytest.approx(43 * 0.11 + 20 * 0.885)
+
+
+def test_payout_during_a_session_is_not_trading_profit():
+    s = [{"start": 100.0, "end": 200.0, "pnl": 3.84, "rewards": 0.07, "start_equity": 12.83, "secs": 600}]
+    cp.exclude_payouts(s, [(150.0, 3.84), (500.0, 1.0)])
+    assert s[0]["pnl"] == pytest.approx(0.0) and s[0]["total"] == pytest.approx(0.07)

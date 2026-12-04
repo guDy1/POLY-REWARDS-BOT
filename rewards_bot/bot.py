@@ -21,7 +21,7 @@ from pathlib import Path
 from . import config as config_mod
 from . import polymarket as pm
 from . import scanner
-from .strategy import (Book, JumpGuard, QuoteSettings, RewardParams, desired_quotes, diff_orders,
+from .strategy import (Book, JumpGuard, QuoteSettings, RewardParams, desired_quotes, diff_orders, sides_info,
                        estimate_share, exit_depth, our_q)
 
 
@@ -1079,12 +1079,16 @@ class Bot:
                 ({"YES"} if yes_pos > 0.01 else set()) | ({"NO"} if no_pos > 0.01 else set())
             depth = min((exit_depth(book, t) for t in sides), default=None)
             depth1 = min((exit_depth(book, t, 0.01) for t in sides), default=None)
+            side_txt, side_why = sides_info(book, params, info.tick, yes_pos, no_pos, self.settings,
+                                            info.min_order, wanted)
             self.log.event("quote", market=info.slug, mid=round(book.mid, 4), pos_yes=yes_pos, pos_no=no_pos,
                            quotes=[f"{q.side} {q.token} {q.size:g}@{q.price:g}" for q in wanted],
                            cancelled=len(cancel), posted=len(post), ok=sum(1 for p in posted if p),
                            est_share=round(share, 3), est_reward_day=round(share * info.daily_rate, 2),
                            min_size=info.min_size,
                            pool_day=round(info.daily_rate, 2),
+                           sides=side_txt, sides_why=side_why,
+                           book_depth=round(scanner.book_depth(book), 2),
                            **({"exit_depth": round(depth, 2)} if depth is not None else {}),
                            **({"exit_depth_1c": round(depth1, 2)} if depth1 is not None else {}),
                            **({"yes_entry": round(self.entry[info.yes_token], 4)} if yes_pos > 0.01
