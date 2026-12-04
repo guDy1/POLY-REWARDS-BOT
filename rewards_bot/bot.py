@@ -99,11 +99,15 @@ class Bot:
         self.held_since: dict[str, float] = {}        # token -> when the bot first saw shares held
         self.fill_time: dict[str, float] = {}         # token -> when the live feed saw our last buy fill
         self.quoted_mid: dict[str, float] = {}        # cid -> the mid our current quotes were made from
+        self.mid_hist: dict[str, list] = {}           # cid -> [(time, mid)] over the last hour (swing pause)
         self.last_pos: dict[str, float] = {}
         self.feed = None                              # stream.Feed while running with STREAM on
         self.last_rewards = 0.0
         self.reward_seen: dict[str, str] = {}         # day -> last rewards answer logged (log changes only)
         self.payouts: dict[str, float] = {}           # payout tx -> USDC, sent to the wallet this session
+        self.no_hedge: set[str] = set()               # "slug|YES": held by hand from the panel's Fills tab
+        self.cash_snaps: list[tuple[float, float]] = []   # (time, cash) at each balance check
+        self.last_balance = time.time()               # the start already read the balance
         self.running = True
         # Control files used by control_panel.py (they live in the state dir).
         self.pause_file = cfg.state_dir / "bot.pause"
@@ -643,7 +647,7 @@ class Bot:
                                       None if book.best_ask is None else 1 - book.best_ask)):
                 size = pos.get(token, 0.0)
                 entry = self.entry.get(token)
-                if size < 0.01 or not entry or bid is None:
+                if size < 0.01 or not entry or bid is None or f"{info.slug}|{name}" in self.no_hedge:
                     continue
                 if now - self.pos_stop_fired.get(token, 0) < self.POS_STOP_REFIRE_S:
                     continue
@@ -663,6 +667,61 @@ class Bot:
                     self.kill_sell(row, {cid: info.protocol}, event="position_stop_sell")
                 pos[token] = 0.0                     # sold: no exit sell for these shares this cycle
 
+    def position_actions(self, pos: dict[str, float], books: dict):
+        """The panel's Fills tab actions:
+        - no_hedge.json: positions to keep holding ("slug|YES" keys): no hedge, position stop or
+          resting exit sell for them; the kill switch and the stop-loss still apply.
+        - close-*.req files: "Close position": sell those shares at market now, then no new buys
+          in that market for HEDGE_COOLDOWN_MIN, as after a hedge."""
+        data = {}
+        try:
+            data = json.loads((self.cfg.state_dir / "no_hedge.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        keep = set(data) if isinstance(data, dict) else set()
+        if keep != self.no_hedge:
+            self.log.event("no_hedge", positions=sorted(keep),
+                           note="held by hand from the panel: no automatic sells for these")
+        self.no_hedge = keep
+        for req in sorted(self.cfg.state_dir.glob("close-*.req")):
+            try:
+                key = req.read_text(encoding="utf-8").strip()
+                req.unlink()
+            except OSError:
+                continue
+            slug, _, name = key.rpartition("|")
+            hit = [(cid, i) for cid, i in self.infos.items() if i.slug == slug]
+            if not hit or name not in ("YES", "NO"):
+                self.log.event("manual_close", market=slug, outcome=name, ok=False,
+                               error="market not found among the bot's markets")
+                continue
+            cid, info = hit[0]
+            token = info.yes_token if name == "YES" else info.no_token
+            size = pos.get(token, 0.0)
+            if size < 0.01:
+                self.log.event("manual_close", market=slug, outcome=name, ok=False,
+                               error="no shares held")
+                continue
+            book = books.get(cid)
+            bid = None
+            if book is not None:
+                bid = book.best_bid if name == "YES" else (
+                    None if book.best_ask is None else round(1 - book.best_ask, 6))
+            now = time.time()
+            self.cancel_market(info, "close position (panel)")     # frees shares held by our sells
+            self.quoting.discard(cid)
+            self.pos_stop_fired[token] = now
+            self.pos_stop_until[cid] = now + self.cfg.hedge_cooldown_s
+            self.no_hedge.discard(key)
+            if self.client is None:
+                self.log.event("manual_close", market=slug, outcome=name, size=round(size, 4), ok=False,
+                               note="not live: nothing to sell")
+                continue
+            row = {"token_id": token, "condition_id": cid, "slug": slug, "outcome": name,
+                   "size": size, "price": bid}
+            self.kill_sell(row, {cid: info.protocol}, event="manual_close")
+            pos[token] = 0.0
+
     def whole_balance(self) -> float:
         """Cash plus what the shares held are worth now (live), as at the start with BANKROLL=all."""
         cash = self.cash()
@@ -672,6 +731,57 @@ class Bot:
             held = 0.0
             self.log.event("positions_error", error=str(e)[:160])
         return cash + held
+
+    def check_balance(self, cash: float, now: float):
+        """Live, every BALANCE_EVERY_MIN (5) minutes:
+        - deposits and withdrawals: the cash change over the window before last, minus what the
+          wallet's own activity moved (trades, rewards, redemptions), is money added or taken out.
+          It moves the P&L baseline, so it never counts as profit or loss (one window late, so
+          Polymarket's record has every trade of it). Over $1 only.
+        - BANKROLL=all ("Whole balance"): size the money again from cash + positions now, so a
+          deposit is used without a restart."""
+        self.last_balance = now
+        self.cash_snaps.append((now, cash))
+        if len(self.cash_snaps) >= 3 and self.cfg.funder:
+            (t0, c0), (t1, c1) = self.cash_snaps[-3], self.cash_snaps[-2]
+            try:
+                act = history.fetch_activity(self.cfg.funder, pages=1)
+            except Exception as e:
+                act = None
+                self.log.event("activity_error", error=str(e)[:160])
+            if act is not None:
+                extra = round((c1 - c0) - history.cash_flows(act, t0, t1), 2)
+                if abs(extra) >= 1.0 and "start_equity" in self.state.data:
+                    d = self.state.data
+                    d["start_equity"] = d["start_equity"] + extra
+                    d["deposits"] = round(d.get("deposits", 0.0) + extra, 2)
+                    self.state.save()
+                    self.log.event("deposit" if extra > 0 else "withdrawal", usdc=extra,
+                                   total=d["deposits"],
+                                   note="money added to / taken from the wallet: moved the P&L "
+                                        "baseline, not counted as profit or loss")
+            self.cash_snaps = self.cash_snaps[-2:]
+        if not self.cfg.bankroll_all:
+            return
+        base = self.whole_balance()
+        stop = self.cfg.stop_loss or "10%"
+        if abs(base - self.cfg.bankroll) >= max(1.0, 0.05 * self.cfg.bankroll):   # else trading drift
+            before = self.cfg.bankroll
+            for k, v in config_mod.live_sizing(base, self.cfg.max_markets, stop).items():
+                setattr(self.cfg, k, v)
+        else:
+            before = None
+        if "start_equity" in self.state.data:      # the stop-loss stays a share of what was put in
+            # (start + deposits), so it doesn't shrink as the balance falls from trading
+            self.cfg.max_loss = config_mod.stop_loss_usd(stop, self.state.data["start_equity"])
+        if before is None:
+            return
+        self.settings.max_market_usd = self.cfg.max_market_usd
+        self.log.event("bankroll_set", bankroll=self.cfg.bankroll, before=round(before, 2), cash=round(cash, 2),
+                       reserve=self.cfg.reserve, max_market_usd=self.cfg.max_market_usd,
+                       max_loss=self.cfg.max_loss, note="whole balance, read again while running")
+        if self.cfg.auto_markets:
+            self.last_scan = 0.0               # pick and split the money again
 
     def settings_pending(self) -> bool:
         try:
@@ -777,6 +887,8 @@ class Bot:
                 if size < 0.01:
                     continue
                 since = min(self.held_since.setdefault(token, now), self.fill_time.get(token, now))
+                if f"{info.slug}|{name}" in self.no_hedge:
+                    continue                       # "Don't hedge" from the panel: keep holding
                 if self.cfg.hedge_after_s <= 0 or now - since < self.cfg.hedge_after_s or book is None:
                     continue
                 if now - self.pos_stop_fired.get(token, 0) < self.POS_STOP_REFIRE_S:
@@ -879,6 +991,29 @@ class Bot:
         self.quoting.discard(cid)
         return True
 
+    def swing_why(self, cid: str, info: pm.MarketInfo, mid: float, now: float) -> str | None:
+        """Swing pause (MAX_SWING_1H): no quotes in a market while its mid ranged more than that over
+        the last hour. Its history starts from Polymarket's price history the first time it is seen,
+        then grows with every cycle's mid."""
+        lim = self.cfg.max_swing_1h
+        if not lim:
+            return None
+        hist = self.mid_hist.get(cid)
+        if hist is None:
+            try:
+                hist = list(pm.price_history(info.yes_token, now - 3600, now))
+            except Exception as e:
+                self.log.event("history_error", market=info.slug, error=str(e)[:160])
+                hist = []
+            self.mid_hist[cid] = hist
+        hist.append((now, mid))
+        while hist and hist[0][0] < now - 3600:
+            hist.pop(0)
+        sw = pm.swing(hist, now)
+        if sw > lim + 1e-9:
+            return f"swing {sw * 100:.0f}c in 1h (max {lim * 100:.0f}c)"
+        return None
+
     def feed_covers_quotes(self) -> bool:
         """True when the price feed is up and has a book for every market we quote; otherwise
         the REST fast check keeps running as before."""
@@ -972,6 +1107,9 @@ class Bot:
         if self.client is not None:
             self.note_live_fills(pos, mids)
 
+        if self.client is not None and now - self.last_balance >= self.cfg.balance_every_s:
+            self.check_balance(cash, now)
+
         # Stop-loss on marked equity. Reward payouts land in the wallet as cash; they are taken
         # out here so they don't give the stop-loss extra room (Dec 4: $6.34 room of a $2.50 limit).
         eq = self.equity(cash, pos, mids)
@@ -992,6 +1130,7 @@ class Bot:
                 self.running = False
                 return
 
+        self.position_actions(pos, books)
         if self.cfg.position_stop:
             self.check_position_stops(pos, books)
         self.check_hedges(pos, books)
@@ -1015,6 +1154,8 @@ class Bot:
                                                           self.cfg.jump_cooldown_s))
             if why is None and not guard.update(time.time(), book.mid):
                 why = f"price jump, paused until {dt.datetime.fromtimestamp(guard.paused_until, dt.timezone.utc):%H:%M}Z"
+            if why is None:
+                why = self.swing_why(cid, info, book.mid, now)
 
             if why and self.tradable(info) and self.cfg.auto_markets and cid in self.picks \
                     and cid not in self.exiting:
@@ -1028,9 +1169,10 @@ class Bot:
             if why:
                 self.quoting.discard(cid)
                 self.quoted_mid.pop(cid, None)
-                if self.skip_reason.get(cid) != why.split(",")[0]:
+                key = "swing" if why.startswith("swing") else why.split(",")[0]
+                if self.skip_reason.get(cid) != key:
                     self.log.event("skip", market=info.slug, why=why)
-                    self.skip_reason[cid] = why.split(",")[0]
+                    self.skip_reason[cid] = key
                 self.cancel_market(info, why)
                 continue
             self.skip_reason.pop(cid, None)
@@ -1053,6 +1195,9 @@ class Bot:
             if self.cfg.exit_depth_mult > 0:
                 floor = max(math.ceil(info.min_size * self.settings.size_mult), math.ceil(info.min_order))
                 wanted, depth_note = fit_exit_depth(wanted, book, self.cfg.exit_depth_mult, floor)
+            if self.no_hedge:                   # held by hand: no automatic sells of those shares
+                wanted = [q for q in wanted if not (q.side == "SELL"
+                                                    and f"{info.slug}|{q.token}" in self.no_hedge)]
             if cid in self.exiting or self.pos_stop_until.get(cid, 0) > time.time():
                 wanted = [q for q in wanted if q.side == "SELL"]     # sell-only (also after a position stop)
             available -= sum(q.price * q.size for q in wanted if q.side == "BUY")
@@ -1167,6 +1312,7 @@ class Bot:
                 "updated": time.time(), "duration": self.cfg.run_for_s, "loop_s": self.cfg.loop_s,
                 "cycles": self.cycles, "markets": len(self.infos), "error": self.last_error,
                 "bankroll": self.cfg.bankroll, "max_loss": self.cfg.max_loss,
+                "deposits": self.state.data.get("deposits", 0.0),
                 "version": BOT_VERSION, **extra}
         if os.getenv("BOT_IN_DOCKER"):   # docker-compose.yml: the panel checks the container, not the pid
             data["docker"] = True

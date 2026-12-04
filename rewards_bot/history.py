@@ -16,7 +16,7 @@ EPS = 1e-6
 
 # How a sale was made, from the bot's own events around the same time
 SALE_EVENTS = {"hedge_sell": "hedge (market sell)", "kill_sell": "kill switch",
-               "position_stop_sell": "position stop"}
+               "position_stop_sell": "position stop", "manual_close": "closed by hand (panel)"}
 
 
 def _get(path: str, params: dict) -> dict | list:
@@ -51,6 +51,30 @@ def fetch_activity(address: str, pages: int = 10) -> list[dict]:
 def fetch_reward_payouts(address: str) -> list[dict]:
     """Reward payouts Polymarket sent to the wallet (REWARD rows of its activity), newest first."""
     return _rows(_get("/v2/activity", {"user": address, "type": "REWARD", "limit": 100}))
+
+
+CASH_IN = {"REWARD", "REDEEM", "MERGE", "MAKER_REBATE", "REBATE", "CONVERSION"}
+CASH_OUT = {"SPLIT"}
+
+
+def cash_flows(activity: list[dict], t0: float, t1: float) -> float:
+    """Cash the wallet's own Polymarket activity moved in (t0, t1]: sales, rewards, redemptions and
+    merges in, buys and splits out. What the cash did beyond this was a deposit or a withdrawal."""
+    total = 0.0
+    for r in activity or []:
+        ts = _f(r.get("timestamp"))
+        if not t0 < ts <= t1:
+            continue
+        usdc = _f(r.get("usdc_size", r.get("usdcSize")))
+        kind = str(r.get("type") or "").upper()
+        if kind == "TRADE":
+            side = str(r.get("side") or "").upper()
+            total += usdc if side == "SELL" else -usdc if side == "BUY" else 0.0
+        elif kind in CASH_IN:
+            total += usdc
+        elif kind in CASH_OUT:
+            total -= usdc
+    return total
 
 
 def fetch_positions(address: str) -> list[dict]:

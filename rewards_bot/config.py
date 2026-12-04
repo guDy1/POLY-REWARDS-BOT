@@ -77,6 +77,7 @@ class Config:
     min_book_depth: float = 250.0   # scanner skips books with less than this ($) within 5c of the mid
     min_volume_24h: float = 0.0     # ...and markets trading less than this ($/day); 0 = off
     max_volume_24h: float = 5000.0  # ...and markets trading more than this ($/day): they fill us most; 0 = off
+    max_swing_1h: float = 0.20      # pause a market while its price range over the last hour is above this; 0 = off
     min_day_roi: float = 0.25       # ...and markets whose est. $/day is under this share of the order cost; 0 = off
     block_events: bool = True       # skip esports / sports matches and short events (EVENT_TERMS)
     event_terms: str = ""           # ";;"-separated regexes; "" = the built-in list in scanner.py
@@ -89,6 +90,7 @@ class Config:
     size_by_pool: bool = True       # split the money over markets by reward pool, bigger orders in better pools
     position_stop: str = ""         # sell one position at market this far under its entry ("5c", "30%"); "" = off
     reserve: float = 15.0           # $ never committed to orders
+    balance_every_s: float = 300.0  # BANKROLL=all: re-read the account balance this often while running
     max_loss: float = 10.0          # stop everything when equity falls this far below the start
     max_market_usd: float = 50.0    # cap on buy orders per market
     back_ticks: int = 0
@@ -143,6 +145,7 @@ def load(markets_path: str = "markets.json") -> Config:
         min_volume_24h=_f("MIN_VOLUME_24H", 0.0),
         max_volume_24h=_f("MAX_VOLUME_24H", 5000.0),
         min_day_roi=_f("MIN_DAY_ROI", 0.25),
+        max_swing_1h=_f("MAX_SWING_1H", 0.20),
         block_events=os.getenv("BLOCK_EVENTS", "true").strip().lower() not in ("0", "false", "no", "off"),
         event_terms=os.getenv("EVENT_TERMS", "").strip(),
         block_avoid=os.getenv("BLOCK_AVOID", "true").strip().lower() not in ("0", "false", "no", "off"),
@@ -153,6 +156,7 @@ def load(markets_path: str = "markets.json") -> Config:
         hedge_after_s=_f("HEDGE_AFTER_MIN", 3.0) * 60,
         size_by_pool=os.getenv("SIZE_BY_POOL", "true").strip().lower() not in ("0", "false", "no", "off"),
         reserve=_f("RESERVE", 15.0),
+        balance_every_s=_f("BALANCE_EVERY_MIN", 5.0) * 60,
         max_loss=_f("MAX_LOSS", 10.0),
         max_market_usd=_f("MAX_MARKET_USD", 50.0),
         back_ticks=int(_f("BACK_TICKS", 0)),

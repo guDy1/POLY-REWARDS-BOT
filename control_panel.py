@@ -24,6 +24,7 @@ Uses only the Python standard library (tkinter).
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -65,7 +66,7 @@ WHOLE_BALANCE = "Whole balance"
 
 
 HIST_EVERY_S = 15           # Trade history and the cards reload this often
-TRADE_EVENTS = ("fill", "fill_seen", "hedge_sell", "kill_sell", "position_stop_sell", "rewards")
+TRADE_EVENTS = ("fill", "fill_seen", "hedge_sell", "kill_sell", "position_stop_sell", "manual_close", "rewards")
 DEFAULT_STOP = "10%"
 DEFAULT_MARKETS = "4"
 DEFAULT_HEDGE = "3 min"
@@ -183,6 +184,8 @@ RULES = [
     ("SCAN_MAX_SPREAD", "Picking markets", "Max book spread", "cents", 3, True, None, "cents between bid and ask"),
     ("SCAN_MIN_DAYS_TO_END", "Picking markets", "Min days to the market's end", "num", 3, True, 0, "days"),
     ("SCAN_MAX_DAY_MOVE", "Picking markets", "Max price move in the last day", "cents", 10, True, 100, "cents"),
+    ("MAX_SWING_1H", "Picking markets", "Swing pause: skip a market whose price ranged more than", "cents", 20,
+     True, 0, "cents in the last hour (fills after a 20c+ swing lost 2.5x more; research Dec 4)"),
     ("SCAN_EVERY_MIN", "Picking markets", "Rescan every", "num", 20, True, None, "minutes"),
     ("MAX_MARKET_SHARE", "Money", "Max share of the bankroll in one market", "pct", 40, True, 100,
      "%: the rest moves to the next best market"),
@@ -749,6 +752,8 @@ def open_pnl_text(q, buys=None):
 def slug_of_iid(iid):
     """The market slug kept in a table row's id ("m:<slug>" or "<n>|<slug>")."""
     iid = str(iid or "")
+    if iid == "m:__total__":
+        return ""                                  # the Markets tab's totals row
     if iid.startswith("m:"):
         return iid[2:]
     return iid.split("|", 1)[1] if "|" in iid else ""
@@ -765,6 +770,22 @@ def selling_only(q):
 def market_url(slug):
     """The market's page on Polymarket."""
     return f"https://polymarket.com/market/{slug}" if slug else ""
+
+
+def age_text(hours):
+    """A market's age: "9h" under two days, else "12d"."""
+    if not isinstance(hours, (int, float)) or hours < 0:
+        return "-"
+    return f"{hours:.0f}h" if hours < 48 else f"{hours / 24:.0f}d"
+
+
+def markets_totals(rows):
+    """Markets tab totals from [(order cost, est. $/day)] of the markets quoting: the money in
+    orders, the est. $/day, and the 1d ROI of the whole (est. $/day / order cost, so bigger
+    orders weigh more)."""
+    cost = sum(c for c, _ in rows if isinstance(c, (int, float)))
+    est = sum(e for _, e in rows if isinstance(e, (int, float)))
+    return cost, est, (est / cost if cost > 0 else None)
 
 
 def orders_cost(quotes):
@@ -903,7 +924,7 @@ def session_summary(state_dir):
             "per_h": total / (secs / 3600) if secs >= 180 else None}
 
 
-HISTORY_EVENTS = ("hedge_sell", "kill_sell", "position_stop_sell", "fill", "quote", "rewards")
+HISTORY_EVENTS = ("hedge_sell", "kill_sell", "position_stop_sell", "manual_close", "fill", "quote", "rewards")
 
 
 _EVENT_CACHE = {}          # events file -> (bytes read, records): each reload reads only what is new
@@ -1181,6 +1202,11 @@ def session_start(profile, sessions):
     return None
 
 
+def position_key(fill):
+    """"slug|YES": how the panel and the bot name one held position (Fills tab actions)."""
+    return f"{fill.get('market', '')}|{str(fill.get('token', '')).upper()}"
+
+
 def sides_text(sides, why):
     """The Sides column: "YES + NO", or "YES only: NO min $17.60 > $4.73"."""
     if not sides or not isinstance(sides, str):
@@ -1311,7 +1337,15 @@ def describe(rec):
                    f"entry + 1c within {rec.get('held_min')} min: selling at the bid {rec.get('bid')} "
                    f"({money(rec.get('result'), True) if rec.get('result') is not None else '?'}), "
                    f"then no new buys there for the hedge cooldown (Rules)")
-    elif ev in ("kill_sell", "position_stop_sell", "hedge_sell"):
+    elif ev in ("deposit", "withdrawal"):
+        details = (f"{money(abs(rec.get('usdc') or 0))} {'added to' if ev == 'deposit' else 'taken from'} the "
+                   f"wallet (total {money(rec.get('total'), True)}): not counted as profit or loss")
+    elif ev == "no_hedge":
+        held = rec.get("positions") or []
+        details = ("holding by hand, no automatic sells: " + "; ".join(
+            f"{pretty_market(k.rpartition('|')[0])} {k.rpartition('|')[2]}" for k in held)) if held \
+            else "every position back to normal hedging"
+    elif ev in ("kill_sell", "position_stop_sell", "hedge_sell", "manual_close"):
         if rec.get("ok"):
             avg = rec.get("avg_price")
             details = (f"sold {rec.get('size')} {rec.get('outcome', '')} at "
@@ -1336,7 +1370,8 @@ def describe(rec):
              "position_stop": "POSITION STOP", "position_stop_sell": "Position stop: market sell",
              "hedge": "Hedge after fill", "hedge_sell": "Hedge: market sell", "kill_done": "Kill: done",
              "buy_filled_wait": "Buy filled, waiting", "fill_seen": "Fill (live feed)", "feed": "Live feed",
-             "feed_check_error": "Live feed error"}
+             "feed_check_error": "Live feed error", "manual_close": "Closed by hand: market sell",
+             "deposit": "Deposit", "withdrawal": "Withdrawal", "no_hedge": "Don't hedge"}
     return (fmt_time(rec["_epoch"]), names.get(ev, ev), pretty_market(rec["market"])
             if rec.get("market") else "", details)
 
@@ -1528,28 +1563,41 @@ class Panel:
                 ("cost", "Order cost", 80), ("min", "Min shares", 75), ("share", "Est. share", 72),
                 ("day", "Est$/day", 70), ("roi", "1d ROI%", 62), ("pool", "Pool $/day", 78),
                 ("vol", "Vol 24h", 75), ("depth", "Depth ±5c", 75), ("exit2", "Exit ±2c", 70),
-                ("exit1", "Exit ±1c", 70)]
+                ("exit1", "Exit ±1c", 70), ("age", "Age", 55)]
         self.mk_tree = self.make_tree("markets", mk, cols, right=("mid", "yes", "no", "cost", "min", "share", "day",
-                                                                  "roi", "pool", "vol", "depth", "exit2", "exit1"),
+                                                                  "roi", "pool", "vol", "depth", "exit2", "exit1",
+                                                                  "age"),
                                       stretch=("orders", "market"))
         self.mk_tree.tag_configure("quoting", foreground=self.GREEN)
         self.mk_tree.tag_configure("skipped", foreground=self.GREY)
         self.mk_tree.tag_configure("pulled", foreground="#d97706")
         self.mk_tree.tag_configure("old", foreground="#9aa0a6")
+        self.mk_tree.tag_configure("total", font=(self.font, 9, "bold"), background="#f1f3f4")
         self.mk_empty = ttk.Label(self.mk_tree, text="No market activity yet. Press Start.",
                                   foreground=self.GREY)
 
         # fills
         fl = ttk.Frame(nb, padding=(0, 6, 0, 0))
         nb.add(fl, text="  Fills  ")
+        fbar = ttk.Frame(fl)
+        fbar.pack(fill="x", pady=(0, 4))
+        ttk.Label(fbar, text="Select a position, then:", foreground=self.GREY).pack(side="left")
+        self.close_btn = ttk.Button(fbar, text="Close position (sell now)", command=self.close_position)
+        self.close_btn.pack(side="left", padx=(8, 0))
+        self.hold_btn = ttk.Button(fbar, text="Don't hedge (keep holding)", command=self.toggle_no_hedge)
+        self.hold_btn.pack(side="left", padx=(6, 0))
+        ttk.Label(fbar, text="Kill switch and stop-loss still apply to held positions.",
+                  foreground=self.GREY).pack(side="left", padx=(10, 0))
         cols = [("time", "Bought", 130), ("market", "Market", 380), ("token", "Token", 60),
                 ("price", "Buy price", 70), ("size", "Shares held", 85),
-                ("value", "Cost", 90), ("now", "Now", 260)]
+                ("value", "Cost", 90), ("auto", "Auto-sell", 110), ("now", "Now", 260)]
         self.fill_tree = self.make_tree("fills", fl, cols, right=("price", "size", "value"),
                                         stretch=("market", "now"))
         self.fill_recs = {}
         self.fill_tree.tag_configure("BUY", foreground=self.GREEN)
         self.fill_tree.tag_configure("SELL", foreground=self.RED)
+        self.fill_tree.tag_configure("held", foreground="#2563eb")
+        self.fill_tree.bind("<<TreeviewSelect>>", lambda _e: self.sync_fill_buttons(), add="+")
         self.fill_empty = ttk.Label(self.fill_tree, text="No open positions from fills. Closed "
                                     "trades are in the Trade history tab.", foreground=self.GREY)
 
@@ -1562,9 +1610,10 @@ class Panel:
                 ("cost", "Order cost", 80), ("share", "Est. share", 75), ("pool", "Pool $/day", 80),
                 ("min", "Min shares", 75), ("mincost", "Min cost", 70), ("mid", "Mid", 55),
                 ("vol", "Vol 24h", 80), ("depth", "Depth ±5c", 75), ("sides", "Sides", 190),
-                ("end", "Ends", 90)]
+                ("age", "Age", 55), ("swing", "Swing 1h", 70), ("end", "Ends", 90)]
         self.scan_tree = self.make_tree("scanner", scf, cols, right=("day", "cost", "share", "pool", "min",
-                                                          "mincost", "mid", "vol", "depth"), stretch=("market",))
+                                                          "mincost", "mid", "vol", "depth", "age", "swing"),
+                                        stretch=("market",))
         self.scan_tree.tag_configure("picked", foreground=self.GREEN)
         self.scan_tree.tag_configure("toobig", foreground="#d97706")
         self.scan_empty = ttk.Label(self.scan_tree, text="No scan yet. The bot scans when it starts "
@@ -1794,15 +1843,64 @@ class Panel:
         tree.bind("<ButtonPress-1>", lambda e: widths.update(
             {k: tree.column(k, "width") for k in tree["columns"]}), add="+")
         tree.bind("<ButtonRelease-1>", release, add="+")
+
+        # Drag a column's heading onto another to move it there; the order is remembered
+        # (column_widths.json, "<table>:order").
+        all_cols = list(tree["columns"])
+        order = read_json(self.widths_path()).get(name + ":order")
+        if isinstance(order, list) and sorted(order) == sorted(all_cols):
+            tree["displaycolumns"] = order
+        drag = {}
+
+        def shown():
+            d = list(tree["displaycolumns"])
+            return all_cols if d in (["#all"], []) else d
+
+        def col_at(x):
+            c = tree.identify_column(x)            # "#n" counts the shown columns
+            try:
+                return shown()[int(c[1:]) - 1]
+            except (ValueError, IndexError):
+                return None
+
+        def press_heading(e):
+            drag.clear()
+            if tree.identify_region(e.x, e.y) == "heading":
+                drag["col"] = col_at(e.x)
+
+        def drop_heading(e):
+            src = drag.pop("col", None)
+            if not src or tree.identify_region(e.x, e.y) != "heading":
+                return
+            dst = col_at(e.x)
+            if not dst or dst == src:
+                return
+            cols = shown()
+            i_src, i_dst = cols.index(src), cols.index(dst)
+            cols.pop(i_src)
+            cols.insert(i_dst, src)                # right of dst when moving right, else left of it
+            tree["displaycolumns"] = cols
+            data = read_json(self.widths_path())
+            data[name + ":order"] = cols
+            try:
+                os.makedirs(self.p.dir, exist_ok=True)
+                with open(self.widths_path(), "w", encoding="utf-8") as f:
+                    json.dump(data, f)
+            except OSError:
+                pass
+
+        tree.bind("<ButtonPress-1>", press_heading, add="+")
+        tree.bind("<ButtonRelease-1>", drop_heading, add="+")
         if "market" in [c[0] for c in cols]:
             self.link_market_column(tree)
         return tree
 
     def link_market_column(self, tree):
         """A click on a market's name opens its page on Polymarket (hand cursor over the names)."""
-        col = "#" + str(list(tree["columns"]).index("market") + 1)
-
         def slug_at(event):
+            shown = list(tree["displaycolumns"])
+            shown = list(tree["columns"]) if shown in (["#all"], []) else shown
+            col = "#" + str(shown.index("market") + 1) if "market" in shown else None
             if tree.identify_region(event.x, event.y) != "cell" or tree.identify_column(event.x) != col:
                 return None
             return slug_of_iid(tree.identify_row(event.y))
@@ -2060,7 +2158,9 @@ class Panel:
                        fg=color or "black")
             sublbl.config(text=sub)
 
-        show("equity", equity, f"cash {money(cash)}" if cash is not None else "no data yet",
+        dep = self.status.get("deposits") if self.managed_alive() else None
+        show("equity", equity, (f"cash {money(cash)}" if cash is not None else "no data yet")
+             + (f" · {money(dep, True)} deposited" if isinstance(dep, (int, float)) and abs(dep) >= 0.01 else ""),
              signed=False)
         # Trading P&L, rewards and total count from the start of this session (the last Reset
         # session); every session's totals stay in the Results tab. Trades come from the
@@ -2231,6 +2331,9 @@ class Panel:
         data = read_json(path)
         self.scan_pools = {r.get("slug"): r.get("pool_day") for r in (data.get("candidates") or [])}
         self.scan_vols = {r.get("slug"): r.get("volume_24h") for r in (data.get("candidates") or [])}
+        late = max(0.0, (time.time() - (data.get("scanned_at") or time.time())) / 3600)
+        self.scan_ages = {r.get("slug"): r["age_h"] + late for r in (data.get("candidates") or [])
+                          if isinstance(r.get("age_h"), (int, float))}
         tree = self.scan_tree
         tree.delete(*tree.get_children())
         if not data:
@@ -2261,6 +2364,8 @@ class Panel:
                 f"${r['volume_24h']:,.0f}" if isinstance(r.get("volume_24h"), (int, float)) else "-",
                 f"${r['depth']:,.0f}" if isinstance(r.get("depth"), (int, float)) else "-",
                 sides_text(r.get("sides_txt"), r.get("sides_why")),
+                age_text(r.get("age_h")),
+                f"{r['swing'] * 100:.0f}c" if isinstance(r.get("swing"), (int, float)) else "-",
                 r.get("end", "")),
                 tags=("picked",) if picked else ("toobig",) if r.get("too_big") else ())
         self.place_empty(tree, self.scan_empty)
@@ -2270,8 +2375,10 @@ class Panel:
         # pool $/day from the last scan, for quotes logged before the bot wrote it itself
         pools = getattr(self, "scan_pools", {})
         vols = getattr(self, "scan_vols", {})          # 24 h volume, from the last scan
+        ages = getattr(self, "scan_ages", {})          # market age in hours, from the last scan
         now = time.time()
         want = []
+        sums = []
         for slug, m in self.feed.markets.items():
             q = m["quote"] or {}
             kind, why, ep = m["status"] or ("?", "", m["seen"])
@@ -2313,9 +2420,24 @@ class Panel:
                    f"${q['book_depth']:,.0f}" if isinstance(q.get("book_depth"), (int, float)) else "-",
                    f"${q['exit_depth']:,.0f}" if isinstance(q.get("exit_depth"), (int, float)) else "-",
                    f"${q['exit_depth_1c']:,.0f}" if isinstance(q.get("exit_depth_1c"), (int, float))
-                   else "-")
+                   else "-",
+                   age_text(ages.get(slug)))
             want.append((slug, row, tag))
+            if quotes and kind == "quoting":
+                sums.append((orders_cost(quotes), q.get("est_reward_day")))
         want.sort(key=lambda x: (x[2] != "quoting", x[0]))
+        if sums:
+            cost, est, roi = markets_totals(sums)
+            bank = self.status.get("bankroll") if self.managed_alive() else None
+            used = f" ({cost / bank:.0%} of ${bank:,.2f})" if isinstance(bank, (int, float)) and bank > 0 else ""
+            blank = ["" for _ in row]
+            cols = list(tree["columns"])
+            blank[cols.index("market")] = f"Total: {len(sums)} market{'s' * (len(sums) != 1)} quoting"
+            blank[cols.index("status")] = f"bank in orders {money(cost)}{used}"
+            blank[cols.index("cost")] = money(cost)
+            blank[cols.index("day")] = money(est)
+            blank[cols.index("roi")] = f"{roi:.0%}" if roi is not None else "-"
+            want.append(("__total__", tuple(blank), "total"))
         existing = set(tree.get_children())
         for i, (slug, row, tag) in enumerate(want):
             iid = "m:" + slug
@@ -2360,6 +2482,8 @@ class Panel:
         h = self.hist if self.hist is not None and not self.hist["error"] else None
         rows = open_buy_fills(self.feed.fills, h["open"] if h else None)
         tree = self.fill_tree
+        hold = self.no_hedge_keys()
+        selected = {position_key(self.fill_recs[i]) for i in tree.selection() if i in self.fill_recs}
         tree.delete(*tree.get_children())
         self.fill_recs = {}
         for i, (f, held, now) in enumerate(rows):
@@ -2371,11 +2495,80 @@ class Panel:
                 now_txt = "still held"
             iid = f"f{i}|{f.get('market', '')}"
             self.fill_recs[iid] = f
-            tree.insert("", "end", iid=iid, tags=("BUY",), values=(
+            kept = position_key(f) in hold
+            tree.insert("", "end", iid=iid, tags=("held",) if kept else ("BUY",), values=(
                 fmt_time(f["_epoch"]), pretty_market(f.get("market")), f.get("token", ""),
-                f"{p:g}" if p else "", f"{held:g}", money(cost), now_txt))
+                f"{p:g}" if p else "", f"{held:g}", money(cost),
+                "off: held by hand" if kept else "hedge on", now_txt))
+            if position_key(f) in selected:
+                tree.selection_add(iid)
         self.place_empty(tree, self.fill_empty)
+        self.sync_fill_buttons()
         self.nb.tab(1, text=f"  Fills ({len(rows)} open)  ")
+
+    # ---- Fills tab actions (v1.42) ----
+    def no_hedge_path(self):
+        return os.path.join(self.p.state_dir, "no_hedge.json")
+
+    def no_hedge_keys(self):
+        d = read_json(self.no_hedge_path())
+        return set(d) if isinstance(d, dict) else set()
+
+    def selected_fill(self):
+        sel = [i for i in self.fill_tree.selection() if i in self.fill_recs]
+        return self.fill_recs[sel[0]] if sel else None
+
+    def sync_fill_buttons(self):
+        f = self.selected_fill()
+        state = "normal" if f is not None else "disabled"
+        self.close_btn.config(state=state)
+        self.hold_btn.config(state=state, text="Resume hedging" if f is not None and position_key(f)
+                             in self.no_hedge_keys() else "Don't hedge (keep holding)")
+
+    def close_position(self):
+        """Ask the running bot to sell the selected position at market (a close-*.req file)."""
+        f = self.selected_fill()
+        if f is None:
+            return
+        if self.mode not in ("running", "paused", "stale", "external"):
+            messagebox.showinfo("Bot not running", "Start the bot first: the running bot sells the "
+                                "position (it is the one signed in to Polymarket).")
+            return
+        name = f"{pretty_market(f.get('market'))} {f.get('token', '')}"
+        if not messagebox.askyesno("Close position?", f"Sell the {name} shares now at whatever the order "
+                                   "book pays (a market sell)?\n\nThe bot then makes no new buys in that "
+                                   "market for the hedge cooldown.", icon="warning"):
+            return
+        key = position_key(f)
+        safe = re.sub(r"[^A-Za-z0-9_-]+", "_", key)[:120]
+        path = os.path.join(self.p.state_dir, f"close-{safe}-{int(time.time())}.req")
+        try:
+            with open(path + ".tmp", "w", encoding="utf-8") as fh:
+                fh.write(key)
+            os.replace(path + ".tmp", path)
+        except OSError as e:
+            messagebox.showerror("Close position", f"Could not ask the bot: {e}")
+
+    def toggle_no_hedge(self):
+        """Keep the selected position (no hedge, position stop or exit sell), or undo that."""
+        f = self.selected_fill()
+        if f is None:
+            return
+        key = position_key(f)
+        d = read_json(self.no_hedge_path())
+        d = d if isinstance(d, dict) else {}
+        if key in d:
+            d.pop(key)
+        else:
+            d[key] = time.time()
+        try:
+            os.makedirs(self.p.state_dir, exist_ok=True)
+            with open(self.no_hedge_path() + ".tmp", "w", encoding="utf-8") as fh:
+                json.dump(d, fh)
+            os.replace(self.no_hedge_path() + ".tmp", self.no_hedge_path())
+        except OSError as e:
+            messagebox.showerror("Don't hedge", f"Could not save: {e}")
+        self.render_fills()
 
     def add_event_row(self, rec):
         ev = rec.get("event")
