@@ -112,6 +112,11 @@ def min_cost(m: dict) -> float:
 TOO_BIG = "minimum size too big for our budget"
 
 
+# Research Dec 8 (fills deep-dive, section 6): with fill losses at the live level, a market's first 4 h lost
+# 4x its rewards; a 12 h minimum age netted the most (+$564/week vs none; 24 h +$326, 48 h +$259).
+TOO_NEW = "too new (under the minimum age)"
+
+
 def prefilter(m: dict, cfg, now: dt.datetime) -> str | None:
     """Reason to drop a market before reading its book, or None to keep it."""
     blocked = getattr(cfg, "blocked", None)
@@ -141,6 +146,11 @@ def prefilter(m: dict, cfg, now: dt.datetime) -> str | None:
         return TOO_BIG
     if abs(float(m.get("one_day_price_change") or 0)) > cfg.scan_max_day_move:
         return "moved too much in the last day"
+    min_age = getattr(cfg, "min_age_h", 0)
+    if min_age:
+        age = age_hours(m, now.timestamp())
+        if age is not None and age < min_age:
+            return TOO_NEW
     end = _end(m)
     if end is not None and end < now:
         end = None                                    # stale end date in the rewards feed; check later
@@ -247,8 +257,21 @@ def taker_sells(trades: list[dict], yes_token: str) -> dict:
     return out
 
 
+PRIOR_SELLS_DAY = 10.0        # a market with little history starts at this many taker sells/day per token
+PRIOR_HOURS = 24.0            # ...weighted like this many hours of its own trades (live markets Dec 3-5 averaged
+                              # 10.3 sells/day on the token we quoted; 8 of the 11 filled were under 30 h old)
+
+
+def blend_rate(count: float, hours: float, prior: float = PRIOR_SELLS_DAY, prior_h: float = PRIOR_HOURS) -> float:
+    """Sells per day from `count` sells seen over `hours` of history, pulled toward `prior` when the
+    history is short: a new market isn't assumed safe just because it has had no time to trade."""
+    hours = max(hours, 1.0)
+    return (count + prior * prior_h / 24.0) / (hours + prior_h) * 24.0
+
+
 def sells_per_day(condition_id: str, yes_token: str, age_h: float | None, now: float | None = None) -> dict:
-    """Taker sells per day per token over the last 72 h (or the market's life, at least 6 h)."""
+    """Taker sells per day per token over the last 72 h, or the market's life when it is younger
+    (blended with PRIOR_SELLS_DAY, see blend_rate). Also returns "hours": the history behind it."""
     now = now or time.time()
     hit = _LOSS_CACHE.get(condition_id)
     if hit and now - hit[0] < LOSS_CACHE_S:
@@ -259,9 +282,11 @@ def sells_per_day(condition_id: str, yes_token: str, age_h: float | None, now: f
     if trades and len(trades) >= 2000:               # page cap reached: count from the oldest read
         span = max(now - min(t["timestamp"] for t in trades), 3600)
     if age_h is not None:
-        span = min(span, max(age_h * 3600, 6 * 3600))
+        span = min(span, max(age_h * 3600, 3600))
+    hours = span / 3600
     n = taker_sells(trades, yes_token)
-    out = {k: v * 86400 / span for k, v in n.items()}
+    out = {k: blend_rate(v, hours) for k, v in n.items()}
+    out["hours"] = round(hours, 1)
     _LOSS_CACHE[condition_id] = (now, out)
     return out
 
@@ -284,6 +309,7 @@ def score_by_loss(rows: list[dict], cfg, haircut: float = 0.8, workers: int = 8)
             return
         toks = {b[0] for b in r.get("buys") or []}
         r["sells_day"] = round(sum(s.get(t, 0.0) for t in toks), 1)
+        r["sells_hours"] = s.get("hours")
         r["exp_loss_day"] = round(expected_loss(r, s, fr, lps), 2)
         r["score_day"] = round(haircut * r["est_day"] - r["exp_loss_day"], 2)
     with ThreadPoolExecutor(max_workers=workers) as ex:

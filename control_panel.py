@@ -212,6 +212,8 @@ RULES = [
      "%: under 25% fill losses ran 2-3x the rewards (research, Dec 3)"),
     ("MAX_VOLUME_24H", "Picking markets", "Max 24h volume", "usd", 5000, True, 0,
      "$/day: busy markets fill us ~10 times a day; losses 2.9x rewards over $5k"),
+    ("MIN_AGE_H", "Picking markets", "Skip markets younger than", "num", 12, True, 0,
+     "hours since the market was created (first 4 h lost 4x their rewards; 12 h came out best, research Dec 8)"),
     ("SCORE_BY_LOSS", "Picking markets", "Rank by rewards minus expected fill loss (skip when losses win)",
      "flag", None, True, None, "score = 0.8 x est. $/day - expected loss from the market's taker sells in the last "
      "72 h (live Dec 3-5: fills ate all the rewards; research Dec 8)"),
@@ -2045,7 +2047,7 @@ class Panel:
         self.scan_lbl = ttk.Label(scf, text="", anchor="w")
         self.scan_lbl.pack(fill="x", pady=(0, 4))
         cols = [("pick", "", 26), ("market", "Market", 330), ("day", "Est. $/day", 85),
-                ("loss", "Exp. loss/day", 90), ("score", "Score $/day", 85), ("sells", "Sells/day", 70),
+                ("loss", "Exp. loss/day", 90), ("score", "Score $/day", 85), ("sells", "Sells/day (history)", 115),
                 ("cost", "Order cost", 80), ("share", "Est. share", 75), ("pool", "Pool $/day", 80),
                 ("min", "Min shares", 75), ("mincost", "Min cost", 70), ("mid", "Mid", 55),
                 ("vol", "Vol 24h", 80), ("depth", "Depth ±5c", 75), ("sides", "Sides", 190),
@@ -2779,7 +2781,8 @@ class Panel:
                 "✓" if picked else "", name, money(r["est_day"]) if isinstance(r.get("est_day"), (int, float)) else "-",
                 money(r["exp_loss_day"]) if isinstance(r.get("exp_loss_day"), (int, float)) else "-",
                 money(r["score_day"]) if isinstance(r.get("score_day"), (int, float)) else "-",
-                f"{r['sells_day']:g}" if isinstance(r.get("sells_day"), (int, float)) else "-",
+                (f"{r['sells_day']:g}" + (f" ({r['sells_hours']:g}h)" if isinstance(r.get("sells_hours"), (int, float))
+                                           else "")) if isinstance(r.get("sells_day"), (int, float)) else "-",
                 money(r.get("cost")), f"{r.get('share', 0):.1%}", money(r.get("pool_day")),
                 f"{r.get('min_size', 0):g}",
                 money(r["min_cost"]) if isinstance(r.get("min_cost"), (int, float)) else "-",
