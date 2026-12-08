@@ -387,7 +387,9 @@ class Feed:
                 fills.append({"order_id": m.get("order_id"), "token": str(m.get("asset_id", "")),
                               "side": str(m.get("side") or _flip(msg.get("side"))).upper(),
                               "size": _f(m.get("matched_amount")), "price": _f(m.get("price")),
-                              "market": msg.get("market"), "maker": True})
+                              "market": msg.get("market"), "maker": True,
+                              # the taker order that hit us (fills deep-dive: sweeps of 100+ shares)
+                              "taker_size": _f(msg.get("size"), None), "taker_price": _f(msg.get("price"), None)})
         else:
             fills.append({"order_id": msg.get("taker_order_id"), "token": str(msg.get("asset_id", "")),
                           "side": str(msg.get("side", "")).upper(), "size": _f(msg.get("size")),

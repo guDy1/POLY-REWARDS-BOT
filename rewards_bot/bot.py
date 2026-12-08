@@ -24,7 +24,7 @@ from . import history
 from . import scanner
 from .strategy import (Book, JumpGuard, QuoteSettings, RewardParams, desired_quotes, diff_orders, sides_info,
                        fit_exit_depth,
-                       estimate_share, exit_depth, our_q)
+                       estimate_share, exit_depth, level_sizes, our_q)
 
 
 REWARDS_EVERY_S = 60       # read rewards earned this often (2 calls; far under the rate limits)
@@ -134,6 +134,7 @@ class Bot:
         self.refused = False
         self.my_orders: dict[str, dict] = {}   # our resting orders: id -> {cid, side, until, token, price}
         self.fill_px: dict[str, tuple] = {}     # token -> (when, side, price) of our last known fill
+        self.markouts: list[tuple] = []          # (due, token, slug, outcome, price, after_s): bid/ask after a fill
         self.buy_hold: dict[str, dict] = {}    # cid -> {since, pos}: a buy filled, wait for it to show
         self.held = None              # live: shares per token at the last cycle (fill detection)
         self.held_entry = {}
@@ -1227,6 +1228,31 @@ class Bot:
             return f"swing {sw * 100:.0f}c in 1h (max {lim * 100:.0f}c)"
         return None
 
+    def token_top(self, info, name: str) -> tuple:
+        """(bid, ask) of one token from the live feed's Yes book, or (None, None)."""
+        if self.feed is None:
+            return None, None
+        try:
+            b, a = self.feed.top(info.yes_token)
+        except Exception:
+            return None, None
+        if name == "YES":
+            return b, a
+        return (round(1 - a, 4) if a is not None else None), (round(1 - b, 4) if b is not None else None)
+
+    def log_markouts(self, now: float | None = None):
+        """Bid / ask of a token 1 s, 10 s and 60 s after one of our buys filled (data for the next
+        analysis: how far the price falls right after a fill)."""
+        now = now or time.time()
+        due = [m for m in self.markouts if m[0] <= now]
+        if not due:
+            return
+        self.markouts = [m for m in self.markouts if m[0] > now]
+        for _t, _tok, info, name, price, after in due:
+            bid, ask = self.token_top(info, name)
+            self.log.event("fill_markout", market=info.slug, token=name, price=price, after_s=after,
+                           bid=bid, ask=ask)
+
     def feed_covers_quotes(self) -> bool:
         """True when the price feed is up and has a book for every market we quote; otherwise
         the REST fast check keeps running as before."""
@@ -1258,9 +1284,15 @@ class Bot:
             ours = f.get("order_id") in self.my_orders
             if f.get("maker") and not ours:
                 continue                            # not one of the orders this bot placed
+            bid, ask = self.token_top(info, name)
             self.log.event("fill_seen", market=info.slug, token=name, side=f.get("side"),
                            size=round(f.get("size") or 0, 4), price=f.get("price"),
-                           note="seen on the live feed: acting now")
+                           **({"taker_size": f["taker_size"]} if f.get("taker_size") is not None else {}),
+                           **({"taker_price": f["taker_price"]} if f.get("taker_price") is not None else {}),
+                           bid=bid, ask=ask, note="seen on the live feed: acting now")
+            if f.get("side") == "BUY":
+                for after in (1, 10, 60):
+                    self.markouts.append((now + after, f.get("token"), info, name, f.get("price"), after))
             if f.get("price") and f.get("side") in ("BUY", "SELL") and not (
                     f["side"] == "SELL" and self.fill_px.get(f["token"], (0, ""))[1] == "SELL"
                     and now - self.fill_px[f["token"]][0] < 60):     # a market sell's avg is better
@@ -1468,6 +1500,9 @@ class Bot:
             depth1 = min((exit_depth(book, t, 0.01) for t in sides), default=None)
             side_txt, side_why = sides_info(book, params, info.tick, yes_pos, no_pos, self.settings,
                                             info.min_order, wanted)
+            # Shares at our buy price and the 3 ticks under it (incl. ours once resting): queue ahead
+            # of us and the cushion under us, for the next fills analysis.
+            levels = {q.token: level_sizes(book, q.token, q.price, info.tick) for q in wanted if q.side == "BUY"}
             self.log.event("quote", market=info.slug, mid=round(book.mid, 4), pos_yes=yes_pos, pos_no=no_pos,
                            quotes=[f"{q.side} {q.token} {q.size:g}@{q.price:g}" for q in wanted],
                            cancelled=len(cancel), posted=len(post), ok=sum(1 for p in posted if p),
@@ -1483,6 +1518,7 @@ class Bot:
                            **({"no_entry": round(self.entry[info.no_token], 4)} if no_pos > 0.01
                               and self.entry.get(info.no_token) else {}),
                            **({"on_book": on_book} if on_book is not None else {}),
+                           **({"levels": levels} if levels else {}),
                            mode=self.mode)
 
         if self.client is not None and time.time() - self.last_rewards > REWARDS_EVERY_S:
@@ -1606,6 +1642,11 @@ class Bot:
                 end = t0 + max(1.0, self.cfg.loop_s)
                 self.last_fast = time.time()
                 while self.running and time.time() < end:
+                    if self.markouts:
+                        try:
+                            self.log_markouts()
+                        except Exception as e:
+                            self.log.event("markout_error", error=repr(e)[:200])
                     if self.stop_file.exists() or self.kill_file.exists() \
                             or self.pause_file.exists() != self.paused or self.settings_pending():
                         break                  # new settings: apply them and re-quote right away

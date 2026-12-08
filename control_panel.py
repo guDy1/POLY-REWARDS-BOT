@@ -212,6 +212,13 @@ RULES = [
      "%: under 25% fill losses ran 2-3x the rewards (research, Dec 3)"),
     ("MAX_VOLUME_24H", "Picking markets", "Max 24h volume", "usd", 5000, True, 0,
      "$/day: busy markets fill us ~10 times a day; losses 2.9x rewards over $5k"),
+    ("SCORE_BY_LOSS", "Picking markets", "Rank by rewards minus expected fill loss (skip when losses win)",
+     "flag", None, True, None, "score = 0.8 x est. $/day - expected loss from the market's taker sells in the last "
+     "72 h (live Dec 3-5: fills ate all the rewards; research Dec 8)"),
+    ("FILL_RATIO", "Picking markets", "  share of a market's taker sells that fill us", "pct", 25, True, None,
+     "% of taker sells of 5+ shares (live calibration)"),
+    ("LOSS_PER_SHARE", "Picking markets", "  loss per share of our order on such a fill", "cents", 3, True, None,
+     "cents (live fills lost 2.9c/share on average)"),
     ("MIN_VOLUME_24H", "Picking markets", "Min 24h volume", "usd", 100, False, 0,
      "$/day: skip markets that hardly trade"),
     ("MIN_BOOK_DEPTH", "Picking markets", "Thin-book floor", "usd", 250, True, 0,
@@ -2012,12 +2019,14 @@ class Panel:
                   foreground=self.GREY).pack(side="left", padx=(10, 0))
         self.holds_lbl = ttk.Label(fbar, text="", foreground="#2563eb")
         self.holds_lbl.pack(side="right")
+        # "nowpx", not "now": panels from v1.45 saved an 883 px width for an old text column "now",
+        # which pushed the current price off screen (Dec 8).
         cols = [("time", "Bought", 115), ("market", "Market", 290), ("token", "Token", 50),
-                ("size", "Shares", 60), ("price", "Buy price", 65), ("now", "Now", 55), ("cost", "Cost", 65),
+                ("size", "Shares", 60), ("price", "Buy price", 65), ("nowpx", "Price now", 70), ("cost", "Cost", 65),
                 ("value", "Value", 65), ("pnl", "P&L", 65), ("pnlpct", "P&L %", 60),
                 ("rew", "Est. rewards", 80), ("held", "Held for", 70), ("exit", "Exit order", 105),
                 ("auto", "Auto-sell", 300)]
-        self.fill_tree = self.make_tree("fills", fl, cols, right=("size", "price", "now", "cost", "value", "pnl",
+        self.fill_tree = self.make_tree("fills", fl, cols, right=("size", "price", "nowpx", "cost", "value", "pnl",
                                                                   "pnlpct", "rew", "held"),
                                         stretch=("market", "auto"))
         self.fill_recs = {}
@@ -2036,11 +2045,12 @@ class Panel:
         self.scan_lbl = ttk.Label(scf, text="", anchor="w")
         self.scan_lbl.pack(fill="x", pady=(0, 4))
         cols = [("pick", "", 26), ("market", "Market", 330), ("day", "Est. $/day", 85),
+                ("loss", "Exp. loss/day", 90), ("score", "Score $/day", 85), ("sells", "Sells/day", 70),
                 ("cost", "Order cost", 80), ("share", "Est. share", 75), ("pool", "Pool $/day", 80),
                 ("min", "Min shares", 75), ("mincost", "Min cost", 70), ("mid", "Mid", 55),
                 ("vol", "Vol 24h", 80), ("depth", "Depth ±5c", 75), ("sides", "Sides", 190),
                 ("age", "Age", 55), ("swing", "Swing 1h", 70), ("end", "Ends", 90)]
-        self.scan_tree = self.make_tree("scanner", scf, cols, right=("day", "cost", "share", "pool", "min",
+        self.scan_tree = self.make_tree("scanner", scf, cols, right=("day", "loss", "score", "sells", "cost", "share", "pool", "min",
                                                           "mincost", "mid", "vol", "depth", "age", "swing"),
                                         stretch=("market",))
         self.scan_tree.tag_configure("picked", foreground=self.GREEN)
@@ -2757,6 +2767,8 @@ class Panel:
             f"books read, {len(picks)} picked within ${data.get('budget', 0):g}."
             + (f"  Next scan ~{fmt_time(nxt, '%H:%M')}." if nxt else "")
             + "  Estimates are optimistic."
+            + ("  Ranked by score = 0.8 x est. $/day - expected fill loss." if any(
+                isinstance(r.get("score_day"), (int, float)) for r in data.get("candidates") or []) else "")
             + (f"\nOrange: good pools left out because their minimum order costs more than the "
                f"${data.get('per_market', 0):g} each market gets (their $/day is what a minimum "
                "order would earn). Fewer markets would fit them." if data.get("too_big") else "")))
@@ -2765,6 +2777,9 @@ class Panel:
             name = pretty_market(r.get("slug")) + (f"  ({r['skip']})" if r.get("skip") else "")
             tree.insert("", "end", iid=f"s{len(tree.get_children())}|{r.get('slug', '')}", values=(
                 "✓" if picked else "", name, money(r["est_day"]) if isinstance(r.get("est_day"), (int, float)) else "-",
+                money(r["exp_loss_day"]) if isinstance(r.get("exp_loss_day"), (int, float)) else "-",
+                money(r["score_day"]) if isinstance(r.get("score_day"), (int, float)) else "-",
+                f"{r['sells_day']:g}" if isinstance(r.get("sells_day"), (int, float)) else "-",
                 money(r.get("cost")), f"{r.get('share', 0):.1%}", money(r.get("pool_day")),
                 f"{r.get('min_size', 0):g}",
                 money(r["min_cost"]) if isinstance(r.get("min_cost"), (int, float)) else "-",
