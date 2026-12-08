@@ -32,7 +32,7 @@ import threading
 import time
 import tkinter as tk
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from tkinter import messagebox, ttk
 
 import docker_runner
@@ -46,7 +46,7 @@ ENV_FILE = os.path.join(BASE_DIR, ".env")
 
 WINDOWS = os.name == "nt"
 NO_WINDOW = 0x08000000 if WINDOWS else 0          # CREATE_NO_WINDOW
-LIVE_STATES = ("starting", "running", "paused")
+LIVE_STATES = ("starting", "running", "paused", "stop_exit")
 MAX_ROWS = 500
 LOG_ROTATE_BYTES = 5 * 1024 * 1024
 DURATIONS = {                                    # label -> seconds (0 = until Stop)
@@ -65,8 +65,15 @@ MODE_NAMES = {"dry": "DRY RUN", "live": "LIVE"}
 WHOLE_BALANCE = "Whole balance"
 
 
-HIST_EVERY_S = 15           # Trade history and the cards reload this often
-TRADE_EVENTS = ("fill", "fill_seen", "hedge_sell", "kill_sell", "position_stop_sell", "manual_close", "rewards")
+HIST_EVERY_S = 5            # Trade history, Fills and the cards reload this often (was 15 s)
+TRADE_EVENTS = ("fill", "fill_seen", "hedge_sell", "kill_sell", "position_stop_sell", "manual_close", "exit_sell",
+                "rewards")
+# Every time the panel shows is in this time zone (UTC-3, Brasilia), whatever the PC's clock says.
+# PANEL_UTC_OFFSET in .env changes it (hours, e.g. -3 or 1).
+try:
+    LOCAL_TZ = timezone(timedelta(hours=float(os.getenv("PANEL_UTC_OFFSET", "-3"))))
+except ValueError:
+    LOCAL_TZ = timezone(timedelta(hours=-3))
 DEFAULT_STOP = "10%"
 DEFAULT_MARKETS = "4"
 DEFAULT_HEDGE = "3 min"
@@ -130,9 +137,38 @@ def live_sizing(bankroll, markets=4, stop_loss=DEFAULT_STOP):
             "max_market_usd": round(max(0.0, bankroll - reserve) / markets, 2),
             "max_loss": stop_loss_usd(stop_loss, bankroll)}
 QUIET_EVENTS = ("quote",)
-# Reward estimates are shown as the bot computes them. On Dec 3 Polymarket paid about half of
-# the bot's estimate for the live run ($0.59 of $1.15); the 25% cut used before v1.26 is gone.
+# Reward estimates are calibrated to what Polymarket really counted (reward_calibration): the
+# bot's estimate is multiplied by earned / estimated over the last finished days. This is the
+# factor before there is a finished day to measure.
 REWARD_FACTOR = 1.0
+CALIB_DAYS = 7
+
+
+def reward_calibration(events, now=None):
+    """What Polymarket really counted vs the bot's estimate, over the last CALIB_DAYS finished UTC
+    days the bot quoted on: (factor, days used, estimated $, earned $), or None with no such day.
+    The estimate is each quote's est_reward_day over the time to the next quote of that market
+    (gaps over 2 minutes not counted); earned is the day's last "rewards" reading."""
+    now = now or time.time()
+    today = time.strftime("%Y-%m-%d", time.gmtime(now))
+    est, last = {}, {}
+    for q in sorted((e for e in events if e.get("event") == "quote"), key=lambda e: e.get("_epoch") or 0):
+        mk, t, r = q.get("market"), q.get("_epoch") or 0, q.get("est_reward_day")
+        if not mk or not isinstance(r, (int, float)):
+            continue
+        prev = last.get(mk)
+        if prev and 0 < t - prev[0] <= 120:
+            d = time.strftime("%Y-%m-%d", time.gmtime(prev[0]))
+            est[d] = est.get(d, 0.0) + prev[1] * (t - prev[0]) / 86400
+        last[mk] = (t, r)
+    earned = lifetime_paid(events)
+    days = sorted(d for d in est if d < today and est[d] >= 0.25 and d in earned)[-CALIB_DAYS:]
+    if not days:
+        return None
+    e, g = sum(est[d] for d in days), sum(earned[d] for d in days)
+    if e <= 0:
+        return None
+    return max(0.2, min(2.0, g / e)), len(days), e, g
 
 
 # ---------------------------- small helpers ----------------------------------
@@ -208,11 +244,12 @@ RULES = [
     ("MIN_HOURS_TO_END", "Risk", "Stop quoting before a market's end", "num", 48, True, 0, "hours"),
     ("ORDER_TTL_S", "Risk", "Orders expire by themselves after", "num", 300, True, None,
      "seconds (renewed while the bot runs)"),
-    ("FAST_CHECK_S", "Risk", "Fast price check every", "num", 0.5, True, 0, "seconds, between cycles"),
+    ("FAST_CHECK_S", "Risk", "Fast price check every", "num", 0.25, True, 0,
+     "seconds, between cycles (0.25 at least: Polymarket allows 50 book reads a second; 0.25 s uses 4)"),
     ("STREAM", "Risk", "Live websocket feeds (prices and our fills)", "flag", None, True, None,
      "off: REST checks only"),
     ("TICK_LOG", "Risk", "Log every trade and best-price change of our markets", "flag", None, True, None,
-     "state\\ticks\\, one file a day, 14 days kept: data to test pulling the bid before a sweep"),
+     "state\\ticks\\, one file a day, kept for good: data to test pulling the bid before a sweep"),
 ]
 RULE_SCALE = {"pct": 100.0, "cents": 100.0}
 
@@ -358,7 +395,7 @@ OLD_MODES = ["Dry run (log only)"]
 SHARED = {"BANKROLL": "25", "RESERVE": "1", "MAX_MARKETS": "4", "MAX_MARKET_USD": "6",
           "MAX_LOSS": "2.5",
           # look for price jumps every 0.5 s instead of 2 s (one batched book read per look)
-          "FAST_CHECK_S": "0.5"}
+          "FAST_CHECK_S": "0.25"}
 PROFILES = [
     # Live first: it is the one that matters. The only tab with live trading, and it only
     # trades live: two live bots on one wallet would cancel each other's orders.
@@ -574,6 +611,162 @@ def human_duration(secs):
     return f"{s}s"
 
 
+_DUR = re.compile(r"(?:(\d+)d)?\s*(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?")
+_DATE_FMTS = ("%a %d %b %Y", "%d %b %Y %H:%M", "%d %b %Y %H:%M:%S", "%d %b %H:%M:%S", "%d %b %H:%M", "%Y-%m-%d", "%d %b %Y")
+
+
+def sort_key(text):
+    """How a table cell sorts: numbers, money, %, durations and dates by value, then text; blanks
+    and "-" last. (0, number) / (1, text) / (2, 0)."""
+    t = str(text).strip()
+    if t in ("", "-", "?", "…", "none"):
+        return (2, 0.0)
+    c = t.replace("$", "").replace(",", "").replace("%", "").replace("+", "").replace("×", "")
+    for pre in ("now ", "sell "):
+        if c.startswith(pre):
+            c = c[len(pre):]
+    try:
+        return (0, float(c))
+    except ValueError:
+        pass
+    m = _DUR.fullmatch(t)
+    if m and any(m.groups()):
+        d, h, mi, se = (int(x or 0) for x in m.groups())
+        return (0, float(d * 86400 + h * 3600 + mi * 60 + se))
+    for fmt in _DATE_FMTS:
+        try:
+            d = datetime.strptime(t, fmt)
+        except ValueError:
+            continue
+        return (0, (d if "%Y" in fmt else d.replace(year=2000)).timestamp())
+    m = re.match(r"^([+-]?\d+(?:\.\d+)?)\s*\(", c)
+    if m:
+        return (0, float(m.group(1)))
+    return (1, t.lower())
+
+
+_SORTS = {}            # str(tree) -> [(column, descending)]
+
+
+def apply_sort(tree):
+    """Put a table's rows in its chosen order (click a heading; Alt- or Shift-click adds another
+    key). Rows tagged "total" stay at the bottom. Called after every refresh of the table."""
+    spec = _SORTS.get(str(tree))
+    if not spec:
+        return
+    items = list(tree.get_children(""))
+    cols = list(tree["columns"])
+    pinned = [i for i in items if "total" in (tree.item(i, "tags") or ())]
+    rows = [i for i in items if i not in pinned]
+    vals = {i: tree.item(i, "values") for i in rows}
+
+    def cell(i, c):
+        v = vals[i]
+        k = cols.index(c)
+        return v[k] if k < len(v) else ""
+    for c, desc in reversed(spec):
+        if c not in cols:
+            continue
+        keyed = [(sort_key(cell(i, c)), i) for i in rows]
+        have = [x for x in keyed if x[0][0] < 2]
+        blank = [i for k, i in keyed if k[0] == 2]
+        have.sort(key=lambda x: x[0], reverse=desc)
+        rows = [i for _, i in have] + blank
+    new = rows + pinned
+    if new != items:
+        for n, i in enumerate(new):
+            tree.move(i, "", n)
+
+
+def enable_columns(tree, name, path):
+    """Drag a heading onto another to move that column; click a heading to sort by it (again:
+    reverse, a third time: off); Alt- or Shift-click adds it as the next sort key. Order and
+    sort are remembered in `path` ("<name>:order", "<name>:sort")."""
+    all_cols = list(tree["columns"])
+    titles = {c: tree.heading(c, "text") for c in all_cols}
+    data = read_json(path)
+    order = data.get(name + ":order")
+    if isinstance(order, list) and sorted(order) == sorted(all_cols):
+        tree["displaycolumns"] = order
+    saved = data.get(name + ":sort")
+    _SORTS[str(tree)] = [(c, bool(d)) for c, d in saved if c in all_cols] \
+        if isinstance(saved, list) and all(isinstance(x, list) and len(x) == 2 for x in saved) else []
+    drag = {}
+
+    def save(key, value):
+        d = read_json(path)
+        d[key] = value
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(d, f)
+        except OSError:
+            pass
+
+    def titles_now():
+        spec = _SORTS.get(str(tree)) or []
+        for c in all_cols:
+            mark = ""
+            for n, (sc, desc) in enumerate(spec):
+                if sc == c:
+                    mark = (" ▼" if desc else " ▲") + (str(n + 1) if len(spec) > 1 else "")
+            tree.heading(c, text=titles[c] + mark)
+
+    def shown():
+        d = list(tree["displaycolumns"])
+        return all_cols if d in (["#all"], []) else d
+
+    def col_at(x):
+        c = tree.identify_column(x)            # "#n" counts the shown columns
+        try:
+            return shown()[int(c[1:]) - 1]
+        except (ValueError, IndexError):
+            return None
+
+    def press_heading(e):
+        drag.clear()
+        if tree.identify_region(e.x, e.y) == "heading":
+            drag["col"], drag["x"] = col_at(e.x), e.x
+
+    def drop_heading(e):
+        src, x0 = drag.pop("col", None), drag.pop("x", e.x)
+        if not src or tree.identify_region(e.x, e.y) != "heading":
+            return
+        dst = col_at(e.x)
+        if dst == src and abs(e.x - x0) < 6:       # a click: sort
+            add = bool(e.state & (0x20000 if WINDOWS else 0x8)) or bool(e.state & 0x1)
+            spec = list(_SORTS.get(str(tree)) or [])
+            have = [n for n, (c, _d) in enumerate(spec) if c == src]
+            if add:
+                if have:
+                    spec[have[0]] = (src, not spec[have[0]][1])
+                else:
+                    spec.append((src, False))
+            elif have and len(spec) == 1:
+                spec = [] if spec[0][1] else [(src, True)]       # ascending -> descending -> off
+            elif have and have[0] == 0:
+                spec = [(src, not spec[0][1])]
+            else:
+                spec = [(src, False)]
+            _SORTS[str(tree)] = spec
+            save(name + ":sort", [list(x) for x in spec])
+            titles_now()
+            apply_sort(tree)
+            return
+        if not dst or dst == src:
+            return
+        cols = shown()
+        i_src, i_dst = cols.index(src), cols.index(dst)
+        cols.pop(i_src)
+        cols.insert(i_dst, src)                # right of dst when moving right, else left of it
+        tree["displaycolumns"] = cols
+        save(name + ":order", cols)
+
+    tree.bind("<ButtonPress-1>", press_heading, add="+")
+    tree.bind("<ButtonRelease-1>", drop_heading, add="+")
+    titles_now()
+
+
 def tail_lines(path, n=1, nbytes=8192):
     try:
         with open(path, "rb") as f:
@@ -607,9 +800,42 @@ def fmt_time(epoch, fmt="%d %b %H:%M:%S"):
     if not epoch:
         return "?"
     try:
-        return datetime.fromtimestamp(epoch).strftime(fmt)
+        return datetime.fromtimestamp(epoch, LOCAL_TZ).strftime(fmt)
     except (OverflowError, OSError, ValueError):
         return "?"
+
+
+def local_day(epoch):
+    """The panel's day (UTC-3) of a time, as 2026-12-04."""
+    return fmt_time(epoch, "%Y-%m-%d")
+
+
+def now_local():
+    return datetime.now(LOCAL_TZ)
+
+
+_ISO_Z = re.compile(r"\b(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d(?::\d\d)?)(?:\.\d+)?Z")
+_HM_Z = re.compile(r"\b(\d\d):(\d\d)Z\b")
+
+
+def localize_text(text):
+    """Times the bot writes in UTC ("2026-12-04T03:47:55Z", "14:05Z") shown in the panel's zone."""
+    if not isinstance(text, str) or "Z" not in text:
+        return text
+
+    def iso(m):
+        sec = len(m.group(2)) > 5
+        return fmt_time(to_epoch(f"{m.group(1)}T{m.group(2)}Z"), "%d %b %H:%M:%S" if sec else "%d %b %H:%M")
+
+    def hm(m):
+        now = datetime.now(timezone.utc)
+        t = now.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
+        if (t - now).total_seconds() > 12 * 3600:        # "23:50Z" written just before midnight
+            t -= timedelta(days=1)
+        elif (now - t).total_seconds() > 12 * 3600:
+            t += timedelta(days=1)
+        return fmt_time(t.timestamp(), "%H:%M")
+    return _HM_Z.sub(hm, _ISO_Z.sub(iso, text))
 
 
 def money(v, sign=False):
@@ -861,6 +1087,7 @@ def session_summary(state_dir):
     mode, fills, buys, paid, first_set = "", 0, 0, {}, None
     hedges = kills = 0
     transfers = []                   # (epoch, usdc): deposits (+) and withdrawals (-) the bot found
+    fill_days = {}                   # panel day -> [fills, buys]
     quoted = set()
     minutes = {}                     # minute -> {market: $ tied up}, for the average deployed
     try:
@@ -878,6 +1105,9 @@ def session_summary(state_dir):
                 elif ev == "fill":
                     fills += 1
                     buys += r.get("side") == "BUY"
+                    fd = fill_days.setdefault(local_day(to_epoch(r.get("ts"))), [0, 0])
+                    fd[0] += 1
+                    fd[1] += r.get("side") == "BUY"
                 elif ev == "rewards":
                     paid[r.get("date", "?")] = paid_total(r.get("data"))
                 elif ev == "bankroll_set" and first_set is None:
@@ -932,6 +1162,7 @@ def session_summary(state_dir):
             "start_equity": start_eq, "end_equity": rows[-1][2], "pnl": pnl, "rewards": rewards,
             "start_cash": rows[0][1], "end_cash": rows[-1][1],
             "transfers": transfers, "deposits": sum(x[1] for x in transfers),
+            "eq_days": equity_days(rows), "fill_days": fill_days,
             "rewards_kind": "earned" if paid else "-",
             "total": total, "fills": fills, "buys": buys, "paid_days": paid,
             "roi": total / start_eq if start_eq > 0 else None,
@@ -967,7 +1198,77 @@ def transfer_rows(sess):
     return rows, net
 
 
-HISTORY_EVENTS = ("hedge_sell", "kill_sell", "position_stop_sell", "manual_close", "fill", "quote", "rewards")
+def fmt_day(d):
+    """2026-12-04 -> "Fri 04 Dec 2026"."""
+    try:
+        return datetime.strptime(d, "%Y-%m-%d").strftime("%a %d %b %Y")
+    except ValueError:
+        return d
+
+
+def equity_days(rows):
+    """{panel day: (P&L change that day, equity at the day's last row)} from equity.csv rows
+    [(epoch, cash, equity, pnl)]: each change between two rows counts on the later row's day (the
+    P&L column, so deposits the bot found don't count). The first row's P&L counts on its day."""
+    out = {}
+    if rows:
+        out[local_day(rows[0][0])] = (rows[0][3], rows[0][2])
+    for (_t0, _c0, _e0, p0), (t1, _c1, e1, p1) in zip(rows, rows[1:]):
+        d = local_day(t1)
+        ch, _ = out.get(d, (0.0, e1))
+        out[d] = (ch + p1 - p0, e1)
+    return out
+
+
+def daily_rows(sessions, received=None):
+    """The Results "By day" table, newest first: per panel day (UTC-3) the trading P&L (the
+    session P&L's change, which leaves out deposits the bot found, minus reward payouts that
+    landed that day), rewards earned
+    (Polymarket's day, UTC) and received for it, fills and buys, and equity at the day's end."""
+    days = {}
+
+    def day(d):
+        return days.setdefault(d, {"day": d, "eq_change": 0.0, "transfers": 0.0, "payouts": 0.0,
+                                   "earned": 0.0, "received": 0.0, "fills": 0, "buys": 0, "end_equity": None})
+    for sm in sessions:
+        eqd = dict(sm.get("eq_days") or {})
+        # The session's P&L can differ from its rows' changes (a pre-v1.20 baseline without the
+        # shares held, fixed in session_summary / all_sessions): the difference counts on its first day.
+        if eqd and "pnl_base" in sm:
+            first = min(eqd)
+            fix = sm["pnl_base"] - sum(ch for ch, _ in eqd.values())
+            eqd[first] = (eqd[first][0] + fix, eqd[first][1])
+        for d, (ch, end) in eqd.items():
+            x = day(d)
+            x["eq_change"] += ch
+            x["end_equity"] = end
+        for t, u, *_ in sm.get("transfers") or []:
+            day(local_day(t))["transfers"] += u
+        for d, (n, b) in (sm.get("fill_days") or {}).items():
+            day(d)["fills"] += n
+            day(d)["buys"] += b
+    earned = {}
+    for sm in sessions:                       # a day's latest total (later sessions read it later)
+        for d, v in (sm.get("paid_days") or {}).items():
+            earned[d] = max(earned.get(d, 0.0), v)
+    for d, v in earned.items():
+        day(d)["earned"] = v
+    for ts, u in received or []:
+        if any(sm["start"] <= ts <= sm["end"] + 60 for sm in sessions):
+            day(local_day(ts))["payouts"] += u     # cash the equity rows saw that day (not trading)
+        day(payout_day(ts))["received"] += u       # for the day it was earned
+    out = []
+    for d in sorted(days, reverse=True):
+        x = days[d]
+        x["trading"] = x["eq_change"] - x["payouts"]
+        x["total"] = x["trading"] + x["earned"]
+        if any(abs(x[k]) >= 0.005 for k in ("trading", "earned", "received", "transfers")) or x["fills"]:
+            out.append(x)
+    return out
+
+
+HISTORY_EVENTS = ("hedge_sell", "kill_sell", "position_stop_sell", "manual_close", "exit_sell", "fill", "quote",
+                  "rewards")
 
 
 _EVENT_CACHE = {}          # events file -> (bytes read, records): each reload reads only what is new
@@ -1072,6 +1373,7 @@ def build_history(profile):
             pass
         out["start"] = session_start(profile, out["sessions"])
         out["session_paid"] = session_paid(events, out["start"])
+        out["calib"] = reward_calibration(events)
         addr = wallet_address(profile)
         if not addr:
             out["error"] = "Start the live bot once so the panel learns the wallet address."
@@ -1118,6 +1420,8 @@ def all_sessions(profile):
             if cur["per_h"] is not None:
                 cur["per_h"] = cur["total"] / (cur["secs"] / 3600)
     split_rewards(out)
+    for sm in out:
+        sm["pnl_base"] = sm["pnl"]           # before exclude_payouts: what the By-day table splits
     return out
 
 
@@ -1216,6 +1520,32 @@ def open_buy_fills(fills, wallet_open=None):
             out.append((f, round(n, 4), now))
     out.sort(key=lambda x: x[0].get("_epoch") or 0, reverse=True)
     return out
+
+
+def open_position_rows(fills, wallet_open=None):
+    """The Fills tab's rows: [{t, slug, token, size, buy, now, est_rewards}], newest first. From the
+    wallet's open positions (Polymarket's record, so shares bought while the bot restarted or by
+    hand show too); before that has loaded, from the bot's own fill log."""
+    if wallet_open is not None:
+        rows = [{"t": r.get("opened"), "slug": r.get("slug"), "token": str(r.get("token", "")).upper(),
+                 "size": r.get("size") or 0.0, "buy": r.get("buy"), "now": r.get("now_price"),
+                 "est_rewards": r.get("est_rewards")} for r in wallet_open]
+    else:
+        rows = [{"t": f.get("_epoch"), "slug": f.get("market"), "token": str(f.get("token", "")).upper(),
+                 "size": n, "buy": f.get("price"), "now": now, "est_rewards": None}
+                for f, n, now in open_buy_fills(fills)]
+    rows.sort(key=lambda r: r.get("t") or 0, reverse=True)
+    return rows
+
+
+def exit_order_text(q, token):
+    """Our resting sell of that token in the market's last quote ("sell 26 @ 0.29"), or "-"."""
+    for o in (q.get("on_book") if isinstance(q.get("on_book"), list) else q.get("quotes")) or []:
+        parts = str(o).split(" ")
+        if len(parts) == 3 and parts[0] == "SELL" and parts[1] == token and "@" in parts[2]:
+            n, _, px = parts[2].partition("@")
+            return f"sell {n} @ {px}"
+    return "-"
 
 
 def rewards_received(activity):
@@ -1417,7 +1747,21 @@ def describe(rec):
         details = ("holding by hand, no automatic sells: " + "; ".join(
             f"{pretty_market(k.rpartition('|')[0])} {k.rpartition('|')[2]}" for k in held)) if held \
             else "every position back to normal hedging"
-    elif ev in ("kill_sell", "position_stop_sell", "hedge_sell", "manual_close"):
+    elif ev == "small_exit":
+        details = (f"{rec.get('token')} {rec.get('size')} bought at {rec.get('entry')}: under the 5-share order "
+                   f"minimum, so no resting sell; selling at the bid {rec.get('bid')} (entry + exit edge)")
+    elif ev == "market_blocked":
+        details = "blocked by hand (Avoid this market): no new buys; shares held are still sold"
+    elif ev == "stop_loss_cleared":
+        details = (f"started again after the stop-loss: the limit (-{money(rec.get('max_loss'))}) now counts "
+                   f"from the P&L at this moment ({money(rec.get('pnl'), True)})")
+    elif ev == "stop_loss_done":
+        details = "nothing held any more: the bot stops (press Start to trade again)"
+    elif ev == "STOP_LOSS":
+        details = (f"equity {money(rec.get('equity'))}, P&L {money(rec.get('pnl'), True)}: all orders cancelled, "
+                   f"no new buys; shares held are still sold (exit sell, hedge, big-drop hold), then the bot "
+                   f"stops")
+    elif ev in ("kill_sell", "position_stop_sell", "hedge_sell", "manual_close", "exit_sell"):
         if rec.get("ok"):
             avg = rec.get("avg_price")
             details = (f"sold {rec.get('size')} {rec.get('outcome', '')} at "
@@ -1444,9 +1788,12 @@ def describe(rec):
              "buy_filled_wait": "Buy filled, waiting", "fill_seen": "Fill (live feed)", "feed": "Live feed",
              "feed_check_error": "Live feed error", "manual_close": "Closed by hand: market sell",
              "deposit": "Deposit", "withdrawal": "Withdrawal", "no_hedge": "Don't hedge",
-             "hedge_held": "Big drop: holding", "hold_result": "Big-drop hold: result"}
+             "hedge_held": "Big drop: holding", "hold_result": "Big-drop hold: result",
+             "small_exit": "Small position: sell at +1c", "exit_sell": "Exit: sold at +1c",
+             "market_blocked": "Market blocked", "stop_loss_cleared": "Stop-loss cleared",
+             "stop_loss_done": "Stop-loss: all sold"}
     return (fmt_time(rec["_epoch"]), names.get(ev, ev), pretty_market(rec["market"])
-            if rec.get("market") else "", details)
+            if rec.get("market") else "", localize_text(details))
 
 
 # ---------------------------- the window -------------------------------------
@@ -1454,7 +1801,7 @@ class Panel:
     COLORS = {"running": "#1e8e3e", "paused": "#d97706", "starting": "#1a73e8",
               "stopping": "#1a73e8", "stopped": "#5f6368", "crashed": "#c5221f",
               "external": "#1e8e3e", "stale": "#c5221f", "stop_loss": "#c5221f",
-              "setup": "#1a73e8"}
+              "stop_exit": "#c5221f", "setup": "#1a73e8"}
     GREEN, RED, GREY = "#1e8e3e", "#c5221f", "#5f6368"
 
     def __init__(self, app, parent, profile):
@@ -1659,22 +2006,29 @@ class Panel:
         self.close_btn.pack(side="left", padx=(8, 0))
         self.hold_btn = ttk.Button(fbar, text="Don't hedge (keep holding)", command=self.toggle_no_hedge)
         self.hold_btn.pack(side="left", padx=(6, 0))
+        ttk.Button(fbar, text="Avoid this market", command=lambda: self.avoid_market(self.fill_tree)).pack(
+            side="left", padx=(6, 0))
         ttk.Label(fbar, text="Kill switch and stop-loss still apply to held positions.",
                   foreground=self.GREY).pack(side="left", padx=(10, 0))
         self.holds_lbl = ttk.Label(fbar, text="", foreground="#2563eb")
         self.holds_lbl.pack(side="right")
-        cols = [("time", "Bought", 130), ("market", "Market", 380), ("token", "Token", 60),
-                ("price", "Buy price", 70), ("size", "Shares held", 85),
-                ("value", "Cost", 90), ("auto", "Auto-sell", 110), ("now", "Now", 260)]
-        self.fill_tree = self.make_tree("fills", fl, cols, right=("price", "size", "value"),
-                                        stretch=("market", "now"))
+        cols = [("time", "Bought", 115), ("market", "Market", 290), ("token", "Token", 50),
+                ("size", "Shares", 60), ("price", "Buy price", 65), ("now", "Now", 55), ("cost", "Cost", 65),
+                ("value", "Value", 65), ("pnl", "P&L", 65), ("pnlpct", "P&L %", 60),
+                ("rew", "Est. rewards", 80), ("held", "Held for", 70), ("exit", "Exit order", 105),
+                ("auto", "Auto-sell", 300)]
+        self.fill_tree = self.make_tree("fills", fl, cols, right=("size", "price", "now", "cost", "value", "pnl",
+                                                                  "pnlpct", "rew", "held"),
+                                        stretch=("market", "auto"))
         self.fill_recs = {}
         self.fill_tree.tag_configure("BUY", foreground=self.GREEN)
         self.fill_tree.tag_configure("SELL", foreground=self.RED)
         self.fill_tree.tag_configure("held", foreground="#2563eb")
         self.fill_tree.bind("<<TreeviewSelect>>", lambda _e: self.sync_fill_buttons(), add="+")
-        self.fill_empty = ttk.Label(self.fill_tree, text="No open positions from fills. Closed "
-                                    "trades are in the Trade history tab.", foreground=self.GREY)
+        self.fill_tree.tag_configure("win", foreground=self.GREEN)
+        self.fill_tree.tag_configure("loss", foreground=self.RED)
+        self.fill_empty = ttk.Label(self.fill_tree, text="No open positions. Closed trades are in the "
+                                    "Trade history tab.", foreground=self.GREY)
 
         # scanner
         scf = ttk.Frame(nb, padding=(0, 6, 0, 0))
@@ -1698,8 +2052,17 @@ class Panel:
         # trade history
         thf = ttk.Frame(nb, padding=(0, 6, 0, 0))
         nb.add(thf, text="  Trade history  ")
-        self.hist_lbl = ttk.Label(thf, text="Loading...", anchor="w")
-        self.hist_lbl.pack(fill="x", pady=(0, 4))
+        hbar = ttk.Frame(thf)
+        hbar.pack(fill="x", pady=(0, 4))
+        ttk.Button(hbar, text="Avoid this market", command=lambda: self.avoid_market(self.hist_tree)).pack(
+            side="right")
+        self.blocked_btn = ttk.Button(hbar, text="Blocked markets…", command=self.show_blocked)
+        self.blocked_btn.pack(side="right", padx=(0, 6))
+        nb_blocked = read_json(os.path.join(self.p.dir, "blocked_markets.json"))
+        if isinstance(nb_blocked, dict) and nb_blocked:
+            self.blocked_btn.config(text=f"Blocked markets ({len(nb_blocked)})…")
+        self.hist_lbl = ttk.Label(hbar, text="Loading...", anchor="w")
+        self.hist_lbl.pack(side="left", fill="x")
         cols = [("closed", "Closed", 120), ("market", "Market", 320), ("token", "Token", 55),
                 ("shares", "Shares", 65), ("buy", "Bought at", 70), ("sell", "Sold at", 70),
                 ("how", "How it closed", 190), ("held", "Held for", 80), ("pnl", "P&L", 80),
@@ -1919,53 +2282,8 @@ class Panel:
             {k: tree.column(k, "width") for k in tree["columns"]}), add="+")
         tree.bind("<ButtonRelease-1>", release, add="+")
 
-        # Drag a column's heading onto another to move it there; the order is remembered
-        # (column_widths.json, "<table>:order").
-        all_cols = list(tree["columns"])
-        order = read_json(self.widths_path()).get(name + ":order")
-        if isinstance(order, list) and sorted(order) == sorted(all_cols):
-            tree["displaycolumns"] = order
-        drag = {}
-
-        def shown():
-            d = list(tree["displaycolumns"])
-            return all_cols if d in (["#all"], []) else d
-
-        def col_at(x):
-            c = tree.identify_column(x)            # "#n" counts the shown columns
-            try:
-                return shown()[int(c[1:]) - 1]
-            except (ValueError, IndexError):
-                return None
-
-        def press_heading(e):
-            drag.clear()
-            if tree.identify_region(e.x, e.y) == "heading":
-                drag["col"] = col_at(e.x)
-
-        def drop_heading(e):
-            src = drag.pop("col", None)
-            if not src or tree.identify_region(e.x, e.y) != "heading":
-                return
-            dst = col_at(e.x)
-            if not dst or dst == src:
-                return
-            cols = shown()
-            i_src, i_dst = cols.index(src), cols.index(dst)
-            cols.pop(i_src)
-            cols.insert(i_dst, src)                # right of dst when moving right, else left of it
-            tree["displaycolumns"] = cols
-            data = read_json(self.widths_path())
-            data[name + ":order"] = cols
-            try:
-                os.makedirs(self.p.dir, exist_ok=True)
-                with open(self.widths_path(), "w", encoding="utf-8") as f:
-                    json.dump(data, f)
-            except OSError:
-                pass
-
-        tree.bind("<ButtonPress-1>", press_heading, add="+")
-        tree.bind("<ButtonRelease-1>", drop_heading, add="+")
+        # Drag a heading to move its column, click it to sort (column_widths.json)
+        enable_columns(tree, name, self.widths_path())
         if "market" in [c[0] for c in cols]:
             self.link_market_column(tree)
         return tree
@@ -2107,6 +2425,7 @@ class Panel:
             "external": f"●  RUNNING{tag} (started outside the panel)",
             "stale": "?  NOT RESPONDING",
             "stop_loss": "✖  STOPPED BY THE STOP-LOSS",
+            "stop_exit": "✖  STOP-LOSS: no new buys, selling the shares held",
         }
         self.state_lbl.config(text=titles[mode], fg=self.COLORS[mode])
         self.app.show_tab_state(self, mode)
@@ -2143,9 +2462,15 @@ class Panel:
                       "The numbers below are live; Stop will end it.")
         elif mode == "stop_loss":
             s = read_json(self.p.state_file)
-            detail = (f"Stopped at {s.get('stopped_at', '?')} with equity "
+            detail = (f"Stopped at {localize_text(str(s.get('stopped_at', '?')))} with equity "
                       f"{money(s.get('stop_equity'))} (start {money(s.get('start_equity'))}). "
-                      "Press 'Reset session…' to archive this run and start fresh.")
+                      "Press Start to trade again in this session (the limit then counts from the "
+                      "P&L at that moment), or Reset session… to start a new one.")
+        elif mode == "stop_exit":
+            s = read_json(self.p.state_file)
+            detail = (f"The stop-loss fired at {localize_text(str(s.get('stopped_at', '?')))}: no new buys. "
+                      "Shares held are still sold (exit sell, hedge, big-drop hold); the bot stops once "
+                      "none are left. Press Start to trade again now.")
         elif mode == "crashed":
             detail = f"Error: {st.get('error', '?')}  (see Open log). Press Start to try again."
         else:
@@ -2165,9 +2490,9 @@ class Panel:
             line = "Last log line: " + (last[0] if last else "")
         self.log_lbl.config(text=line[:220])
 
-        live = mode in ("running", "paused", "starting", "stale")
+        live = mode in ("running", "paused", "starting", "stale", "stop_exit")
         idle = mode in ("stopped", "crashed")
-        self.start_btn.state(["!disabled"] if idle else ["disabled"])
+        self.start_btn.state(["!disabled"] if idle or mode in ("stop_loss", "stop_exit") else ["disabled"])
         # Run for / Bankroll / Stop-loss / Position stop can be changed while the bot runs: the
         # change reaches it within a second (see push_settings). Only the mode needs a restart.
         editable = idle or mode in ("running", "paused", "stale", "external")
@@ -2189,6 +2514,8 @@ class Panel:
         self.render_markets()
         self.render_scanner()
         self.render_history()
+        for t in (self.mk_tree, self.fill_tree, self.scan_tree, self.hist_tree, self.ev_tree):
+            apply_sort(t)
 
         # a polite stop that is taking too long -> offer to force it
         if mode == "stopping" and self.stop_requested_at \
@@ -2254,13 +2581,16 @@ class Panel:
             trading = pnl
         paid_days = dict(self.hist.get("session_paid") or {}) if self.hist is not None else {}
         paid = sum(paid_days.values()) if self.hist is not None else None
-        est = sum(REWARD_FACTOR * (m["quote"] or {}).get("est_reward_day", 0)
+        calib = (self.hist or {}).get("calib") if self.hist is not None else None
+        est = sum(self.reward_factor() * (m["quote"] or {}).get("est_reward_day", 0)
                   for m in self.feed.markets.values()
                   if (m["status"] or ("",))[0] == "quoting" and m["quote"])
         hours = self.clock.secs / 3600
         per_h = f"{money(paid / hours)}/h earned" if paid is not None and hours >= 0.1 else "-/h earned"
         show("rewards", paid if paid is not None else ("-" if self.hist is not None else "…"),
-             f"this session · {per_h} · est. {money(est)}/day now", signed=False,
+             f"this session · {per_h} · est. {money(est)}/day now"
+             + (f" (×{calib[0]:.2f}: what Polymarket paid vs estimated, last {calib[1]} "
+                f"day{'s' * (calib[1] != 1)})" if calib else ""), signed=False,
              color=self.GREEN if paid else self.GREY)
         got = self.hist.get("received") if self.hist is not None else None   # payouts (stop-loss)
         total = trading + (paid or 0) if isinstance(trading, (int, float)) else None
@@ -2288,7 +2618,12 @@ class Panel:
             # Reward payouts sent to the wallet this session raise equity but give no stop-loss
             # room: the bot takes them out too (v1.40).
             payouts = sum(u for ts, u in (got or []) if start is not None and ts >= start)
-            room = max(0.0, max_loss + pnl - payouts)
+            floor = read_json(self.p.state_file).get("stop_floor") or 0.0   # after Start past a stop
+            try:
+                floor = float(floor)
+            except (TypeError, ValueError):
+                floor = 0.0
+            room = max(0.0, max_loss + pnl - payouts - floor)
             pct = 100 * room / max_loss if max_loss else 0
             color = self.GREEN if pct > 50 else "#d97706" if pct > 20 else self.RED
             show("stop", f"${room:,.2f}", "",
@@ -2357,22 +2692,16 @@ class Panel:
         tree = self.hist_tree
         tree.delete(*tree.get_children())
         mids = {slug: (m.get("quote") or {}).get("mid") for slug, m in self.feed.markets.items()}
+        k = self.reward_factor()
         i = 0
         unreal = value = 0.0
-        for r in h["open"]:
+        for r in h["open"]:                            # open positions are in the Fills tab
             px = r.get("now_price")
             if px is None and isinstance(mids.get(r["slug"]), (int, float)):
                 px = mids[r["slug"]] if r["token"] == "YES" else 1 - mids[r["slug"]]
-            pnl = r["size"] * (px - r["buy"]) if px is not None else None
-            if pnl is not None:
-                unreal += pnl
+            if px is not None:
+                unreal += r["size"] * (px - r["buy"])
                 value += r["size"] * px
-            tree.insert("", "end", iid=f"h{i}|{r['slug']}", tags=("open",), values=(
-                "open", pretty_market(r["slug"]), r["token"], f"{r['size']:g}", f"{r['buy']:g}",
-                f"now {px:g}" if px is not None else "-", "still held",
-                human_duration(time.time() - r["opened"]), money(pnl, True) if pnl is not None else "-",
-                money(r.get("est_rewards"))))
-            i += 1
         total = wins = 0
         for r in h["closed"]:
             total += r["pnl"]
@@ -2382,14 +2711,17 @@ class Panel:
                         values=(fmt_time(r["closed"], "%d %b %H:%M"), pretty_market(r["slug"]), r["token"],
                                 f"{r['size']:g}", f"{r['buy']:g}", f"{r['sell']:g}", r["how"],
                                 human_duration((r["closed"] or 0) - (r["opened"] or 0)),
-                                money(r["pnl"], True), money(r.get("est_rewards"))))
+                                money(r["pnl"], True),
+                                money(k * r["est_rewards"]) if isinstance(r.get("est_rewards"), (int, float))
+                                else "-"))
             i += 1
         n = len(h["closed"])
-        rew = sum(r.get("est_rewards") or 0 for r in h["closed"])
+        rew = k * sum(r.get("est_rewards") or 0 for r in h["closed"])
         txt = (f"{n} closed trade{'s' * (n != 1)}: {wins} won, {n - wins} lost or flat, total "
                f"{money(total, True)} (est. rewards while quoting them {money(rew)})")
         if h["open"]:
-            txt += f"  ·  {len(h['open'])} open, worth {money(value)} ({money(unreal, True)} so far)"
+            txt += (f"  ·  {len(h['open'])} open, worth {money(value)} ({money(unreal, True)} so far; "
+                    f"see the Fills tab)")
         txt += f"  ·  {h['source']}, updated {fmt_time(h['at'], '%H:%M')}" if h["source"] else ""
         if h["error"]:
             txt = h["error"] + (f"  (last loaded {fmt_time(h['at'], '%H:%M')})" if n else "")
@@ -2446,8 +2778,13 @@ class Panel:
                 tags=("picked",) if picked else ("toobig",) if r.get("too_big") else ())
         self.place_empty(tree, self.scan_empty)
 
+    def reward_factor(self):
+        c = (self.hist or {}).get("calib") if self.hist is not None else None
+        return c[0] if c else REWARD_FACTOR
+
     def render_markets(self):
         tree = self.mk_tree
+        k = self.reward_factor()
         # pool $/day from the last scan, for quotes logged before the bot wrote it itself
         pools = getattr(self, "scan_pools", {})
         vols = getattr(self, "scan_vols", {})          # 24 h volume, from the last scan
@@ -2461,10 +2798,12 @@ class Panel:
             if kind == "dropped":
                 continue                      # no longer picked by the scanner and nothing held
             label = {"quoting": "Quoting", "skipped": "Skipped: ", "pulled": "Pulled: "}.get(
-                kind, kind) + (why if kind != "quoting" else "")
+                kind, kind) + (localize_text(why) if kind != "quoting" else "")
             tag = kind
             if self.mode in ("stopped", "crashed", "stop_loss"):
                 tag = "old"
+            elif self.mode == "stop_exit" and kind == "quoting":
+                label = "Stop-loss: selling held shares, no buys"
             elif self.mode == "paused" and kind == "quoting":
                 label, tag = "Paused (orders pulled)", "pulled"
             elif kind == "quoting" and now - ep > 300:
@@ -2487,9 +2826,10 @@ class Panel:
                    f"{q['min_size']:g}" if isinstance(q.get("min_size"), (int, float)) else "-",
                    f"{q['est_share']:.1%}" if isinstance(q.get("est_share"), (int, float))
                    and kind == "quoting" else "-",
-                   money(q["est_reward_day"]) if kind == "quoting"
+                   money(k * q["est_reward_day"]) if kind == "quoting"
                    and isinstance(q.get("est_reward_day"), (int, float)) else "-",
-                   day_roi_text(q.get("est_reward_day"), orders_cost(quotes))
+                   day_roi_text(k * q["est_reward_day"] if isinstance(q.get("est_reward_day"), (int, float))
+                                else None, orders_cost(quotes))
                    if (quotes and kind == "quoting") else "-",
                    pool_text(q.get("pool_day", pools.get(slug))),
                    f"${vols[slug]:,.0f}" if isinstance(vols.get(slug), (int, float)) else "-",
@@ -2500,16 +2840,14 @@ class Panel:
                    age_text(ages.get(slug)))
             want.append((slug, row, tag))
             if quotes and kind == "quoting":
-                sums.append((orders_cost(quotes), q.get("est_reward_day")))
+                sums.append((orders_cost(quotes), k * q["est_reward_day"]
+                             if isinstance(q.get("est_reward_day"), (int, float)) else None))
         want.sort(key=lambda x: (x[2] != "quoting", x[0]))
         if sums:
             cost, est, roi = markets_totals(sums)
-            bank = self.status.get("bankroll") if self.managed_alive() else None
-            used = f" ({cost / bank:.0%} of ${bank:,.2f})" if isinstance(bank, (int, float)) and bank > 0 else ""
             blank = ["" for _ in row]
             cols = list(tree["columns"])
             blank[cols.index("market")] = f"Total: {len(sums)} market{'s' * (len(sums) != 1)} quoting"
-            blank[cols.index("status")] = f"bank in orders {money(cost)}{used}"
             blank[cols.index("cost")] = money(cost)
             blank[cols.index("day")] = money(est)
             blank[cols.index("roi")] = f"{roi:.0%}" if roi is not None else "-"
@@ -2554,41 +2892,138 @@ class Panel:
             self.render_fills()
 
     def render_fills(self):
-        """Fills tab: only the buys whose shares we still hold. Closed ones are in Trade history."""
+        """Fills tab: every position the wallet holds now (Polymarket's record; the bot's own fill
+        log while that is loading), with its numbers and what the bot will do with it."""
         h = self.hist if self.hist is not None and not self.hist["error"] else None
-        rows = open_buy_fills(self.feed.fills, h["open"] if h else None)
+        rows = open_position_rows(self.feed.fills, h["open"] if h else None)
         tree = self.fill_tree
         hold = self.no_hedge_keys()
         st = read_json(os.path.join(self.p.state_dir, "state.json"))
-        drops = {f"{h.get('market')}|{h.get('token')}": h for h in ((st.get("holds") or {}).values()
-                                                                    if isinstance(st, dict) else [])}
+        drops = {f"{x.get('market')}|{x.get('token')}": x for x in ((st.get("holds") or {}).values()
+                                                                  if isinstance(st, dict) else [])}
         n, saved = holds_summary(os.path.join(self.p.state_dir, "holds.csv"))
         self.holds_lbl.config(text=f"Big-drop holds: {n} closed, {money(saved, True)} vs selling at market"
                               if n else ("Big-drop holds: none closed yet" if drops else ""))
         selected = {position_key(self.fill_recs[i]) for i in tree.selection() if i in self.fill_recs}
         tree.delete(*tree.get_children())
         self.fill_recs = {}
-        for i, (f, held, now) in enumerate(rows):
-            p = f.get("price")
-            cost = p * held if isinstance(p, (int, float)) else None
-            if now is not None and isinstance(p, (int, float)):
-                now_txt = f"now {now:g}: {money((now - p) * held, True)}"
+        k = self.reward_factor()
+        alive = self.mode in ("running", "paused", "stale", "external", "stop_exit", "starting")
+        hedge_s = float(self.status.get("hedge_after_s") or 180)
+        hold_s = float(self.status.get("hold_max_s") or 6 * 3600)
+        now_t = time.time()
+        for i, r in enumerate(rows):
+            slug, tok, size, buy = r["slug"], r["token"], r["size"], r.get("buy")
+            px = r.get("now")
+            if px is None:
+                mid = ((self.feed.markets.get(slug) or {}).get("quote") or {}).get("mid")
+                if isinstance(mid, (int, float)):
+                    px = mid if tok == "YES" else round(1 - mid, 4)
+            cost = buy * size if isinstance(buy, (int, float)) else None
+            value = px * size if px is not None else None
+            pnl = value - cost if value is not None and cost is not None else None
+            f = {"market": slug, "token": tok, "size": size, "price": buy, "_epoch": r.get("t")}
+            key = position_key(f)
+            big = drops.get(key)
+            if key in hold:
+                auto = "off: held by hand (Don't hedge)"
+            elif not alive:
+                auto = "bot not running: no automatic sells"
+            elif big:
+                end = (r.get("t") or big.get("t") or now_t) + hold_s     # the bot's timer starts at the buy
+                auto = (f"big-drop hold until {fmt_time(end, '%H:%M')} (market paid {big.get('bid_at_hold')} "
+                        f"then); the exit sell stays")
             else:
-                now_txt = "still held"
-            iid = f"f{i}|{f.get('market', '')}"
+                due = (r.get("t") or now_t) + hedge_s
+                left = due - now_t
+                auto = (f"hedge at market in {human_duration(left)} unless the exit sell fills" if left > 0
+                        else "hedge due: market sell (or big-drop hold if 20%+ under)")
+                if size < 5:
+                    auto = "under 5 shares: sold at the bid once it reaches entry + 1c; " + auto
+            iid = f"f{i}|{slug}"
             self.fill_recs[iid] = f
-            kept = position_key(f) in hold
-            big = drops.get(position_key(f))
-            auto = "off: held by hand" if kept else \
-                f"big-drop hold (market paid {big['bid_at_hold']:g})" if big else "hedge on"
-            tree.insert("", "end", iid=iid, tags=("held",) if kept or big else ("BUY",), values=(
-                fmt_time(f["_epoch"]), pretty_market(f.get("market")), f.get("token", ""),
-                f"{p:g}" if p else "", f"{held:g}", money(cost), auto, now_txt))
-            if position_key(f) in selected:
+            tags = ("held",) if key in hold or big else \
+                ("win",) if pnl is not None and pnl > 0.004 else ("loss",) if pnl is not None and pnl < -0.004 \
+                else ("BUY",)
+            tree.insert("", "end", iid=iid, tags=tags, values=(
+                fmt_time(r.get("t"), "%d %b %H:%M:%S"), pretty_market(slug), tok, f"{size:g}",
+                f"{buy:g}" if isinstance(buy, (int, float)) else "?",
+                f"{px:g}" if px is not None else "-", money(cost), money(value),
+                money(pnl, True) if pnl is not None else "-",
+                f"{pnl / cost:+.1%}" if pnl is not None and cost else "-",
+                money(k * r["est_rewards"]) if isinstance(r.get("est_rewards"), (int, float)) else "-",
+                human_duration(now_t - r["t"]) if r.get("t") else "-",
+                exit_order_text(((self.feed.markets.get(slug) or {}).get("quote") or {}), tok)
+                if alive else "-",
+                auto))
+            if key in selected:
                 tree.selection_add(iid)
         self.place_empty(tree, self.fill_empty)
         self.sync_fill_buttons()
         self.nb.tab(1, text=f"  Fills ({len(rows)} open)  ")
+
+    # ---- Avoid this market (v1.46) ----
+    def blocked_path(self):
+        return os.path.join(self.p.dir, "blocked_markets.json")
+
+    def avoid_market(self, tree):
+        """Block the selected row's market: the bot never picks it again and stops buying there
+        (shares held are still sold). Saved in blocked_markets.json next to state\\."""
+        sel = tree.selection()
+        slug = slug_of_iid(sel[0]) if sel else None
+        if not slug:
+            messagebox.showinfo("Avoid this market", "Select a row first.")
+            return
+        if not messagebox.askyesno("Avoid this market?", f"Never pick {pretty_market(slug)} again?\n\n"
+                                   "The bot cancels its orders there and makes no new buys; shares held "
+                                   "are still sold as usual. Undo it in Blocked markets…"):
+            return
+        d = read_json(self.blocked_path())
+        d = d if isinstance(d, dict) else {}
+        d[slug] = {"title": pretty_market(slug), "at": now_local().strftime("%Y-%m-%d %H:%M")}
+        self.save_blocked(d)
+
+    def save_blocked(self, d):
+        try:
+            os.makedirs(self.p.dir, exist_ok=True)
+            with open(self.blocked_path() + ".tmp", "w", encoding="utf-8") as fh:
+                json.dump(d, fh, indent=1)
+            os.replace(self.blocked_path() + ".tmp", self.blocked_path())
+        except OSError as e:
+            messagebox.showerror("Blocked markets", f"Could not save: {e}")
+        self.blocked_btn.config(text=f"Blocked markets ({len(d)})…" if d else "Blocked markets…")
+
+    def show_blocked(self):
+        """The markets blocked by hand, with Remove."""
+        win = tk.Toplevel(self.root)
+        win.title("Blocked markets")
+        win.geometry("640x360")
+        fr = ttk.Frame(win, padding=12)
+        fr.pack(fill="both", expand=True)
+        ttk.Label(fr, text="The bot never picks these markets (Avoid this market). Remove one to allow it "
+                           "again.", foreground=self.GREY, wraplength=600).pack(anchor="w", pady=(0, 6))
+        lb = tk.Listbox(fr, selectmode="extended")
+        lb.pack(fill="both", expand=True)
+
+        def fill():
+            lb.delete(0, "end")
+            d = read_json(self.blocked_path())
+            for slug, v in sorted((d if isinstance(d, dict) else {}).items()):
+                lb.insert("end", f"{pretty_market(slug)}   (blocked {(v or {}).get('at', '?')})   [{slug}]")
+
+        def remove_sel():
+            d = read_json(self.blocked_path())
+            d = d if isinstance(d, dict) else {}
+            for i in lb.curselection():
+                slug = lb.get(i).rpartition("[")[2].rstrip("]")
+                d.pop(slug, None)
+            self.save_blocked(d)
+            fill()
+        bar = ttk.Frame(fr)
+        bar.pack(fill="x", pady=(8, 0))
+        ttk.Button(bar, text="Remove", command=remove_sel).pack(side="left")
+        ttk.Button(bar, text="Close", command=win.destroy).pack(side="right")
+        fill()
 
     # ---- Fills tab actions (v1.42) ----
     def no_hedge_path(self):
@@ -2614,7 +3049,7 @@ class Panel:
         f = self.selected_fill()
         if f is None:
             return
-        if self.mode not in ("running", "paused", "stale", "external"):
+        if self.mode not in ("running", "paused", "stale", "external", "stop_exit"):
             messagebox.showinfo("Bot not running", "Start the bot first: the running bot sells the "
                                 "position (it is the one signed in to Polymarket).")
             return
@@ -2683,7 +3118,20 @@ class Panel:
 
     # ---- buttons -------------------------------------------------------------
     def start(self):
-        if self.mode not in ("stopped", "crashed"):
+        if self.mode in ("stop_loss", "stop_exit"):
+            s = read_json(self.p.state_file)
+            if not messagebox.askyesno(
+                    "Start again after the stop-loss?",
+                    f"The stop-loss stopped this session at {localize_text(str(s.get('stopped_at', '?')))} "
+                    f"(equity {money(s.get('stop_equity'))}).\n\nStart trading again in the same session? "
+                    "P&L, Results, fills and deposits carry on; the stop-loss limit then counts from the "
+                    "P&L at this moment, so it stops the bot again after a new loss of the same size."):
+                return
+            touch(os.path.join(self.p.state_dir, "bot.resume"))
+            if self.mode == "stop_exit":               # still running (selling): it picks it up now
+                self.tick_now()
+                return
+        elif self.mode not in ("stopped", "crashed"):
             return
         if not FROZEN and not os.path.exists(os.path.join(BASE_DIR, "rewards_bot", "bot.py")):
             messagebox.showerror("rewards_bot not found",
@@ -2785,7 +3233,7 @@ class Panel:
         try:
             log = open(self.p.log, "a", encoding="utf-8")
             log.write(f"\n===== {self.p.title} started from control panel "
-                      f"{datetime.now():%Y-%m-%d %H:%M:%S} ({self.mode_var.get()}, "
+                      f"{now_local():%Y-%m-%d %H:%M:%S} ({self.mode_var.get()}, "
                       f"{self.duration.get()}; {self.p.summary()}) =====\n")
             log.flush()
             out = subprocess.DEVNULL if FROZEN else log     # the exe opens the log itself
@@ -2816,7 +3264,7 @@ class Panel:
                 os.replace(self.p.log, self.p.log.replace(".log", ".previous.log"))
         except OSError:
             pass
-        header = (f"\n===== {self.p.title} started from control panel {datetime.now():%Y-%m-%d %H:%M:%S} "
+        header = (f"\n===== {self.p.title} started from control panel {now_local():%Y-%m-%d %H:%M:%S} "
                   f"({self.mode_var.get()}, {self.duration.get()}; {self.p.summary()}) =====\n")
         status = {"state": "starting", "pid": 0, "docker": True, "mode": short, "started": time.time(),
                   "updated": time.time(), "duration": secs}
@@ -2888,7 +3336,7 @@ class Panel:
         """Move state/ to state_archive/<time>/ so the next run starts from scratch."""
         if not os.path.isdir(self.p.state_dir):
             return True
-        dest = os.path.join(self.p.archive, datetime.now().strftime("%Y-%m-%d_%H%M%S"))
+        dest = os.path.join(self.p.archive, now_local().strftime("%Y-%m-%d_%H%M%S"))
         try:
             os.makedirs(self.p.archive, exist_ok=True)
             shutil.move(self.p.state_dir, dest)
@@ -2951,7 +3399,7 @@ class Panel:
             def work():                      # may first wait for Docker Desktop to open
                 try:
                     with open(self.p.log, "a", encoding="utf-8") as log:
-                        log.write(f"\n===== KILL SWITCH from control panel {datetime.now():%Y-%m-%d %H:%M:%S} "
+                        log.write(f"\n===== KILL SWITCH from control panel {now_local():%Y-%m-%d %H:%M:%S} "
                                   "(Docker + Mullvad): cancel all orders, sell every position =====\n")
                     docker_runner.kill(BASE_DIR, BUNDLE_DIR, FROZEN, settings, self.p.log)
                 except OSError as e:
@@ -2967,7 +3415,7 @@ class Panel:
             args = [bot_python(), "-u", "-m", "rewards_bot.bot", "kill"] + self.p.bot_args()
         try:
             with open(self.p.log, "a", encoding="utf-8") as log:
-                log.write(f"\n===== KILL SWITCH from control panel {datetime.now():%Y-%m-%d %H:%M:%S}: "
+                log.write(f"\n===== KILL SWITCH from control panel {now_local():%Y-%m-%d %H:%M:%S}: "
                           "cancel all orders, sell every position =====\n")
                 log.flush()
                 subprocess.Popen(args, cwd=BASE_DIR, env=env,
@@ -3174,6 +3622,10 @@ class ResultsTab:
             ("rpd", "Reward/$/day", 85), ("ppf", "P&L per fill", 80), ("fills", "Fills (buys)", 80),
             ("hk", "Hedges / kills", 90), ("markets", "Markets", 65)]
 
+    DCOLS = [("day", "Day", 110), ("trading", "Trading P&L", 95), ("earned", "Rewards earned", 105),
+             ("received", "Rewards received", 115), ("total", "Total", 85), ("fills", "Fills (buys)", 90),
+             ("dep", "Deposits", 80), ("end", "Equity at day end", 120)]
+
     TCOLS = [("date", "Date", 150), ("type", "Type", 190), ("usdc", "Amount", 80),
              ("net", "Net put in", 90), ("what", "Details", 520)]
 
@@ -3198,7 +3650,35 @@ class ResultsTab:
                            justify="left")
             sub.pack(anchor="w")
             self.card_lbls[prof.key] = (big, sub)
-        wrap = ttk.Frame(frame, padding=(16, 0, 16, 12))
+        inner = ttk.Notebook(frame)
+        inner.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        sess_tab = ttk.Frame(inner, padding=(0, 6, 0, 0))
+        day_tab = ttk.Frame(inner, padding=(0, 6, 0, 0))
+        inner.add(sess_tab, text="  Sessions  ")
+        inner.add(day_tab, text="  By day  ")
+        frame = sess_tab
+        cols_path = os.path.join(PROFILES[0].dir, "column_widths.json")
+        dwrap = ttk.Frame(day_tab)
+        dwrap.pack(fill="both", expand=True)
+        self.dtree = ttk.Treeview(dwrap, columns=[c[0] for c in self.DCOLS], show="headings")
+        for key, title, w in self.DCOLS:
+            self.dtree.heading(key, text=title)
+            self.dtree.column(key, width=w, anchor="w" if key == "day" else "e")
+        dsb = ttk.Scrollbar(dwrap, orient="vertical", command=self.dtree.yview)
+        self.dtree.configure(yscrollcommand=dsb.set)
+        self.dtree.pack(side="left", fill="both", expand=True)
+        dsb.pack(side="right", fill="y")
+        self.dtree.tag_configure("total", font=(app.font, 10, "bold"), background="#eef3fb")
+        self.dtree.tag_configure("pos", foreground="#1e8e3e")
+        self.dtree.tag_configure("neg", foreground="#c5221f")
+        ttk.Label(day_tab, text="Days are UTC-3. Trading = how much the P&L changed that day (deposits / withdrawals left out) "
+                                "minus reward payouts that landed that day (positions at mid). "
+                                "Rewards earned / received are for Polymarket's day of that date (UTC; it pays "
+                                "just after midnight UTC, 21:00 here). Total = trading + rewards earned.",
+                  foreground="#5f6368", wraplength=1100, justify="left",
+                  padding=(0, 6, 0, 4)).pack(anchor="w")
+        enable_columns(self.dtree, "results_days", cols_path)
+        wrap = ttk.Frame(frame, padding=(0, 0, 0, 12))
         wrap.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(wrap, columns=[c[0] for c in self.COLS], show="headings")
         for key, title, w in self.COLS:
@@ -3213,7 +3693,8 @@ class ResultsTab:
         self.tree.tag_configure("total", font=(app.font, 10, "bold"), background="#eef3fb")
         self.tree.tag_configure("pos", foreground="#1e8e3e")
         self.tree.tag_configure("neg", foreground="#c5221f")
-        tf = ttk.Frame(frame, padding=(16, 0, 16, 8))
+        enable_columns(self.tree, "results", cols_path)
+        tf = ttk.Frame(frame, padding=(0, 0, 0, 8))
         tf.pack(fill="x")
         ttk.Label(tf, text="Deposits & withdrawals", font=(app.font, 12, "bold")).pack(anchor="w")
         self.money_lbl = ttk.Label(tf, text="", foreground="#5f6368", justify="left", wraplength=1100)
@@ -3230,18 +3711,20 @@ class ResultsTab:
         self.ttree.tag_configure("pos", foreground="#1e8e3e")
         self.ttree.tag_configure("neg", foreground="#c5221f")
         self.ttree.tag_configure("gap", foreground="#5f6368")
+        enable_columns(self.ttree, "results_money", cols_path)
         ttk.Label(frame, text="Total = trading P&L (positions at mid) + rewards earned. Earned: what Polymarket "
                               "counts for the session (a day's total split over the sessions that ran that day). "
                               "Received: what it actually sent to the wallet (after midnight UTC). "
                               "Reward/$/day = earned ÷ avg $ in orders and shares ÷ days run. "
                               "A session ends at Reset session.", foreground="#5f6368", wraplength=1100,
-                  justify="left", padding=(16, 0, 16, 10)).pack(anchor="w")
+                  justify="left", padding=(0, 0, 0, 10)).pack(anchor="w")
         self.last = 0.0
 
     def refresh(self):
         self.last = time.time()
         self.tree.delete(*self.tree.get_children())
         self.ttree.delete(*self.ttree.get_children())
+        self.dtree.delete(*self.dtree.get_children())
         self.money_lbl.config(text="")
         # the paper bots are left out (removed in v1.30; their files stay on disk)
         for prof in PROFILES:
@@ -3269,6 +3752,7 @@ class ResultsTab:
                                                                    f"{'s' * (len(sess) != 1)}"),
                              tags=("total",))
             self.show_transfers(sess)
+            self.show_days(sess, received)
             if prof.key in self.card_lbls:
                 big, sub = self.card_lbls[prof.key]
                 big.config(text=money(tot["total"], True),
@@ -3282,6 +3766,23 @@ class ResultsTab:
                                 f"{money(tot['received']) if tot['received'] is not None else '-'}"
                                 f"  ·  {tot['fills']} fills  ·  "
                                 f"sessions won/lost {tot['won']}/{tot['lost']}")
+        apply_sort(self.tree)
+        apply_sort(self.ttree)
+
+    def show_days(self, sess, received):
+        rows = daily_rows(sess, received)
+        tot = {k: sum(r[k] for r in rows) for k in ("trading", "earned", "received", "total", "fills", "buys",
+                                                    "transfers")}
+        for r in rows + [dict(tot, day=f"Total · {len(rows)} day{'s' * (len(rows) != 1)}", end_equity=None)]:
+            is_tot = r["day"].startswith("Total")
+            self.dtree.insert("", "end", tags=("total",) if is_tot else
+                              ("pos",) if r["total"] > 0.004 else ("neg",) if r["total"] < -0.004 else (),
+                              values=(r["day"] if is_tot else fmt_day(r["day"]), money(r["trading"], True),
+                                      money(r["earned"]), money(r["received"]) if received is not None else "-",
+                                      money(r["total"], True), f"{r['fills']} ({r['buys']})",
+                                      money(r["transfers"], True) if abs(r["transfers"]) >= 0.01 else "-",
+                                      money(r["end_equity"]) if r.get("end_equity") is not None else "-"))
+        apply_sort(self.dtree)
 
     def show_transfers(self, sess):
         rows, put_in = transfer_rows(sess)
@@ -3355,7 +3856,8 @@ class ResultsTab:
 class App:
     """The window: one big tab per bot (PROFILES), each a full Panel, plus Update."""
     DOTS = {"running": "●", "paused": "❚❚", "starting": "●", "setup": "●", "stopping": "■",
-            "external": "●", "stale": "?", "crashed": "✖", "stop_loss": "✖", "stopped": ""}
+            "external": "●", "stale": "?", "crashed": "✖", "stop_loss": "✖", "stop_exit": "✖",
+            "stopped": ""}
 
     def __init__(self, root):
         self.root = root
@@ -3490,7 +3992,8 @@ class App:
 
     def show_tab_state(self, panel, mode):
         dot = self.DOTS.get(mode, "")
-        word = {"external": "running", "stop_loss": "stop-loss", "setup": "setting up"}.get(mode, mode)
+        word = {"external": "running", "stop_loss": "stop-loss", "stop_exit": "stop-loss, selling",
+                "setup": "setting up"}.get(mode, mode)
         text = f"  {panel.p.title}   {dot} {word}  " if dot else f"  {panel.p.title}   stopped  "
         try:
             idx = self.panels.index(panel)

@@ -16,7 +16,8 @@ EPS = 1e-6
 
 # How a sale was made, from the bot's own events around the same time
 SALE_EVENTS = {"hedge_sell": "hedge (market sell)", "kill_sell": "kill switch",
-               "position_stop_sell": "position stop", "manual_close": "closed by hand (panel)"}
+               "position_stop_sell": "position stop", "manual_close": "closed by hand (panel)",
+               "exit_sell": "sold at entry + 1c (under 5 shares)"}
 
 
 def _get(path: str, params: dict) -> dict | list:
