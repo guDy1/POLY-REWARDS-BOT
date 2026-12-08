@@ -37,9 +37,10 @@ def test_sells_per_day_scales_to_the_window_and_caches(monkeypatch):
         return [trade("Y", "SELL", 10)] * 6
     monkeypatch.setattr(pm, "recent_trades", fake)
     out = scanner.sells_per_day("c1", "Y", age_h=None, now=1_000_000)
-    assert out["YES"] == pytest.approx(2.0)                 # 6 sells in 72 h
+    assert out["YES"] == pytest.approx((6 + 10) / (72 + 24) * 24)    # 6 sells in 72 h + the v1.48 prior
     young = scanner.sells_per_day("c2", "Y", age_h=12, now=1_000_000)
-    assert young["YES"] == pytest.approx(12.0)              # 6 sells in a 12 h old market
+    assert young["YES"] == pytest.approx((6 + 10) / (12 + 24) * 24)  # 6 sells in a 12 h old market
+    assert (out["hours"], young["hours"]) == (72, 12)
     scanner.sells_per_day("c1", "Y", age_h=None, now=1_000_100)
     assert calls == ["c1", "c2"]                            # read again only after 30 min
 
@@ -80,7 +81,7 @@ def test_scan_ranks_by_score_and_skips_when_losses_beat_rewards(monkeypatch):
     assert "fill losses > rewards" in rows["busy"]["skip"]
     assert out["picks"] == ["b"]
     assert out["candidates"][0]["slug"] == "quiet"                     # ranked by score
-    assert rows["quiet"]["sells_day"] == 0 and rows["busy"]["exp_loss_day"] > 0
+    assert rows["quiet"]["sells_day"] == 2.5 and rows["busy"]["exp_loss_day"] > 0   # quiet: just the prior (v1.48)
 
 
 def test_scan_without_the_rule_ranks_by_est(monkeypatch):
