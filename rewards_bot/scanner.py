@@ -114,6 +114,9 @@ TOO_BIG = "minimum size too big for our budget"
 
 def prefilter(m: dict, cfg, now: dt.datetime) -> str | None:
     """Reason to drop a market before reading its book, or None to keep it."""
+    blocked = getattr(cfg, "blocked", None)
+    if blocked and (m.get("market_slug") in blocked or m.get("condition_id") in blocked):
+        return "blocked by hand"
     rate = _rate(m)
     if rate < cfg.min_daily_rate:
         return "pool too small"

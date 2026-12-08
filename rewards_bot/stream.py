@@ -63,8 +63,7 @@ class TickLog:
     """Trade-by-trade record of the markets we quote, for testing later whether pulling our bid
     when a sell sweeps toward it would pay (TICK_LOG). One JSON line per trade print and per change
     of the best bid / ask, with our bid price on that token at the time, in
-    <state>/ticks/<UTC date>.jsonl; past days are gzipped, and files over KEEP_DAYS old deleted."""
-    KEEP_DAYS = 14
+    <state>/ticks/<UTC date>.jsonl; past days are gzipped and kept for good."""
 
     def __init__(self, folder):
         import pathlib
@@ -98,12 +97,6 @@ class TickLog:
                     f.unlink()
                 except OSError:
                     pass
-        for f in self.dir.glob("*.jsonl.gz"):
-            try:
-                if now - f.stat().st_mtime > self.KEEP_DAYS * 86400:
-                    f.unlink()
-            except OSError:
-                pass
 
     def write(self, rec: dict):
         now = time.time()

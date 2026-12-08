@@ -12,6 +12,12 @@ except ImportError:  # optional
     load_dotenv = None
 
 
+def _fast(v: float) -> float:
+    """FAST_CHECK_S: 0 is off; otherwise at least 0.25 s. The check reads all our books in one
+    request (Polymarket allows 500 of those per 10 s; 0.25 s is 40)."""
+    return 0.0 if v <= 0 else max(0.25, v)
+
+
 def stop_loss_usd(spec, bankroll: float) -> float:
     """The stop-loss in dollars from what was typed: "10%" is a share of the bankroll, "3" or
     "$3" is a fixed amount. Empty means the default 10%. ValueError if it is not a number."""
@@ -91,6 +97,7 @@ class Config:
     hold_max_s: float = 21600.0     # ...until the shares have been held this long (0.20 / 6 h; HOLD_DROP_PCT=0 = off)
     hedge_after_s: float = 180.0    # after a fill: sell at entry + 1c for this long, then at market (0 = off)
     size_by_pool: bool = True       # split the money over markets by reward pool, bigger orders in better pools
+    blocked: frozenset = frozenset()  # slugs / condition ids blocked by hand (live\\blocked_markets.json)
     position_stop: str = ""         # sell one position at market this far under its entry ("5c", "30%"); "" = off
     reserve: float = 15.0           # $ never committed to orders
     balance_every_s: float = 300.0  # BANKROLL=all: re-read the account balance this often while running
@@ -173,7 +180,7 @@ def load(markets_path: str = "markets.json") -> Config:
         jump_window_s=_f("JUMP_WINDOW_S", 60.0),
         jump_cooldown_s=_f("JUMP_COOLDOWN_S", 600.0),
         loop_s=_f("LOOP_S", 20.0),
-        fast_check_s=_f("FAST_CHECK_S", 2.0),
+        fast_check_s=_fast(_f("FAST_CHECK_S", 2.0)),
         stream=os.getenv("STREAM", "true").lower() != "false",
         stream_requote_s=_f("STREAM_REQUOTE_S", 2.0),
         order_ttl_s=_f("ORDER_TTL_S", 300.0),

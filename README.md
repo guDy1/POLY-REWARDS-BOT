@@ -72,30 +72,43 @@ Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's 
 - Tabs for **Markets** (quoting / skipped / pulled and why, mid, position, our orders, their cost, **Min shares**,
   estimated share, **Est$/day**, **1d ROI%** (Est$/day ÷ order cost, display only), the market's **Pool $/day**, and
   **Exit ±2c** / **Exit ±1c**: dollars of bids within 2c / 1c of the best bid on the token we buy or hold, the thinner
-  side if both, i.e. how much we could sell without moving the price more than that), **Fills** (only the buys whose shares we still
-  hold, with their price now; closed trades are in Trade history), and an **Event log**. Everything refreshes every second from the files in `state/`.
+  side if both, i.e. how much we could sell without moving the price more than that), **Fills** (every open position: bought at,
+  market, token, shares, buy price, price now, cost, value, P&L and P&L %, est. rewards so far, how long it has been
+  held, its resting exit order, and what the auto-sell will do next: the hedge countdown, a big-drop hold until a set
+  time, or held by hand), and an **Event log**. Everything refreshes every second from the files in `state/`.
 - **Changing settings while it runs:** Run for, Bankroll, Stop-loss, Position stop, Hedge after and Back off stay editable while the bot
   runs. A second after the last change the panel hands them to the bot, which applies them at once (re-sizing its
   orders) and logs "Settings changed" with old -> new values, or "Settings NOT applied" and why. Run for counts from
   the moment of the change. Only the mode needs a restart.
 - **Reset session…**, **Open folder** and **Open log** sit in the top bar next to Update… and act on the open tab.
 - **Reset session…** (when stopped) moves `state/` to `state_archive/<date>/` so the next run starts from zero, e.g. after the
-  stop-loss fired or when the bankroll changed. Archived sessions still count in the Results tab.
-- **Trade history** tab (after Scanner): every buy matched with what closed it, first in first out: a sale (the bot's
+  bankroll changed. It is no longer needed after the stop-loss (see below). Archived sessions still count in the Results tab.
+- **Trade history** tab (after Scanner): closed trades only (open ones are in Fills): every buy matched with what closed it, first in first out: a sale (the bot's
   resting sell, the hedge, the kill switch, a position stop, or outside the bot: by hand or while it was off), a
-  Yes+No merge, or the market resolving, with the hold time and P&L, plus what is still held. Live reads Polymarket's
+  Yes+No merge, or the market resolving, with the hold time and P&L. Live reads Polymarket's
   own record of the wallet (its public address is saved in `live\wallet.json` when the live bot starts; no keys),
   so it is right even for trades made outside the bot. It loads when the panel opens (the cards use it too, so they
-  are right before Start and don't jump when the bot starts), then every 15 s, and about 5 s after a fill or sale,
+  are right before Start and don't jump when the bot starts), then every 5 s, and about 5 s after a fill or sale,
   also while the bot is stopped. A position that resolved but is not redeemed yet is dated when the market resolved.
   **Est. rewards** is the bot's estimate of what quoting that market earned from the previous trade there up to this
-  one (Polymarket has paid about half of the estimate so far). The
+  one, scaled by the reward calibration (below). The
   Fills tab drops a buy once the wallet no longer holds it, and when the bot is stopped the Open positions card shows
   what the wallet holds now.
 - Columns can be dragged to any width (a scrollbar appears when they don't fit), and to a new place: drag a column's
-  heading onto another. Widths and order are remembered in `live\column_widths.json`.
+  heading onto another. This works on every table (Markets, Fills, Scanner, Trade history, Event log, Results).
+  Click a heading to sort by it (again to reverse); Alt-click or Shift-click another heading to add it as the next
+  sort key. Totals rows stay at the bottom. Widths, order and sort are remembered in `live\column_widths.json`.
+- Every time in the panel is shown in UTC-3 (set `PANEL_UTC_OFFSET` in `.env` for another offset), including the
+  times inside Event log messages and the Results days.
+- **Avoid this market** (Fills and Trade history): adds the selected market to `live\blocked_markets.json` (it
+  outlives Reset session). The running bot pulls its buy orders there within a cycle ("Market blocked by hand"),
+  still sells what it holds, and the scanner skips it. **Blocked markets (N)…** in Trade history lists them and can
+  remove one.
+- **Reward calibration**: every reward estimate (Markets Est$/day and ROI, the rewards card, Trade history and Fills)
+  is multiplied by what Polymarket actually paid ÷ what the bot estimated over the last 7 finished UTC days (kept
+  between 0.2 and 2.0). The rewards card shows the factor, e.g. "×0.92".
 - The Run time box shows when the session started ("since 03 Dec 20:46", your local time).
-- **Markets** ends with a totals row: the money in orders (and its share of the bankroll), the est. $/day, and the 1d
+- **Markets** ends with a totals row: the order cost, the est. $/day, and the 1d
   ROI of the whole (est. $/day ÷ order cost). An **Age** column shows how old each market is (Scanner too, next to
   **Swing 1h**, the price range of the last hour).
 - **Fills** has two buttons for the selected position: **Close position** (the running bot sells it at market now,
@@ -111,7 +124,8 @@ Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's 
     rescan every 20 min.
   - Money: max 40% of the bankroll in one market; never buy above 0.90; sell held shares at least 1c over cost.
   - Risk: jump guard (3c within 60 s, then 10 min pause); 30 min without buys after a hedge or a position stop; stop
-    quoting 48 h before the end; orders expire after 300 s; fast price check every 0.5 s; live websocket feeds.
+    quoting 48 h before the end; orders expire after 300 s; fast price check every 0.25 s (one batched `/books` request; 0.25 s is the lowest it allows, far under
+    Polymarket's 500 requests per 10 s); live websocket feeds.
   - The boxes above the cards (bankroll, stop-loss, position stop, max markets, hedge after, back off, run for) are
     listed there too.
 - Market names open their Polymarket page on a click; right-click (or Ctrl+C on selected rows) copies the link.
@@ -124,6 +138,8 @@ Double-click **`Bot Control Panel.bat`** (same style as the arbitrage scanner's 
   Polymarket actually sent to the wallet, just after midnight UTC), total, ROI, $/hour, max drawdown, average $
   deployed (buy orders + shares held), reward per $ per day, P&L per fill, fills, hedges / kill switches, markets
   quoted, and sessions won / lost. A payout that lands while a session runs is not counted as trading profit.
+  A **By day** tab next to **Sessions** splits the same results by day (UTC-3): trading P&L, rewards earned and
+  received (a payout is put on the day it was earned for), total, fills, deposits and the end equity.
 - The cards show **Rewards earned** this session and **Rewards received** (all payouts sent to the wallet).
 - **Markets** and **Scanner** show **Sides** (YES + NO, or one side and why, e.g. "NO min $17.60 > $4.73") and
   **Depth ±5c** ($ resting within 5c of the mid, what the thin-book floor checks).
@@ -218,6 +234,17 @@ Big-drop hold (`HOLD_DROP_PCT`, 20%, and `HOLD_MAX_H`, 6 h; Rules → Risk): whe
 makes no new buys in that market; if they are still held after 6 h it sells at market then. Each hold is tracked: when the shares are gone, `holds.csv` gets what they closed at against what the market sell would have paid (Event log "Big-drop hold: result"; the Fills tab shows the running total). Research (Dec 4, 7,515
 replayed fills): after a 20%+ drop, selling at market lost 8-20c a share against 2-11c for holding, and holding did
 worse only 10-25% of the time. The kill switch, the stop-loss and the Fills tab's Close position still sell at once.
+Since v1.46 a hold is sticky: once a token is held, the hedge doesn't sell it on a later check when the bid has
+recovered to less than 20% under (the Amazon NO bought at 0.28 was sold at 0.23 that way), and the hedge timer starts
+from the buy time even after a restart (`held_since` in `state.json`).
+
+Small fills: Polymarket's minimum order is 5 shares, so a position under that can't get a resting sell. When the
+bid reaches entry + 1c the bot sells it at once with a fill-and-kill order ("Sold at entry + 1c (under 5 shares)").
+
+Stop-loss: when it fires the bot cancels every buy order but keeps running in exit-only mode (header "Stop-loss:
+selling held shares"): it still runs the resting exit sells, the hedge and the big-drop hold for what it holds, and
+stops by itself once nothing is held. **Start** (after a confirmation) clears the stop and resumes buying without a
+Reset session; the stop-loss then counts from the drawdown at that moment.
 
 A deposit made while the bot was stopped, or while an older version ran, is found the same way on the first check
 after a restart: that check covers everything since the last one (or since the session started), and it runs one
@@ -229,7 +256,7 @@ deposit/withdrawal, and any change of balance between one session's end and the 
 money put in and the real result (equity now − money put in). The sessions table has a Deposits column.
 
 Trade log (`TICK_LOG`, on; Rules → Risk): the bot writes every trade and every best bid / ask change in the markets it
-quotes, with its own bid at the time, to `state\ticks\<date>.jsonl` (past days gzipped, 14 days kept). It is data for
+quotes, with its own bid at the time, to `state\ticks\<date>.jsonl` (past days gzipped and kept for good). It is data for
 testing later whether pulling our bid when a big sell sweeps toward it would pay.
 
 Deposits and withdrawals while the bot runs don't count as profit or loss: every 5 minutes the bot compares the change
