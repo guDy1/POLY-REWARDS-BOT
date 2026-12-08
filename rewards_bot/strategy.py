@@ -52,6 +52,19 @@ def exit_depth(book: Book, token: str, within: float = 0.02) -> float:
     return sum((1 - p) * s for p, s in book.asks if p - top <= within + 1e-9)
 
 
+def level_sizes(book: Book, token: str, price: float, tick: float, n: int = 4) -> list[float]:
+    """Shares bid for `token` at `price` and at the n-1 ticks under it (token terms; our own resting
+    order included when it is on the book). NO bids are the YES asks at 1 - price."""
+    out = []
+    for k in range(n):
+        p = round(price - k * tick, 6)
+        if token == "YES":
+            out.append(round(sum(s for q, s in book.bids if abs(q - p) < tick / 2), 2))
+        else:
+            out.append(round(sum(s for q, s in book.asks if abs(q - (1 - p)) < tick / 2), 2))
+    return out
+
+
 @dataclass
 class RewardParams:
     min_size: float        # shares per order needed to score

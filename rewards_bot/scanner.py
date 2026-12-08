@@ -222,6 +222,74 @@ def swing_check(r: dict, cfg, yes_token: str | None) -> str | None:
     return None
 
 
+# ---- Expected fill loss from the market's own recent trades (research Dec 8, fills deep-dive) ----
+# Live (Dec 3-5) we were filled 7x more often than the replay assumed and fills ate all the rewards
+# (rewards $0.097, fill losses $0.098 per market-hour). A market's taker sells in the first half of a
+# week predicted its fill losses in the second half (correlation 0.64 over 143 markets); ranking by
+# rewards minus that predicted loss turned the replay's top 8 from -$14/day to +$65/day.
+# Calibration (live): every taker sell of 5+ shares cost us about 0.71c per share of our order.
+LOSS_WINDOW_S = 72 * 3600     # trades read per candidate
+LOSS_CACHE_S = 1800           # re-read a market's trades at most this often
+MIN_SELL_SHARES = 5.0
+_LOSS_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def taker_sells(trades: list[dict], yes_token: str) -> dict:
+    """Taker sells of 5+ shares per token ("YES" / "NO") in a list of data-api trades. A taker
+    selling Yes, or buying No against a Yes bid, hits the Yes bid; the mirror for No."""
+    out = {"YES": 0, "NO": 0}
+    for t in trades:
+        if float(t.get("size") or 0) < MIN_SELL_SHARES:
+            continue
+        is_yes = str(t.get("token_id", "")) == str(yes_token)
+        sell = str(t.get("side", "")).upper() == "SELL"
+        out["YES" if is_yes == sell else "NO"] += 1
+    return out
+
+
+def sells_per_day(condition_id: str, yes_token: str, age_h: float | None, now: float | None = None) -> dict:
+    """Taker sells per day per token over the last 72 h (or the market's life, at least 6 h)."""
+    now = now or time.time()
+    hit = _LOSS_CACHE.get(condition_id)
+    if hit and now - hit[0] < LOSS_CACHE_S:
+        return hit[1]
+    since = now - LOSS_WINDOW_S
+    trades = pm.recent_trades(condition_id, since, max_pages=4)
+    span = LOSS_WINDOW_S
+    if trades and len(trades) >= 2000:               # page cap reached: count from the oldest read
+        span = max(now - min(t["timestamp"] for t in trades), 3600)
+    if age_h is not None:
+        span = min(span, max(age_h * 3600, 6 * 3600))
+    n = taker_sells(trades, yes_token)
+    out = {k: v * 86400 / span for k, v in n.items()}
+    _LOSS_CACHE[condition_id] = (now, out)
+    return out
+
+
+def expected_loss(r: dict, sells: dict, fill_ratio: float, loss_per_share: float) -> float:
+    """$/day our buy orders in a candidate are expected to lose to fills."""
+    return sum(sells.get(tok, 0.0) * fill_ratio * size * loss_per_share for tok, _px, size in r.get("buys") or [])
+
+
+def score_by_loss(rows: list[dict], cfg, haircut: float = 0.8, workers: int = 8) -> None:
+    """Add sells_day / exp_loss_day / score_day (haircut x est. $/day - expected loss) to the rows
+    that pass the filters. A row whose trades can't be read keeps no score (ranked by est. $/day)."""
+    fr = getattr(cfg, "fill_ratio", 0.25)
+    lps = getattr(cfg, "loss_per_share", 0.03)
+
+    def one(r):
+        try:
+            s = sells_per_day(r["condition_id"], r["yes_token"], r.get("age_h"))
+        except Exception:
+            return
+        toks = {b[0] for b in r.get("buys") or []}
+        r["sells_day"] = round(sum(s.get(t, 0.0) for t in toks), 1)
+        r["exp_loss_day"] = round(expected_loss(r, s, fr, lps), 2)
+        r["score_day"] = round(haircut * r["est_day"] - r["exp_loss_day"], 2)
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        list(ex.map(one, rows))
+
+
 def evaluate(m: dict, cfg) -> dict | None:
     """Read the book and estimate our $/day for a minimum-size quote within MAX_MARKET_USD."""
     toks = {t["outcome"].upper(): t["token_id"] for t in m["tokens"]}
@@ -261,7 +329,8 @@ def evaluate(m: dict, cfg) -> dict | None:
             "cost": round(cost, 2), "share": round(share, 4), "est_day": round(est, 2),
             "min_cost": round(min_cost(m), 2), "depth": round(book_depth(book), 2),
             "end": end.strftime("%Y-%m-%d") if end else "", "volume_24h": round(float(m.get("volume_24hr") or 0)),
-            "age_h": age_hours(m), "yes_token": toks["YES"]}
+            "age_h": age_hours(m), "yes_token": toks["YES"],
+            "buys": [[q.token, q.price, q.size] for q in quotes if q.side == "BUY"]}
 
 
 def scan(cfg, log=None, max_books: int = 250, exclude=()) -> dict:
@@ -299,6 +368,12 @@ def scan(cfg, log=None, max_books: int = 250, exclude=()) -> dict:
         r["too_big"] = True
     too_big.sort(key=lambda r: r["est_day"], reverse=True)
     rows.sort(key=lambda r: r["est_day"], reverse=True)
+    use_loss = getattr(cfg, "score_by_loss", False)
+    if use_loss:
+        # Only candidates that pass the filters (at most 40, best est. first) get their trades read.
+        ok = [r for r in rows if r["condition_id"] not in exclude and thin(r, cfg) is None][:40]
+        score_by_loss(ok, cfg)
+        rows.sort(key=lambda r: r.get("score_day", r["est_day"]), reverse=True)
 
     # Pick greedily by $/day within the bankroll, then confirm each with the CLOB (open, end date).
     budget = max(0.0, cfg.bankroll - cfg.reserve)
@@ -309,6 +384,10 @@ def scan(cfg, log=None, max_books: int = 250, exclude=()) -> dict:
         why_thin = thin(r, cfg)
         if why_thin:
             r["skip"] = why_thin
+            continue
+        if use_loss and r.get("score_day") is not None and r["score_day"] <= 0:
+            r["skip"] = (f"fill losses > rewards (~${r['exp_loss_day']:.2f}/day lost on "
+                         f"{r['sells_day']:g} sells/day)")
             continue
         if r["condition_id"] in exclude:
             r["skip"] = "skipped by the bot a moment ago"

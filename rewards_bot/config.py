@@ -130,6 +130,9 @@ class Config:
     min_buy_price: float = 0.0      # never buy a token priced below this (0 = off)
     exit_depth_mult: float = 0.0    # buy only if bids within 2c on the token are >= this x the order (0 = off)
     region_check_min: float = 30.0  # live: re-check Polymarket's location rules this often
+    score_by_loss: bool = True      # rank markets by 0.8 x est. $/day - expected fill loss/day, skip when <= 0
+    fill_ratio: float = 0.25        # ...share of a market's taker sells (5+ shares) that fill us
+    loss_per_share: float = 0.03    # ...and what each such fill loses per share of our order
     exit_edge: float = 0.01         # sell held shares at no less than their average buy price + this
 
     markets: list[dict] = field(default_factory=list)
@@ -197,6 +200,9 @@ def load(markets_path: str = "markets.json") -> Config:
         min_buy_price=_f("MIN_BUY_PRICE", 0.0),
         exit_depth_mult=_f("EXIT_DEPTH_MULT", 0.0),
         exit_edge=_f("EXIT_EDGE", 0.01),
+        score_by_loss=os.getenv("SCORE_BY_LOSS", "true").strip().lower() not in ("0", "false", "no", "off"),
+        fill_ratio=_f("FILL_RATIO", 0.25),
+        loss_per_share=_f("LOSS_PER_SHARE", 0.03),
         region_check_min=_f("REGION_CHECK_MIN", 30.0),
         state_dir=Path(os.getenv("STATE_DIR", "state")),
     )
