@@ -93,6 +93,7 @@ class Bot:
         self.picks: list[str] = []
         self.exiting: set[str] = set()
         self.budgets: dict[str, float] = {}       # market -> its share of the money (by est. $/day per $, max 40% each)
+        self.slot_fills: set[str] = set()         # picked only to fill an empty slot: minimum over MAX_MARKET_USD
         self.excluded: dict[str, float] = {}      # picks the bot can't quote -> left out of scans until
         self.pos_stop_until: dict[str, float] = {}    # market -> no buying there until (after a position stop or hedge)
         self.pos_stop_fired: dict[str, float] = {}    # token -> when its position stop last sold
@@ -455,7 +456,19 @@ class Bot:
         scanner.save(self.cfg.state_dir, result)
         self.picks = list(result["picks"])
         self.budgets = dict(result.get("budgets") or {})
+        self.slot_fills = set(result.get("slot_fills") or [])
         self.last_info = 0.0                      # load the new picks' details now
+
+    def market_cap(self, cid: str) -> float:
+        """Most money one market's buy orders may use: its scanner budget with SIZE_BY_POOL, else
+        MAX_MARKET_USD. v1.50: a market picked to fill an empty slot (minimum order over MAX_MARKET_USD)
+        gets its budget, up to MAX_MARKET_SHARE of the bank, either way."""
+        cap = self.budgets.get(cid) if self.cfg.size_by_pool and cid in self.budgets \
+            else self.cfg.max_market_usd
+        if cid in self.slot_fills and cid in self.budgets:
+            cap = max(cap, min(self.budgets[cid], round(self.cfg.max_market_share * max(
+                0.0, self.cfg.bankroll - self.cfg.reserve), 2)))
+        return cap
 
     def active_ids(self) -> list[str]:
         if not self.cfg.auto_markets:
@@ -1452,8 +1465,7 @@ class Bot:
                                    self.entry.get(info.no_token), book.mid)
             # With the scanner's picks, each market's money is set by how big its reward pool is
             # (scanner.allocate) and orders grow to use it; otherwise an equal MAX_MARKET_USD.
-            cap = self.budgets.get(cid) if self.cfg.size_by_pool and cid in self.budgets \
-                else self.cfg.max_market_usd
+            cap = self.market_cap(cid)
             self.settings.fill_budget = self.cfg.size_by_pool and cid in self.budgets
             self.settings.max_market_usd = max(0.0, min(cap - held_cost, available))
             wanted = desired_quotes(book, params, info.tick, yes_pos, no_pos, self.settings, info.min_order,
