@@ -235,6 +235,8 @@ RULES = [
      True, 0, "% (and 3c+). Dec 9: warhead YES 0.10 -> 0.195, we bought 0.18 and were dumped on"),
     ("SCAN_EVERY_MIN", "Picking markets", "Rescan every", "num", 1, True, None,
      "minutes (a scan takes ~5 s and runs in the background)"),
+    ("PICK_HOLD_MIN", "Picking markets", "Keep a new pick at least", "num", 10, True, None,
+     "minutes, unless it fails a filter (stops markets swapping on every rescan)"),
     ("LOOP_S", "Risk", "Main cycle (positions, hedge timer, stops) every", "num", 5, True, None, "seconds"),
     ("MAX_MARKET_SHARE", "Money", "Max share of the bankroll in one market", "pct", 40, True, 100,
      "%: the rest moves to the next best market"),

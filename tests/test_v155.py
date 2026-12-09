@@ -59,6 +59,7 @@ def feed(creds=None):
     f = Feed(creds=creds)
     f.up = {"market": True, "user": True}
     f.last_msg = {"market": 9e18, "user": 9e18}
+    f.connected_at = {"market": 0.0, "user": 0.0}
     return f
 
 

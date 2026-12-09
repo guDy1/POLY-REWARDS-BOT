@@ -153,6 +153,7 @@ class Feed:
         self.dead: dict[str, float] = {}     # order ids we cancelled: later events for them are ignored
         self.last_msg = {"market": 0.0, "user": 0.0}
         self.up = {"market": False, "user": False}
+        self.connected_at: dict[str, float] = {}   # v1.56: when each feed last (re)connected
         self.running = False
         self.threads: list[threading.Thread] = []
         self.socks: dict[str, object] = {}
@@ -338,6 +339,7 @@ class Feed:
                 sock.send(json.dumps(sub))
                 if kind == "market":
                     self.subscribed = set(sub.get("assets_ids") or [])
+                self.connected_at[kind] = time.time()
                 self.up[kind] = True
                 self.last_msg[kind] = time.time()
                 self._event("feed", feed=kind, connected=True,

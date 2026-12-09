@@ -115,6 +115,8 @@ class Bot:
         self.orders_synced: dict[str, float] = {}     # v1.55: last REST read of a market's open orders
         self.orders_dirty: set[str] = set()           # markets posted / cancelled in since that read
         self.watch_extra: list[str] = []              # v1.55: scanner candidates' tokens for the feed
+        self.picked_at: dict[str, float] = {}         # v1.56: when each pick was first picked
+        self.own_orders: list[dict] = []              # v1.56: our open orders last cycle (scanner leaves them out)
         self.manual_orders: dict[str, dict] = self.load_manual()   # v1.55: placed by hand (panel)
         self.last_rewards = 0.0
         self.reward_seen: dict[str, str] = {}         # day -> last rewards answer logged (log changes only)
@@ -324,8 +326,11 @@ class Bot:
             return []
         now = time.time()
         f = self.feed
+        synced = self.orders_synced.get(condition_id, 0.0)
+        # v1.56: and only for a read made after the user feed last (re)connected: events sent while
+        # it was reconnecting are lost (it reconnects whenever the picked markets change).
         if f is not None and f.ok("user") and condition_id not in self.orders_dirty \
-                and now - self.orders_synced.get(condition_id, 0.0) < self.ORDERS_REST_S:
+                and now - synced < self.ORDERS_REST_S and synced > f.connected_at.get("user", now):
             return f.open_orders(condition_id)
         from py_clob_client_v2 import OpenOrderParams
         rows = self.client.get_open_orders(OpenOrderParams(market=condition_id))
@@ -500,8 +505,13 @@ class Bot:
         try:
             now = time.time()
             excluded = {c: t for c, t in dict(self.excluded).items() if t > now}
+            hold_s = self.cfg.pick_hold_min * 60
+            hold = {c for c in self.picks if now - self.picked_at.get(c, 0.0) < hold_s}
+            own: dict[str, list] = {}
+            for o in self.own_orders:
+                own.setdefault(o.get("cid"), []).append(o)
             return scanner.scan(self.cfg, self.log, exclude=set(excluded), quoting=set(self.picks),
-                                feed=self.feed)
+                                feed=self.feed, hold=hold, own=own)
         except Exception as e:
             self.log.event("scan_error", error=repr(e))
             return None
@@ -531,6 +541,11 @@ class Bot:
         result["next_scan"] = self.last_scan + self.cfg.scan_every_min * 60
         changed = set(result["picks"]) != set(self.picks)
         scanner.save(self.cfg.state_dir, result)
+        now = time.time()
+        for c in result["picks"]:
+            if c not in self.picks:
+                self.picked_at[c] = now           # v1.56: kept at least PICK_HOLD_MIN while it passes
+        self.picked_at = {c: t for c, t in self.picked_at.items() if c in result["picks"]}
         self.picks = list(result["picks"])
         self.budgets = dict(result.get("budgets") or {})
         self.slot_fills = set(result.get("slot_fills") or [])
@@ -599,7 +614,10 @@ class Bot:
         for cid, info in previous.items():
             if cid in infos:
                 continue
-            self.cancel_market(info, "no longer picked", keep_manual=True)
+            # v1.56: shares held here: keep the exit sell (it was cancelled and re-posted at every
+            # change of the picks, Dec 9 RSA every 30-60 s); only the buys go.
+            held_here = pos.get(info.yes_token, 0) > 0.01 or pos.get(info.no_token, 0) > 0.01
+            self.cancel_market(info, "no longer picked", buys_only=held_here, keep_manual=True)
             if pos.get(info.yes_token, 0) > 0.01 or pos.get(info.no_token, 0) > 0.01:
                 infos[cid] = info
                 if cid not in self.exiting:
@@ -1790,6 +1808,7 @@ class Bot:
 
         if self.client is not None:
             self.save_open_orders(book_rows)
+            self.own_orders = book_rows
         if self.client is not None and time.time() - self.last_rewards > REWARDS_EVERY_S:
             self.log_rewards()
 
