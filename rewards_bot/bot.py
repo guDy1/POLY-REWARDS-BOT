@@ -23,7 +23,7 @@ from . import config as config_mod
 from . import polymarket as pm
 from . import history
 from . import scanner
-from .strategy import (Book, JumpGuard, QuoteSettings, RewardParams, desired_quotes, diff_orders, sides_info,
+from .strategy import (Book, JumpGuard, Quote, QuoteSettings, RewardParams, desired_quotes, diff_orders, sides_info,
                        fit_exit_depth,
                        estimate_share, exit_depth, level_sizes, our_q, walk_price)
 
@@ -112,6 +112,10 @@ class Bot:
         self.mid_hist: dict[str, list] = {}           # cid -> [(time, mid)] over the last hour (swing pause)
         self.last_pos: dict[str, float] = {}
         self.feed = None                              # stream.Feed while running with STREAM on
+        self.orders_synced: dict[str, float] = {}     # v1.55: last REST read of a market's open orders
+        self.orders_dirty: set[str] = set()           # markets posted / cancelled in since that read
+        self.watch_extra: list[str] = []              # v1.55: scanner candidates' tokens for the feed
+        self.manual_orders: dict[str, dict] = self.load_manual()   # v1.55: placed by hand (panel)
         self.last_rewards = 0.0
         self.reward_seen: dict[str, str] = {}         # day -> last rewards answer logged (log changes only)
         self.payouts: dict[str, float] = {}           # payout tx -> USDC, sent to the wallet this session
@@ -309,11 +313,27 @@ class Bot:
                 self.entry[r["token_id"]] = r["avg"]
         return pos
 
+    ORDERS_REST_S = 30.0      # v1.55: full REST read of a market's open orders at least this often
+
     def open_orders(self, condition_id: str) -> list[dict]:
+        """Our open orders in a market. v1.55: from the user feed while it is up, the market was read
+        over REST in the last 30 s and the bot has not posted or cancelled there since (so a
+        feed message still on its way can't hide or duplicate an order); otherwise over REST, as
+        before, and that answer re-seeds the feed."""
         if self.client is None:
             return []
+        now = time.time()
+        f = self.feed
+        if f is not None and f.ok("user") and condition_id not in self.orders_dirty \
+                and now - self.orders_synced.get(condition_id, 0.0) < self.ORDERS_REST_S:
+            return f.open_orders(condition_id)
         from py_clob_client_v2 import OpenOrderParams
-        return self.client.get_open_orders(OpenOrderParams(market=condition_id))
+        rows = self.client.get_open_orders(OpenOrderParams(market=condition_id))
+        if f is not None:
+            f.seed_orders(condition_id, rows or [])
+            self.orders_synced[condition_id] = now
+            self.orders_dirty.discard(condition_id)
+        return rows
 
     def cancel(self, ids: list[str]):
         resp = None
@@ -326,11 +346,28 @@ class Bot:
             gone -= set(resp["not_canceled"])
         for oid in gone:
             self.my_orders.pop(oid, None)
+        self.orders_touched(ids, gone)
+
+    def orders_touched(self, ids, gone=()):
+        """After a cancel: the markets involved are read over REST next time (v1.55), and the
+        feed forgets the cancelled orders for good (a late PLACEMENT can't bring one back)."""
+        f = self.feed
+        if f is None or not ids:
+            return
+        for oid in ids:
+            m = (f.orders.get(str(oid)) or {}).get("market")
+            if m:
+                self.orders_dirty.add(m)
+            else:
+                self.orders_dirty.update(self.infos)
+        for oid in gone:
+            f.drop_order(oid)
 
     def cancel_all(self):
         if self.client is not None:
             self.client.cancel_all()
         self.my_orders.clear()
+        self.orders_dirty.update(self.infos)
 
     def check_buy_fills(self, cid: str, open_orders: list[dict], pos: dict[str, float],
                         info) -> bool:
@@ -366,10 +403,12 @@ class Bot:
             return bool(matched)
         return True
 
-    def cancel_market(self, info: pm.MarketInfo, why: str, buys_only: bool = False):
-        """Cancel the market's orders; with buys_only, the resting exit sells of held shares stay."""
+    def cancel_market(self, info: pm.MarketInfo, why: str, buys_only: bool = False, keep_manual: bool = False):
+        """Cancel the market's orders; with buys_only, the resting exit sells of held shares stay;
+        with keep_manual, orders placed by hand from the panel (v1.55) stay."""
         ids = [o["id"] for o in self.open_orders(info.condition_id)
-               if not buys_only or str(o.get("side", "")).upper() != "SELL"]
+               if (not buys_only or str(o.get("side", "")).upper() != "SELL")
+               and not (keep_manual and str(o.get("id")) in self.manual_orders)]
         if ids:
             self.cancel(ids)
             self.log.event("pulled", market=info.slug, orders=len(ids), why=why,
@@ -379,9 +418,9 @@ class Bot:
         pos = self.last_pos if pos is None else pos
         return max(pos.get(info.yes_token, 0.0), pos.get(info.no_token, 0.0)) >= 0.01
 
-    def post(self, info: pm.MarketInfo, q) -> str | None:
+    def post(self, info: pm.MarketInfo, q, ttl: float | None = None, post_only: bool = True) -> str | None:
         token_id = info.yes_token if q.token == "YES" else info.no_token
-        ttl = self.cfg.order_ttl_s
+        ttl = self.cfg.order_ttl_s if ttl is None else ttl
         # Polymarket applies a 60 s security buffer to GTD expirations, so add it on top.
         expiration = int(time.time() + ttl + 60) if ttl > 0 else 0
         if self.client is None:
@@ -400,9 +439,10 @@ class Bot:
         if int(self.cfg.signature_type) == 3 and not self.sig_checked:
             if self.check_wallet_signature(order):
                 order = build()
+        self.orders_dirty.add(info.condition_id)     # v1.55: read this market over REST next time
         try:
             resp = self.client.post_order(order, OrderType.GTD if expiration else OrderType.GTC,
-                                          post_only=True)
+                                          post_only=post_only)
         except Exception as e:
             self.note_rejection(str(e))
             raise
@@ -460,7 +500,8 @@ class Bot:
         try:
             now = time.time()
             excluded = {c: t for c, t in dict(self.excluded).items() if t > now}
-            return scanner.scan(self.cfg, self.log, exclude=set(excluded), quoting=set(self.picks))
+            return scanner.scan(self.cfg, self.log, exclude=set(excluded), quoting=set(self.picks),
+                                feed=self.feed)
         except Exception as e:
             self.log.event("scan_error", error=repr(e))
             return None
@@ -493,6 +534,7 @@ class Bot:
         self.picks = list(result["picks"])
         self.budgets = dict(result.get("budgets") or {})
         self.slot_fills = set(result.get("slot_fills") or [])
+        self.watch_extra = list(result.get("watch") or [])
         if changed or not self.infos:
             self.last_info = 0.0                  # load the new picks' details now
 
@@ -557,7 +599,7 @@ class Bot:
         for cid, info in previous.items():
             if cid in infos:
                 continue
-            self.cancel_market(info, "no longer picked")
+            self.cancel_market(info, "no longer picked", keep_manual=True)
             if pos.get(info.yes_token, 0) > 0.01 or pos.get(info.no_token, 0) > 0.01:
                 infos[cid] = info
                 if cid not in self.exiting:
@@ -790,6 +832,95 @@ class Bot:
                    "size": size, "price": bid}
             self.kill_sell(row, {cid: info.protocol}, event="manual_close")
             pos[token] = 0.0
+
+    def manual_path(self):
+        return self.cfg.state_dir / "manual_orders.json"
+
+    def load_manual(self) -> dict:
+        try:
+            d = json.loads(self.manual_path().read_text(encoding="utf-8"))
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_manual(self):
+        try:
+            tmp = self.manual_path().with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.manual_orders), encoding="utf-8")
+            os.replace(tmp, self.manual_path())
+        except OSError:
+            pass
+
+    def order_requests(self):
+        """v1.55, the panel's Orders tab:
+        - cancel-*.req: cancel that order id (one of the bot's quotes comes back next cycle unless
+          the market is paused or avoided);
+        - order-*.req: place an order by hand ({"market": slug, "token": "YES"/"NO", "side",
+          "price", "size", "post_only"}), good till cancelled. The bot leaves it alone (no
+          re-pricing or cancelling) until it fills or is cancelled from the panel."""
+        for req in sorted(self.cfg.state_dir.glob("cancel-*.req")):
+            try:
+                oid = req.read_text(encoding="utf-8").strip()
+                req.unlink()
+            except OSError:
+                continue
+            if not oid:
+                continue
+            ok, err = True, None
+            try:
+                self.cancel([oid])
+            except Exception as e:
+                ok, err = False, str(e)[:160]
+            self.manual_orders.pop(oid, None)
+            self.save_manual()
+            self.log.event("manual_cancel", order_id=oid, ok=ok, **({"error": err} if err else {}))
+        for req in sorted(self.cfg.state_dir.glob("order-*.req")):
+            try:
+                d = json.loads(req.read_text(encoding="utf-8"))
+                req.unlink()
+            except (OSError, ValueError):
+                try:
+                    req.unlink()
+                except OSError:
+                    pass
+                continue
+            self.manual_order(d if isinstance(d, dict) else {})
+
+    def manual_order(self, d: dict):
+        slug, name = str(d.get("market", "")), str(d.get("token", "")).upper()
+        side = str(d.get("side", "")).upper()
+        try:
+            price, size = float(d.get("price")), float(d.get("size"))
+        except (TypeError, ValueError):
+            price = size = 0.0
+        hit = [i for i in self.infos.values() if i.slug == slug]
+        err = None
+        if not hit:
+            err = "market not found among the bot's markets"
+        elif name not in ("YES", "NO") or side not in ("BUY", "SELL"):
+            err = "token must be YES or NO and side BUY or SELL"
+        elif not 0 < price < 1 or size <= 0:
+            err = "price must be between 0 and 1 and shares above 0"
+        elif self.client is None:
+            err = "not live: nothing placed"
+        if err:
+            self.log.event("manual_order", market=slug, token=name, side=side, price=price, size=size,
+                           ok=False, error=err)
+            return
+        info = hit[0]
+        q = Quote(name, side, round(price, 4), round(size, 2))
+        try:
+            oid = self.post(info, q, ttl=0, post_only=bool(d.get("post_only", True)))
+        except Exception as e:
+            self.log.event("manual_order", market=slug, token=name, side=side, price=price, size=size,
+                           ok=False, error=str(e)[:200])
+            return
+        if oid:
+            self.manual_orders[str(oid)] = {"market": slug, "token": name, "side": side, "price": price,
+                                            "size": size, "at": time.time()}
+            self.save_manual()
+        self.log.event("manual_order", market=slug, token=name, side=side, price=price, size=size,
+                       ok=bool(oid), **({"order_id": oid} if oid else {}))
 
     def whole_balance(self) -> float:
         """Cash plus what the shares held are worth now (live), as at the start with BANKROLL=all."""
@@ -1253,6 +1384,7 @@ class Bot:
             ticks = TickLog(self.cfg.state_dir / "ticks") if self.cfg.tick_log else None
             self.feed = Feed(log=self.log, creds=creds, ticks=ticks)
             self.feed.start()
+            scanner.FEED = self.feed
         except Exception as e:
             self.feed = None
             self.log.event("feed", connected=False, error=repr(e)[:160],
@@ -1300,7 +1432,7 @@ class Bot:
         self.log.event("skip", market=info.slug, why=why, source=source, mid=round(mid, 4))
         self.skip_reason[cid] = "price jump"
         # v1.54: a pause stops buys only; the exit sells of held shares stay on the book
-        self.cancel_market(info, f"price jump ({source})", buys_only=self.holds(info))
+        self.cancel_market(info, f"price jump ({source})", buys_only=self.holds(info), keep_manual=True)
         self.quoting.discard(cid)
         return True
 
@@ -1443,7 +1575,7 @@ class Bot:
         self.last_step = now
         if self.feed is not None:
             self.feed.watch([t for i in self.infos.values() for t in (i.yes_token, i.no_token)],
-                            list(self.infos))
+                            list(self.infos), extra=self.watch_extra)
         cash = self.cash()
         pos = self.positions()
         self.last_pos = dict(pos)
@@ -1482,6 +1614,7 @@ class Bot:
                 return
 
         self.position_actions(pos, books)
+        self.order_requests()
         if self.cfg.position_stop:
             self.check_position_stops(pos, books)
         self.check_hedges(pos, books)
@@ -1541,7 +1674,7 @@ class Bot:
                                    mid=round(book.mid, 4) if book is not None and book.mid is not None else None,
                                    **({"note": "sell-only: exit sells of held shares stay"} if sell_only else {}))
                     self.skip_reason[cid] = key
-                self.cancel_market(info, why, buys_only=sell_only)
+                self.cancel_market(info, why, buys_only=sell_only, keep_manual=True)
                 if not sell_only:
                     continue
             else:
@@ -1575,6 +1708,21 @@ class Bot:
 
             tokens = {"YES": info.yes_token, "NO": info.no_token}
             mine = self.open_orders(cid)
+            if self.manual_orders:
+                live_ids = {str(o.get("id")) for o in mine}
+                gone = [k for k, v in self.manual_orders.items() if v.get("market") == info.slug
+                        and k not in live_ids]
+                for k in gone:                   # filled or cancelled on Polymarket
+                    self.manual_orders.pop(k, None)
+                if gone:
+                    self.save_manual()
+                # v1.55: orders placed by hand stay as they are; a hand-placed sell holds those
+                # shares, so the bot posts no exit sell of its own on that token meanwhile.
+                manual = [o for o in mine if str(o.get("id")) in self.manual_orders]
+                mine = [o for o in mine if str(o.get("id")) not in self.manual_orders]
+                held = {str(o.get("asset_id")) for o in manual if str(o.get("side", "")).upper() == "SELL"}
+                if held:
+                    wanted = [q for q in wanted if not (q.side == "SELL" and tokens[q.token] in held)]
             if self.check_buy_fills(cid, mine, pos, info):
                 wanted = [q for q in wanted if q.side != "BUY"]
             cancel, post = diff_orders(mine, wanted, tokens, now=time.time(),
@@ -1604,7 +1752,8 @@ class Bot:
                 try:
                     raw = self.open_orders(cid)
                     on_book = [describe_order(o, tokens) for o in raw]
-                    book_rows.extend(order_rows(raw, tokens, info, book.mid))
+                    book_rows.extend(dict(r, manual=str(r.get("id")) in self.manual_orders)
+                                     for r in order_rows(raw, tokens, info, book.mid))
                 except Exception as e:
                     self.log.event("open_orders_error", market=info.slug, error=str(e)[:160])
             self.quoted_mid[cid] = book.mid

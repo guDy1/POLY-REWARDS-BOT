@@ -41,8 +41,9 @@ def test_sells_per_day_scales_to_the_window_and_caches(monkeypatch):
     young = scanner.sells_per_day("c2", "Y", age_h=12, now=1_000_000)
     assert young["YES"] == pytest.approx((6 + 10) / (12 + 24) * 24)  # 6 sells in a 12 h old market
     assert (out["hours"], young["hours"]) == (72, 12)
-    scanner.sells_per_day("c1", "Y", age_h=None, now=1_000_100)
-    assert calls == ["c1", "c2"]                            # read again only after 30 min
+    again = scanner.sells_per_day("c1", "Y", age_h=None, now=1_000_100)
+    assert calls == ["c1", "c2", "c1"]                      # v1.55: every scan reads what is new...
+    assert again["YES"] == out["YES"]                        # ...and the same trades aren't counted twice
 
 
 def scan_cfg(**kw):
