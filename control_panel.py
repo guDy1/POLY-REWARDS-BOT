@@ -1177,6 +1177,7 @@ def session_summary(state_dir):
             "start_equity": start_eq, "end_equity": rows[-1][2], "pnl": pnl, "rewards": rewards,
             "start_cash": rows[0][1], "end_cash": rows[-1][1],
             "transfers": transfers, "deposits": sum(x[1] for x in transfers),
+            "cash_pts": [(ep, c) for ep, c, *_ in rows],
             "eq_days": equity_days(rows), "fill_days": fill_days,
             "rewards_kind": "earned" if paid else "-",
             "total": total, "fills": fills, "buys": buys, "paid_days": paid,
@@ -1208,8 +1209,11 @@ def transfer_rows(sess):
             span = (f"made between {fmt_time(since, '%d %b %H:%M')} and {fmt_time(until or t, '%d %b %H:%M')}; "
                     if since else "")
             rows.append({"t": t, "type": "deposit" if u > 0 else "withdrawal", "usdc": u, "net": net,
-                         "what": span + "found by the bot: cash changed by more than the wallet's trades "
-                                        "and rewards explain"})
+                         "what": span + ("found afterwards in the wallet's record (the bot stopped before "
+                                         "its own check); taken out of the session's P&L"
+                                         if since is None and len(when) >= 1 and sm.get("found_after") == u
+                                         else "found by the bot: cash changed by more than the wallet's "
+                                              "trades and rewards explain")})
     return rows, net
 
 
@@ -1395,6 +1399,7 @@ def build_history(profile):
             return out
         activity = th.fetch_activity(addr)
         out["received"] = rewards_received(activity)
+        out["flows"] = th.cash_flow_points(activity)
         trades = th.wallet_trades(activity)
         sales = [e for e in events if e.get("event") != "quote"]
         out["closed"], out["open"] = th.round_trips(trades, th.fetch_positions(addr), sales)
@@ -1455,6 +1460,46 @@ def split_rewards(sessions):
         s["total"] = s["pnl"] + s["rewards"]
         s["roi"] = s["total"] / s["start_equity"] if s["start_equity"] > 0 else None
         s["per_h"] = s["total"] / (s["secs"] / 3600) if s["secs"] >= 180 else None
+    return sessions
+
+
+def missed_transfers(sessions, flows):
+    """v1.53: deposits/withdrawals the bot didn't catch (Dec 9: a $17.75 deposit 4 min before the bot
+    was stopped and the session reset counted as +$17.75 of profit). Per session: the cash change
+    minus what the wallet's own activity moved (`flows`: trades, rewards, redemptions) minus the
+    transfers the bot logged. $1+ left over is money put in or taken out: shown as a transfer on
+    the step where the cash jumped and taken out of that session's P&L and its day."""
+    if not flows:
+        return sessions
+    flows = sorted(flows)
+    times = [t for t, _ in flows]
+    import bisect
+
+    def moved(t0, t1):
+        return sum(v for _, v in flows[bisect.bisect_right(times, t0):bisect.bisect_right(times, t1)])
+    for s in sessions:
+        pts = s.get("cash_pts") or []
+        if len(pts) < 2:
+            continue
+        steps = [(t1, (c1 - c0) - moved(t0, t1)) for (t0, c0), (t1, c1) in zip(pts, pts[1:])]
+        logged = sum(u for _t, u, *_ in s.get("transfers") or [])
+        extra = round(sum(r for _, r in steps) - logged, 2)
+        if abs(extra) < 1.0:
+            continue
+        at = max(steps, key=lambda x: x[1] * (1 if extra > 0 else -1))[0]
+        s.setdefault("transfers", []).append((at, extra, None, None))
+        s["found_after"] = extra
+        s["deposits"] = s.get("deposits", 0.0) + extra
+        s["pnl"] -= extra
+        s["pnl_base"] = s.get("pnl_base", s["pnl"] + extra) - extra
+        eqd = s.get("eq_days") or {}
+        d = local_day(at)
+        if d in eqd:
+            eqd[d] = (eqd[d][0] - extra, eqd[d][1])
+        s["total"] = s["pnl"] + s["rewards"]
+        s["roi"] = s["total"] / s["start_equity"] if s["start_equity"] > 0 else None
+        if s.get("per_h") is not None:
+            s["per_h"] = s["total"] / (s["secs"] / 3600)
     return sessions
 
 
@@ -3638,6 +3683,39 @@ class Panel:
         else:
             messagebox.showinfo("Nothing yet", f"{os.path.basename(path)} does not exist yet.")
 
+def calendar_weeks(rows, year, month):
+    """v1.53 P&L calendar: the month as weeks (Mon-Sun) of (day number or 0 outside the month,
+    that day's By-day row or None)."""
+    import calendar as _cal
+    by = {r["day"]: r for r in rows or []}
+    out = []
+    for week in _cal.Calendar(firstweekday=0).monthdayscalendar(year, month):
+        out.append([(d, by.get(f"{year:04d}-{month:02d}-{d:02d}") if d else None) for d in week])
+    return out
+
+
+def cumulative_pnl(rows):
+    """v1.53 P&L graph: (day, cumulative trading P&L, cumulative total = trading + rewards earned),
+    oldest first, from the By-day rows (deposits are not in them)."""
+    out, tr, tot = [], 0.0, 0.0
+    for r in sorted(rows or [], key=lambda r: r["day"]):
+        tr += r["trading"]
+        tot += r["total"]
+        out.append((r["day"], tr, tot))
+    return out
+
+
+def pnl_color(v, scale):
+    """Green for profit, red for loss, stronger the bigger the day; light grey for ~0."""
+    if v is None:
+        return "#f1f3f4"
+    if abs(v) < 0.005:
+        return "#e8eaed"
+    k = min(1.0, abs(v) / scale) if scale > 0 else 1.0
+    lo, hi = ((232, 245, 233), (30, 142, 62)) if v > 0 else ((252, 232, 230), (197, 34, 31))
+    return "#%02x%02x%02x" % tuple(int(a + (b - a) * (0.25 + 0.75 * k)) for a, b in zip(lo, hi))
+
+
 class ResultsTab:
     """Lifetime results: every session of the live bot, with totals. Read from the state folders and state_archive\\ on disk."""
     COLS = [("session", "Session started", 130), ("time", "Run time", 70),
@@ -3685,6 +3763,25 @@ class ResultsTab:
         inner.add(day_tab, text="  By day  ")
         frame = sess_tab
         cols_path = os.path.join(PROFILES[0].dir, "column_widths.json")
+        # v1.53: P&L calendar (left) and cumulative P&L graph (right) above the By-day table
+        charts = ttk.Frame(day_tab)
+        charts.pack(fill="x", pady=(0, 6))
+        calf = ttk.Frame(charts)
+        calf.pack(side="left", padx=(0, 16))
+        nav = ttk.Frame(calf)
+        nav.pack(fill="x")
+        ttk.Button(nav, text="<", width=3, command=lambda: self.move_month(-1)).pack(side="left")
+        self.month_lbl = ttk.Label(nav, text="", font=(app.font, 11, "bold"), anchor="center")
+        self.month_lbl.pack(side="left", fill="x", expand=True)
+        ttk.Button(nav, text=">", width=3, command=lambda: self.move_month(1)).pack(side="right")
+        self.cal = tk.Canvas(calf, width=7 * 62 + 2, height=6 * 44 + 24, bg="white", highlightthickness=0)
+        self.cal.pack()
+        self.graph = tk.Canvas(charts, height=6 * 44 + 50, bg="white", highlightthickness=0)
+        self.graph.pack(side="left", fill="x", expand=True)
+        self.graph.bind("<Configure>", lambda e: self.draw_graph())
+        self.day_rows = []
+        today = datetime.now()
+        self.month = (today.year, today.month)
         dwrap = ttk.Frame(day_tab)
         dwrap.pack(fill="both", expand=True)
         self.dtree = ttk.Treeview(dwrap, columns=[c[0] for c in self.DCOLS], show="headings")
@@ -3766,6 +3863,7 @@ class ResultsTab:
             hist = getattr(panel, "hist", None) or {}
             received = hist.get("received")
             split_received(sess, received)
+            missed_transfers(sess, hist.get("flows"))
             exclude_payouts(sess, received)
             for sm in sess:
                 if received is None:
@@ -3796,8 +3894,77 @@ class ResultsTab:
         apply_sort(self.tree)
         apply_sort(self.ttree)
 
+    def move_month(self, step):
+        y, m = self.month
+        m += step
+        y, m = (y - 1, 12) if m < 1 else (y + 1, 1) if m > 12 else (y, m)
+        self.month = (y, m)
+        self.draw_calendar()
+
+    def draw_calendar(self):
+        c, rows = self.cal, self.day_rows
+        c.delete("all")
+        y, m = self.month
+        self.month_lbl.config(text=datetime(y, m, 1).strftime("%B %Y"))
+        scale = max([abs(r["total"]) for r in rows] + [0.01])
+        W, H = 62, 44
+        for i, name in enumerate(("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")):
+            c.create_text(i * W + W / 2 + 1, 10, text=name, fill="#5f6368", font=(self.app.font, 8))
+        month_total = 0.0
+        for wi, week in enumerate(calendar_weeks(rows, y, m)):
+            for di, (d, r) in enumerate(week):
+                if not d:
+                    continue
+                x0, y0 = di * W + 1, 22 + wi * H
+                v = r["total"] if r else None
+                month_total += v or 0.0
+                c.create_rectangle(x0, y0, x0 + W - 3, y0 + H - 3, fill=pnl_color(v, scale), outline="#dadce0")
+                c.create_text(x0 + 5, y0 + 4, text=str(d), anchor="nw", fill="#3c4043", font=(self.app.font, 8))
+                if r:
+                    c.create_text(x0 + W / 2 - 1, y0 + H / 2 + 5, text=money(v, True),
+                                  fill="black", font=(self.app.font, 9, "bold"))
+        self.month_lbl.config(text=f"{datetime(y, m, 1):%B %Y}   {money(month_total, True)}")
+
+    def draw_graph(self):
+        g = self.graph
+        g.delete("all")
+        pts = cumulative_pnl(self.day_rows)
+        w, h = max(200, g.winfo_width()), max(120, g.winfo_height())
+        L, R, T, B = 60, 16, 24, 28
+        g.create_text(L, 10, text="Cumulative P&L by day", anchor="w", font=(self.app.font, 10, "bold"))
+        if not pts:
+            g.create_text(w / 2, h / 2, text="no days yet", fill="#5f6368")
+            return
+        vals = [0.0] + [v for _, a, b in pts for v in (a, b)]
+        lo, hi = min(vals), max(vals)
+        if hi - lo < 0.01:
+            lo, hi = lo - 1, hi + 1
+        n = len(pts)
+        X = lambda i: L + (w - L - R) * (i / (n - 1) if n > 1 else 0.5)
+        Y = lambda v: T + (h - T - B) * (hi - v) / (hi - lo)
+        for k in range(5):                                     # grid and $ labels
+            v = lo + (hi - lo) * k / 4
+            g.create_line(L, Y(v), w - R, Y(v), fill="#f1f3f4")
+            g.create_text(L - 6, Y(v), text=money(v, True), anchor="e", fill="#5f6368", font=(self.app.font, 8))
+        g.create_line(L, Y(0), w - R, Y(0), fill="#9aa0a6", dash=(3, 2))
+        step = max(1, n // 8)
+        for i, (d, _, _) in enumerate(pts):
+            if i % step == 0 or i == n - 1:
+                g.create_text(X(i), h - B + 12, text=d[5:].replace("-", "/"), fill="#5f6368", font=(self.app.font, 8))
+        for idx, color, label in ((2, "#1a73e8", "with rewards earned"), (1, "#f29900", "trading only")):
+            xy = [c for i, p in enumerate(pts) for c in (X(i), Y(p[idx]))]
+            if n == 1:
+                g.create_oval(xy[0] - 3, xy[1] - 3, xy[0] + 3, xy[1] + 3, fill=color, outline=color)
+            else:
+                g.create_line(*xy, fill=color, width=2)
+        g.create_text(w - R, 10, text="— with rewards earned", anchor="e", fill="#1a73e8", font=(self.app.font, 9))
+        g.create_text(w - R - 150, 10, text="— trading only", anchor="e", fill="#f29900", font=(self.app.font, 9))
+
     def show_days(self, sess, received):
         rows = daily_rows(sess, received)
+        self.day_rows = rows
+        self.draw_calendar()
+        self.draw_graph()
         tot = {k: sum(r[k] for r in rows) for k in ("trading", "earned", "received", "total", "fills", "buys",
                                                     "transfers")}
         for r in rows + [dict(tot, day=f"Total · {len(rows)} day{'s' * (len(rows) != 1)}", end_equity=None)]:
