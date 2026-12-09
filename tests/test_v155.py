@@ -96,10 +96,11 @@ def test_quiet_since_needs_a_followed_book_and_no_print():
     f.assets, f.extra = ["Y1"], ["C1"]
     assert not f.quiet_since(["C1"], 0)                               # no snapshot yet
     f.handle("market", {"event_type": "book", "asset_id": "C1", "bids": [], "asks": []})
-    seeded = f.books["C1"].seeded
-    assert f.quiet_since(["C1"], seeded + 1) and not f.quiet_since(["C1"], seeded - 1)
+    f.books["C1"].seeded = 100.0                  # fixed times: Windows' clock ticks every ~15 ms
+    assert f.quiet_since(["C1"], 101.0) and not f.quiet_since(["C1"], 99.0)
     f.handle("market", {"event_type": "last_trade_price", "asset_id": "C1", "price": "0.4", "size": "5"})
-    assert not f.quiet_since(["C1"], seeded + 0.000001)
+    assert f.prints["C1"] > 101.0
+    assert not f.quiet_since(["C1"], 101.0)       # a trade printed since then
 
 
 def test_order_events_keep_our_open_orders():
