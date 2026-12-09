@@ -106,10 +106,12 @@ def test_scan_lists_good_pools_whose_minimum_does_not_fit(monkeypatch):
     monkeypatch.setattr(pm, "order_book", lambda t: {"bids": [{"price": "0.39", "size": "100"}],
                                                      "asks": [{"price": "0.41", "size": "100"}]})
     monkeypatch.setattr(scanner, "_end", lambda m: None)
+    monkeypatch.setattr(pm, "market_info", lambda cid: (_ for _ in ()).throw(RuntimeError("offline")))
+    monkeypatch.setattr(scanner, "sells_per_day", lambda *a, **k: {"YES": 0.0, "NO": 0.0, "hours": 72})
     out = scanner.scan(c)
     assert [r["slug"] for r in out["too_big"]] == ["small"]       # $80 doesn't fit even one market
     r = out["too_big"][0]
-    assert r["min_cost"] == 8.0 and r["too_big"] and "per market" in r["skip"]
+    assert r["min_cost"] == 8.0 and r["too_big"] and r["skip"] == "couldn't load details"
     assert out["picks"] == [] and out["per_market"] == 6
 
 

@@ -2775,10 +2775,13 @@ class Panel:
                 isinstance(r.get("score_day"), (int, float)) for r in data.get("candidates") or []) else "")
             + (f"\nOrange: good pools left out because their minimum order costs more than the "
                f"${data.get('per_market', 0):g} each market gets (their $/day is what a minimum "
-               "order would earn). Fewer markets would fit them." if data.get("too_big") else "")))
+               "order would earn). When fewer than the maximum number of markets pass, one whose minimum "
+               "fits 40% of the bank can fill an empty slot." if data.get("too_big") else "")))
         for r in (data.get("candidates") or []) + (data.get("too_big") or []):
             picked = bool(r.get("picked"))
             name = pretty_market(r.get("slug")) + (f"  ({r['skip']})" if r.get("skip") else "")
+            if r.get("slot_fill"):
+                name += f"  (fills an empty slot: minimum ${r.get('min_cost', 0):.2f})"
             tree.insert("", "end", iid=f"s{len(tree.get_children())}|{r.get('slug', '')}", values=(
                 "✓" if picked else "", name, money(r["est_day"]) if isinstance(r.get("est_day"), (int, float)) else "-",
                 money(r["exp_loss_day"]) if isinstance(r.get("exp_loss_day"), (int, float)) else "-",

@@ -359,51 +359,13 @@ def evaluate(m: dict, cfg) -> dict | None:
             "buys": [[q.token, q.price, q.size] for q in quotes if q.side == "BUY"]}
 
 
-def scan(cfg, log=None, max_books: int = 250, exclude=()) -> dict:
-    """Rank rewarded markets and pick the ones to quote. Returns the scanner.json payload."""
-    t0 = time.time()
-    now = dt.datetime.now(dt.timezone.utc)
-    markets = pm.rewards_markets(pages=cfg.scan_pages)
-    dropped: dict[str, int] = {}
-    keep = []
-    for m in markets:
-        why = prefilter(m, cfg, now)
-        if why:
-            dropped[why] = dropped.get(why, 0) + 1
-        else:
-            keep.append(m)
-    keep.sort(key=_rate, reverse=True)
-    keep = keep[:max_books]
-    # Good pools left out only because their minimum order costs more than one market's budget:
-    # rank the biggest few as if the budget fit, to show what fewer, bigger markets would earn.
-    big = []
-    for m in markets:
-        if prefilter(m, cfg, now) != TOO_BIG:
-            continue
-        mc = min_cost(m)
-        if mc <= max(0.0, cfg.bankroll - cfg.reserve) and _prefilter_except_size(m, cfg, now) is None:
-            big.append((m, mc))
-    big.sort(key=lambda x: _rate(x[0]), reverse=True)
-    big = big[:12]
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        rows = [r for r in ex.map(lambda m: evaluate(m, cfg), keep) if r]
-        too_big = [r for r in ex.map(lambda x: evaluate(x[0], _with_budget(cfg, x[1] * 1.02 + 0.01)), big)
-                   if r]
-    for r in too_big:
-        r["skip"] = f"minimum ${r['min_cost']:.2f} > ${cfg.max_market_usd:g} per market"
-        r["too_big"] = True
-    too_big.sort(key=lambda r: r["est_day"], reverse=True)
-    rows.sort(key=lambda r: r["est_day"], reverse=True)
-    use_loss = getattr(cfg, "score_by_loss", False)
-    if use_loss:
-        # Only candidates that pass the filters (at most 40, best est. first) get their trades read.
-        ok = [r for r in rows if r["condition_id"] not in exclude and thin(r, cfg) is None][:40]
-        score_by_loss(ok, cfg)
-        rows.sort(key=lambda r: r.get("score_day", r["est_day"]), reverse=True)
+SLOT_BOOKS = 30   # bigger-minimum markets read per scan for empty slots (highest pools first)
 
-    # Pick greedily by $/day within the bankroll, then confirm each with the CLOB (open, end date).
-    budget = max(0.0, cfg.bankroll - cfg.reserve)
-    picks = []
+
+def pick(rows: list[dict], picks: list[dict], budget: float, cfg, now, exclude=()) -> float:
+    """Pick greedily (rows already ranked) within the budget, confirming each with the CLOB (open,
+    pool, end date). Appends to `picks`, marks the others with a skip reason; returns what is left."""
+    use_loss = getattr(cfg, "score_by_loss", False)
     for r in rows:
         if len(picks) >= cfg.max_markets:
             break
@@ -448,16 +410,83 @@ def scan(cfg, log=None, max_books: int = 250, exclude=()) -> dict:
         r["picked"] = True
         picks.append(r)
         budget -= r["cost"]
-    budgets = allocate(picks, max(0.0, cfg.bankroll - cfg.reserve),
-                       getattr(cfg, "max_market_share", MAX_MARKET_SHARE) or 1.0)
+    return budget
+
+
+def scan(cfg, log=None, max_books: int = 250, exclude=()) -> dict:
+    """Rank rewarded markets and pick the ones to quote. Returns the scanner.json payload."""
+    t0 = time.time()
+    now = dt.datetime.now(dt.timezone.utc)
+    markets = pm.rewards_markets(pages=cfg.scan_pages)
+    dropped: dict[str, int] = {}
+    keep = []
+    for m in markets:
+        why = prefilter(m, cfg, now)
+        if why:
+            dropped[why] = dropped.get(why, 0) + 1
+        else:
+            keep.append(m)
+    keep.sort(key=_rate, reverse=True)
+    keep = keep[:max_books]
+    # Good pools left out only because their minimum order costs more than one market's budget.
+    # v1.50: when fewer than MAX_MARKETS pass, these can fill the empty slots if their minimum order
+    # fits MAX_MARKET_SHARE (40%) of the bank (Dec 9: at $25 / 4 markets, 489 of 1,000 rewarded
+    # markets were dropped as "minimum too big" and 0-1 market passed; the rest sat idle).
+    total = max(0.0, cfg.bankroll - cfg.reserve)
+    share_cap = getattr(cfg, "max_market_share", MAX_MARKET_SHARE) or 1.0
+    wide = max(cfg.max_market_usd, share_cap * total)
+    big = []
+    for m in markets:
+        if prefilter(m, cfg, now) != TOO_BIG:
+            continue
+        mc = min_cost(m)
+        if mc <= total and _prefilter_except_size(m, cfg, now) is None:
+            big.append((m, mc))
+    big.sort(key=lambda x: _rate(x[0]), reverse=True)
+    big = [x for x in big if x[1] <= wide][:SLOT_BOOKS] + [x for x in big if x[1] > wide][:12]
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        rows = [r for r in ex.map(lambda m: evaluate(m, cfg), keep) if r]
+        too_big = [r for r in ex.map(lambda x: evaluate(x[0], _with_budget(cfg, x[1] * 1.02 + 0.01)), big)
+                   if r]
+    for r in too_big:
+        r["skip"] = f"minimum ${r['min_cost']:.2f} > ${cfg.max_market_usd:g} per market"
+        r["too_big"] = True
+    too_big.sort(key=lambda r: r["est_day"], reverse=True)
+    rows.sort(key=lambda r: r["est_day"], reverse=True)
+    use_loss = getattr(cfg, "score_by_loss", False)
+    if use_loss:
+        # Only candidates that pass the filters (at most 40, best est. first) get their trades read.
+        ok = [r for r in rows if r["condition_id"] not in exclude and thin(r, cfg) is None][:40]
+        score_by_loss(ok, cfg)
+        rows.sort(key=lambda r: r.get("score_day", r["est_day"]), reverse=True)
+
+    budget = total
+    picks = []
+    budget = pick(rows, picks, budget, cfg, now, exclude)
+    if len(picks) < cfg.max_markets:
+        # Empty slots: bigger-minimum markets, each at most 40% of the bank and what is left.
+        slot = [r for r in too_big if r["cost"] <= min(wide, budget) + 1e-9]
+        if use_loss:
+            score_by_loss([r for r in slot if r["condition_id"] not in exclude and thin(r, cfg) is None][:20], cfg)
+            slot.sort(key=lambda r: r.get("score_day", r["est_day"]), reverse=True)
+        for r in slot:
+            r["skip"] = f"minimum ${r['min_cost']:.2f}: only for an empty slot"
+        before = len(picks)
+        pick(slot, picks, budget, cfg, now, exclude)
+        for r in picks[before:]:
+            r["slot_fill"] = True
+            r.pop("skip", None)
+    budgets = allocate(picks, total, share_cap)
     for r in picks:
         r["budget"] = budgets[r["condition_id"]]
     out = {"scanned_at": time.time(), "took_s": round(time.time() - t0, 1),
            "markets_seen": len(markets), "books_read": len(keep), "dropped": dropped,
            "budget": round(max(0.0, cfg.bankroll - cfg.reserve), 2),
            "per_market": round(cfg.max_market_usd, 2),
-           "picks": [r["condition_id"] for r in picks], "budgets": budgets, "candidates": rows[:40],
-           "too_big": too_big[:8]}
+           "picks": [r["condition_id"] for r in picks], "budgets": budgets,
+           "slot_fills": [r["condition_id"] for r in picks if r.get("slot_fill")], "candidates": rows[:40],
+           "too_big": [r for r in too_big if r.get("picked")]
+                      + [r for r in too_big if not r.get("picked")][:8]}
     if log is not None:
         log.event("scan", seen=len(markets), books=len(keep), took_s=out["took_s"],
                   picks=[f"{r['slug']} (${r['est_day']}/day, ${r['cost']})" for r in picks])
