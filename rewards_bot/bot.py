@@ -366,11 +366,18 @@ class Bot:
             return bool(matched)
         return True
 
-    def cancel_market(self, info: pm.MarketInfo, why: str):
-        ids = [o["id"] for o in self.open_orders(info.condition_id)]
+    def cancel_market(self, info: pm.MarketInfo, why: str, buys_only: bool = False):
+        """Cancel the market's orders; with buys_only, the resting exit sells of held shares stay."""
+        ids = [o["id"] for o in self.open_orders(info.condition_id)
+               if not buys_only or str(o.get("side", "")).upper() != "SELL"]
         if ids:
             self.cancel(ids)
-            self.log.event("pulled", market=info.slug, orders=len(ids), why=why)
+            self.log.event("pulled", market=info.slug, orders=len(ids), why=why,
+                           **({"kept": "exit sells"} if buys_only else {}))
+
+    def holds(self, info: pm.MarketInfo, pos: dict | None = None) -> bool:
+        pos = self.last_pos if pos is None else pos
+        return max(pos.get(info.yes_token, 0.0), pos.get(info.no_token, 0.0)) >= 0.01
 
     def post(self, info: pm.MarketInfo, q) -> str | None:
         token_id = info.yes_token if q.token == "YES" else info.no_token
@@ -1292,7 +1299,8 @@ class Bot:
                f"{dt.datetime.fromtimestamp(guard.paused_until, dt.timezone.utc):%H:%M}Z")
         self.log.event("skip", market=info.slug, why=why, source=source, mid=round(mid, 4))
         self.skip_reason[cid] = "price jump"
-        self.cancel_market(info, f"price jump ({source})")
+        # v1.54: a pause stops buys only; the exit sells of held shares stay on the book
+        self.cancel_market(info, f"price jump ({source})", buys_only=self.holds(info))
         self.quoting.discard(cid)
         return True
 
@@ -1488,6 +1496,7 @@ class Bot:
             self.paused = False
             self.log.event("resumed")
 
+        book_rows: list[dict] = []
         for cid, info in self.infos.items():
             why = self.tradable(info)
             book = books.get(cid)
@@ -1518,16 +1527,25 @@ class Bot:
                 self.log.event("replaced", market=info.slug, why=why,
                                note="left out of scans for 1 h; scanning for the next market")
                 self.last_scan = 0.0
+            # v1.54: a pause (jump, swing, pump) or a pool / end-date limit stops buys only: shares held
+            # keep their resting exit sell (Dec 9: the pump pause cancelled RSA's "sell 60 @ 0.11" and
+            # never put it back, just as the price came back to 0.11).
+            sell_only = bool(why) and info.accepting_orders and book is not None and book.mid is not None \
+                and self.holds(info, pos)
             if why:
                 self.quoting.discard(cid)
                 self.quoted_mid.pop(cid, None)
-                key = "swing" if why.startswith("swing") else why.split(",")[0]
+                key = skip_key(why)
                 if self.skip_reason.get(cid) != key:
-                    self.log.event("skip", market=info.slug, why=why)
+                    self.log.event("skip", market=info.slug, why=why,
+                                   mid=round(book.mid, 4) if book is not None and book.mid is not None else None,
+                                   **({"note": "sell-only: exit sells of held shares stay"} if sell_only else {}))
                     self.skip_reason[cid] = key
-                self.cancel_market(info, why)
-                continue
-            self.skip_reason.pop(cid, None)
+                self.cancel_market(info, why, buys_only=sell_only)
+                if not sell_only:
+                    continue
+            else:
+                self.skip_reason.pop(cid, None)
 
             params = RewardParams(info.min_size, info.max_spread, info.daily_rate)
             yes_pos, no_pos = pos.get(info.yes_token, 0.0), pos.get(info.no_token, 0.0)
@@ -1549,7 +1567,7 @@ class Bot:
             if self.no_hedge:                   # held by hand: no automatic sells of those shares
                 wanted = [q for q in wanted if not (q.side == "SELL"
                                                     and f"{info.slug}|{q.token}" in self.no_hedge)]
-            if cid in self.exiting or self.pos_stop_until.get(cid, 0) > time.time() or self.state.stopped \
+            if sell_only or cid in self.exiting or self.pos_stop_until.get(cid, 0) > time.time() or self.state.stopped \
                     or self.is_blocked(info):
                 # sell-only: also after a position stop, after the stop-loss, and in a market blocked by hand
                 wanted = [q for q in wanted if q.side == "SELL"]
@@ -1584,7 +1602,9 @@ class Bot:
                 # What Polymarket really has for us in this market after this cycle, so the panel
                 # shows real orders rather than the ones the bot wanted.
                 try:
-                    on_book = [describe_order(o, tokens) for o in self.open_orders(cid)]
+                    raw = self.open_orders(cid)
+                    on_book = [describe_order(o, tokens) for o in raw]
+                    book_rows.extend(order_rows(raw, tokens, info, book.mid))
                 except Exception as e:
                     self.log.event("open_orders_error", market=info.slug, error=str(e)[:160])
             self.quoted_mid[cid] = book.mid
@@ -1619,8 +1639,21 @@ class Bot:
                            **({"levels": levels} if levels else {}),
                            mode=self.mode)
 
+        if self.client is not None:
+            self.save_open_orders(book_rows)
         if self.client is not None and time.time() - self.last_rewards > REWARDS_EVERY_S:
             self.log_rewards()
+
+    def save_open_orders(self, rows: list[dict]):
+        """state/open_orders.json: every order Polymarket has resting for us after this cycle, for
+        the panel's Orders tab. Written to a temp file first so the panel never reads half a file."""
+        path = self.cfg.state_dir / "open_orders.json"
+        try:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"at": time.time(), "orders": rows}), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as e:
+            self.log.event("open_orders_error", error=str(e)[:160])
 
     def log_rewards(self):
         """Today's and yesterday's rewards so far (Polymarket's days are UTC), every minute; an
@@ -1785,6 +1818,15 @@ class Bot:
                 self.log.event("shutdown", note="cancelled all open orders")
 
 
+def skip_key(why: str) -> str:
+    """One "skip" event per kind of pause, not one per cycle as the numbers in the text change."""
+    w = why.lower()
+    for k in ("pumped", "swing", "price jump"):
+        if k in w:
+            return k
+    return why.split(",")[0]
+
+
 def _bot_version() -> str:
     """The exe's version ("1.34") when packaged, "" from source. In Docker the exe's
     build_version.txt is copied next to rewards_bot/ (the updater is not in the image)."""
@@ -1809,6 +1851,32 @@ def held_value(yes_pos: float, no_pos: float, yes_entry, no_entry, mid: float) -
     """What the shares held in one market cost (average buy price; the mid if unknown)."""
     return (yes_pos * (yes_entry if yes_entry else mid)
             + no_pos * (no_entry if no_entry else 1 - mid))
+
+
+def order_rows(orders: list, tokens: dict, info, mid) -> list[dict]:
+    """One dict per open order for the Orders tab: market, token, side, price, shares (total and
+    filled), distance from the mid in cents (on the YES scale) and whether it sits in the reward band."""
+    names = {v: k for k, v in tokens.items()}
+    rows = []
+    for o in orders:
+        try:
+            price = float(o.get("price", 0))
+            size = float(o.get("original_size", 0) or 0)
+            filled = float(o.get("size_matched", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        token = names.get(str(o.get("asset_id"))) or str(o.get("outcome", "?")).upper()
+        row = {"market": info.slug, "cid": info.condition_id, "token": token,
+               "side": str(o.get("side", "?")).upper(), "price": price, "size": size, "filled": filled,
+               "created": o.get("created_at"), "expires": o.get("expiration"), "id": o.get("id")}
+        if mid is not None:
+            yes_price = price if token == "YES" else 1 - price
+            dist = round(abs(yes_price - mid) * 100, 2)
+            row["mid"] = round(mid, 4)
+            row["dist_c"] = dist
+            row["in_band"] = bool(info.max_spread) and dist <= info.max_spread + 1e-9
+        rows.append(row)
+    return rows
 
 
 def describe_order(o: dict, tokens: dict) -> str:

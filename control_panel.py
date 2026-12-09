@@ -1664,6 +1664,71 @@ def sides_text(sides, why):
     return f"{sides}: {why}" if why else sides
 
 
+def orders_table(data, now=None):
+    """Rows for the Orders tab from the bot's state/open_orders.json, and the line above the table.
+    Each row: (tag, values). Buys show the $ they tie up, sells the $ they bring at their price."""
+    now = time.time() if now is None else now
+    orders = (data or {}).get("orders") or []
+    rows, buy_usd, sell_usd = [], 0.0, 0.0
+    for o in orders:
+        try:
+            price, size, filled = float(o.get("price", 0)), float(o.get("size", 0)), float(o.get("filled", 0))
+        except (TypeError, ValueError):
+            continue
+        left = max(0.0, size - filled)
+        usd = left * price
+        side = str(o.get("side", "?")).upper()
+        if side == "BUY":
+            buy_usd += usd
+        else:
+            sell_usd += usd
+        try:
+            created = float(o.get("created") or 0)
+        except (TypeError, ValueError):
+            created = 0.0
+        try:
+            expires = float(o.get("expires") or 0)
+        except (TypeError, ValueError):
+            expires = 0.0
+        dist = o.get("dist_c")
+        band = o.get("in_band")
+        rows.append((side, (
+            pretty_market(o.get("market")), o.get("token", "?"), side, f"{price:g}",
+            f"{left:g}" + (f"  ({filled:g} of {size:g} filled)" if filled > 0 else ""),
+            money(usd),
+            f"{o['mid']:.3f}" if isinstance(o.get("mid"), (int, float)) else "-",
+            f"{dist:g}c" if isinstance(dist, (int, float)) else "-",
+            "-" if band is None or side == "SELL" else ("yes" if band else "no"),
+            human_duration(now - created) if created > 0 else "-",
+            human_duration(expires - now) if expires > now else "-")))
+    at = (data or {}).get("at")
+    if not data:
+        head = "No open orders file yet. The bot writes its open orders here every cycle while it runs."
+    else:
+        head = (f"{len(rows)} open order{'s' if len(rows) != 1 else ''} on Polymarket"
+                + (f" at {fmt_time(at, '%H:%M:%S')}" if at else "")
+                + f":  {money(buy_usd)} in buys,  {money(sell_usd)} in sells."
+                + "  Read from Polymarket each cycle, so this is what is really resting on the book."
+                + "  Reward band: buys within the market's max spread of the mid earn rewards.")
+        if at and now - float(at) > 120:
+            head += f"  (Last written {human_duration(now - float(at))} ago: the bot may be stopped.)"
+    return rows, head
+
+
+def open_card(from_quotes, hist, alive):
+    """(value, P&L, positions, without a buy price) for the Open positions card. v1.54: the wallet's
+    rows (Polymarket's price now, as the Fills tab) whenever they are loaded and priced, not only
+    when the bot is stopped: a paused market logs no quotes, so its last quote's mid goes stale (Dec 9:
+    RSA at its 0.035 low of an hour before showed -$5.05 where the Fills tab said -$0.40). The
+    last quotes only while the wallet's record isn't loaded."""
+    if hist is not None and not hist.get("error"):
+        rows = [r for r in hist.get("open") or [] if r.get("pnl") is not None]
+        if not alive or (rows and len(rows) == len(hist.get("open") or [])):
+            n = len(hist.get("open") or [])
+            return sum(r["value"] for r in rows), sum(r["pnl"] for r in rows), n, n - len(rows)
+    return from_quotes
+
+
 def hist_trading(h, markets=None, since=None):
     """Trading P&L of the wallet from the Trade history: closed trades (with `since`, only those
     closed from then on) plus what the open positions would make at their price now
@@ -2091,6 +2156,22 @@ class Panel:
         self.fill_tree.tag_configure("loss", foreground=self.RED)
         self.fill_empty = ttk.Label(self.fill_tree, text="No open positions. Closed trades are in the "
                                     "Trade history tab.", foreground=self.GREY)
+
+        # orders: what Polymarket really has resting for the bot
+        orf = ttk.Frame(nb, padding=(0, 6, 0, 0))
+        nb.add(orf, text="  Orders  ")
+        self.ord_lbl = ttk.Label(orf, text="", anchor="w")
+        self.ord_lbl.pack(fill="x", pady=(0, 4))
+        cols = [("market", "Market", 330), ("token", "Token", 55), ("side", "Side", 50), ("price", "Price", 60),
+                ("shares", "Shares open", 150), ("usd", "$ value", 75), ("mid", "Mid", 60),
+                ("dist", "From mid", 70), ("band", "Reward band", 85), ("age", "Age", 80),
+                ("exp", "Expires in", 80)]
+        self.ord_tree = self.make_tree("orders", orf, cols, right=("price", "shares", "usd", "mid", "dist", "age",
+                                                                    "exp"), stretch=("market",))
+        self.ord_tree.tag_configure("BUY", foreground=self.GREEN)
+        self.ord_tree.tag_configure("SELL", foreground=self.RED)
+        self.ord_empty = ttk.Label(self.ord_tree, text="No open orders.", foreground=self.GREY)
+        self.ord_mtime = None
 
         # scanner
         scf = ttk.Frame(nb, padding=(0, 6, 0, 0))
@@ -2576,8 +2657,9 @@ class Panel:
         self.render_cards()
         self.render_markets()
         self.render_scanner()
+        self.render_orders()
         self.render_history()
-        for t in (self.mk_tree, self.fill_tree, self.scan_tree, self.hist_tree, self.ev_tree):
+        for t in (self.mk_tree, self.fill_tree, self.ord_tree, self.scan_tree, self.hist_tree, self.ev_tree):
             apply_sort(t)
 
         # a polite stop that is taking too long -> offer to force it
@@ -2661,13 +2743,7 @@ class Panel:
             show("total", total, "trading + rewards, this session (all sessions: Results)")
         else:
             show("total", "-", "loading…", signed=False, color=self.GREY)
-        value, opnl, n, unknown = self.open_positions()
-        if self.hist is not None and not self.hist["error"] and not self.managed_alive():
-            # Bot stopped: the last quotes are stale, so show what the wallet holds now.
-            rows = [r for r in self.hist["open"] if r.get("pnl") is not None]
-            n, unknown = len(self.hist["open"]), len(self.hist["open"]) - len(rows)
-            value = sum(r["value"] for r in rows)
-            opnl = sum(r["pnl"] for r in rows)
+        value, opnl, n, unknown = open_card(self.open_positions(), self.hist, self.managed_alive())
         if n and unknown == n:
             show("open", "?", f"{n} position{'s' * (n != 1)} worth {money(value)} at mid; buy price "
                  "not known yet", signed=False, color=self.GREY)
@@ -2792,6 +2868,20 @@ class Panel:
         self.hist_empty.config(text=h["error"] or "No closed trades yet.")
         self.place_empty(tree, self.hist_empty)
         self.render_fills()                            # drops fills closed since
+
+    def render_orders(self):
+        path = os.path.join(self.p.state_dir, "open_orders.json")
+        mt = mtime(path)
+        if mt == self.ord_mtime and mt is not None and time.time() - mt < 120:
+            return
+        self.ord_mtime = mt
+        rows, head = orders_table(read_json(path))
+        self.ord_lbl.config(text=head)
+        tree = self.ord_tree
+        tree.delete(*tree.get_children())
+        for i, (tag, values) in enumerate(rows):
+            tree.insert("", "end", iid=f"o{i}", values=values, tags=(tag,))
+        self.place_empty(tree, self.ord_empty)
 
     def render_scanner(self):
         path = os.path.join(self.p.state_dir, "scanner.json")
