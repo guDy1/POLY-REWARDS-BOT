@@ -1237,7 +1237,8 @@ class Bot:
         the last hour. Its history starts from Polymarket's price history the first time it is seen,
         then grows with every cycle's mid."""
         lim = self.cfg.max_swing_1h
-        if not lim:
+        pump_lim = getattr(self.cfg, "pump_pct", 0)
+        if not lim and not pump_lim:
             return None
         hist = self.mid_hist.get(cid)
         if hist is None:
@@ -1251,8 +1252,15 @@ class Bot:
         while hist and hist[0][0] < now - 3600:
             hist.pop(0)
         sw = pm.swing(hist, now)
-        if sw > lim + 1e-9:
+        if lim and sw > lim + 1e-9:
             return f"swing {sw * 100:.0f}c in 1h (max {lim * 100:.0f}c)"
+        if pump_lim:
+            # v1.50 pump pause: a move in cents misses a cheap token doubling (Dec 9: warhead YES
+            # 0.10 -> 0.195 was 10c, under the 20c swing line; we bid 0.18 and were dumped on).
+            # 7-day replay: 2.6% of fills, 1.2% of rewards, +$7/week (replay) to +$61 (live losses).
+            tok, rise = pm.pump(hist, now)
+            if rise >= pump_lim - 1e-9:
+                return f"{tok} pumped {rise:.0%} over its 1h low (max {pump_lim:.0%})"
         return None
 
     def token_top(self, info, name: str) -> tuple:

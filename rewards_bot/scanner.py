@@ -220,15 +220,21 @@ def swing_check(r: dict, cfg, yes_token: str | None) -> str | None:
     lost $1.93 each vs ~$0.75; pausing on a 1 h range over 20c came out best (+$90/week).
     The rewards feed shows a new market's day move as 0, so the day-move filter can't see them."""
     lim = getattr(cfg, "max_swing_1h", 0)
-    if not lim or not yes_token:
+    pump_lim = getattr(cfg, "pump_pct", 0)
+    if (not lim and not pump_lim) or not yes_token:
         return None
     try:
-        sw = pm.swing(pm.price_history(yes_token, time.time() - 3600))
+        hist = pm.price_history(yes_token, time.time() - 3600)
     except Exception:
         return None                                   # no history: don't block on a blip
+    sw = pm.swing(hist)
     r["swing"] = sw
-    if sw > lim + 1e-9:
+    if lim and sw > lim + 1e-9:
         return f"swing {sw * 100:.0f}c in 1h (max {lim * 100:.0f}c)"
+    if pump_lim:
+        tok, rise = pm.pump(hist)
+        if rise >= pump_lim - 1e-9:
+            return f"{tok} pumped {rise:.0%} over its 1h low (max {pump_lim:.0%})"
     return None
 
 

@@ -52,3 +52,28 @@ def test_bot_sizes_a_slot_fill_to_its_budget_without_size_by_pool(tmp_path):
     assert b.market_cap("m") == 8.5 and b.market_cap("x") == 6
     b.budgets["m"] = 20.0
     assert b.market_cap("m") == 9.6                                # never over 40% of the bank
+
+
+def test_pump_measures_moves_against_the_low():
+    import time
+    now = time.time()
+    assert pm.pump([(now - 900, 0.10), (now - 60, 0.105), (now, 0.195)], now) == ("YES", 0.95)
+    assert pm.pump([(now - 900, 0.40), (now, 0.45)], now) == ("YES", 0.125)
+    assert pm.pump([(now - 900, 0.90), (now, 0.85)], now) == ("NO", 0.5)        # NO 0.10 -> 0.15
+    assert pm.pump([(now - 900, 0.10), (now, 0.12)], now) == ("YES", 0.0)        # under 3c
+    assert pm.pump([(now, 0.10)], now) == ("", 0.0)
+
+
+def test_bot_and_scanner_pause_a_pumped_market(tmp_path, monkeypatch):
+    import time
+    from rewards_bot import bot as bot_mod
+    now = time.time()
+    info = pm.MarketInfo("c1", "warhead", "", "y", "n", 0.01, 5, 20, 6.5, 50, True, None)
+    monkeypatch.setattr(pm, "price_history", lambda tok, start, end=None: [(now - 1800, 0.10)])
+    b = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path))
+    assert b.swing_why("c1", info, 0.195, now) == "YES pumped 95% over its 1h low (max 50%)"
+    b2 = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path, pump_pct=0))
+    assert b2.swing_why("c1", info, 0.195, now) is None                          # off
+    monkeypatch.setattr(pm, "price_history", lambda tok, start, end=None: [(now - 60, 0.10), (now, 0.195)])
+    assert "pumped" in scanner.swing_check({}, config_mod.Config(), "tok")
+    assert scanner.swing_check({}, config_mod.Config(pump_pct=0), "tok") is None
