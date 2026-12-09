@@ -247,6 +247,8 @@ RULES = [
     ("HOLD_DROP_PCT", "Risk", "Big-drop hold: don't hedge at market when the bid is under entry by", "pct", 20,
      True, 0, "%: hold, keep the resting sell (after 20%+ drops, holding lost 2-11c vs 8-20c selling)"),
     ("HOLD_MAX_H", "Risk", "  ... but sell at market once held for", "num", 6, True, None, "hours"),
+    ("HEDGE_MAX_SLIP", "Risk", "A hedge sells at most this under the best bid", "cents", 2, True, None,
+     "cents (the rest keeps its resting sell; Dec 9: a sweep averaged 3c under the bid)"),
     ("HEDGE_COOLDOWN_MIN", "Risk", "No new buys in a market after a hedge", "num", 30, True, 0, "minutes"),
     ("POS_STOP_PAUSE_MIN", "Risk", "No new buys in a market after a position stop", "num", 30, True, 0,
      "minutes"),

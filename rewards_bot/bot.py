@@ -24,7 +24,7 @@ from . import history
 from . import scanner
 from .strategy import (Book, JumpGuard, QuoteSettings, RewardParams, desired_quotes, diff_orders, sides_info,
                        fit_exit_depth,
-                       estimate_share, exit_depth, level_sizes, our_q)
+                       estimate_share, exit_depth, level_sizes, our_q, walk_price)
 
 
 REWARDS_EVERY_S = 60       # read rewards earned this often (2 calls; far under the rate limits)
@@ -609,16 +609,18 @@ class Bot:
         self.write_status("stopped", note=f"kill switch: {sold} sold, {failed} failed")
         return {"sold": sold, "failed": failed}
 
-    def kill_sell(self, r: dict, protocols: dict, event: str = "kill_sell") -> bool:
-        """One market sell of a whole position; logs what the book paid against its price before."""
+    def kill_sell(self, r: dict, protocols: dict, event: str = "kill_sell", floor: float | None = None) -> bool:
+        """One market sell of a whole position; logs what the book paid against its price before.
+        With `floor` (hedges) it is a FAK limit: nothing sells under that price, the rest stays held."""
         from py_clob_client_v2 import MarketOrderArgs, OrderType
         t0 = time.time()
         size = math.floor(r["size"] * 100) / 100
         try:
             proto = protocols.get(r["condition_id"]) or pm.market_info(r["condition_id"]).protocol
             asset = {"position_id": r["token_id"]} if proto == "v2" else {"token_id": r["token_id"]}
+            limit = {"price": floor} if floor else {}
             order = self.client.create_market_order(MarketOrderArgs(
-                amount=size, side="SELL", order_type=OrderType.FAK, **asset))
+                amount=size, side="SELL", order_type=OrderType.FAK, **limit, **asset))
             resp = self.client.post_order(order, OrderType.FAK)
             ok = bool(resp) and resp.get("success", True) and not resp.get("errorMsg")
             got = None
@@ -631,7 +633,7 @@ class Bot:
                 self.fill_px[r["token_id"]] = (time.time(), "SELL", got)
             self.log.event(event, market=r["slug"], outcome=r["outcome"], size=size,
                            price_before=r["price"], avg_price=round(got, 4) if got else None,
-                           ok=ok, seconds=round(time.time() - t0, 2),
+                           floor=floor, ok=ok, seconds=round(time.time() - t0, 2),
                            resp={k: resp.get(k) for k in ("status", "errorMsg", "orderID",
                                                           "makingAmount", "takingAmount")}
                            if isinstance(resp, dict) else str(resp)[:160])
@@ -1059,7 +1061,15 @@ class Bot:
                     continue
                 if self.cfg.hedge_after_s <= 0 or now - since < self.cfg.hedge_after_s:
                     continue
-                drop = (entry - bid) / entry if entry else 0.0
+                # v1.49: price our whole size against the book, not just the best bid (Dec 9: 57 Russian
+                # warhead shares bought at 0.18 saw a 0.15 bid, 17% under, but the sweep averaged
+                # 0.1175, 35% under: -$3.56 instead of about -$1.71).
+                tick = info.tick or 0.01
+                floor = max(tick, math.floor((bid - self.cfg.hedge_max_slip) / tick + 1e-9) * tick)
+                floor = round(floor, 6)
+                walk = walk_price(book, name, size, floor)
+                walked = walk[0] if walk else bid
+                drop = (entry - walked) / entry if entry else 0.0
                 if self.cfg.hold_drop_pct > 0 and drop >= self.cfg.hold_drop_pct - 1e-9 \
                         and now - since < self.cfg.hold_max_s:
                     # Big-drop hold: research (Dec 4, 7,515 replayed fills) found that after a drop of
@@ -1070,16 +1080,17 @@ class Bot:
                     holds = self.state.data.setdefault("holds", {})
                     if token not in holds:       # what the market sell would have paid now (tracking)
                         holds[token] = {"market": info.slug, "token": name, "size": round(size, 4),
-                                        "entry": round(entry, 4), "bid_at_hold": round(bid, 4),
+                                        "entry": round(entry, 4), "bid_at_hold": round(walked, 4),
                                         "held_at": now_iso(), "t": now, "last_bid": round(bid, 4)}
                         self.state.save()
                     if token not in self.hold_logged:
                         self.hold_logged.add(token)
                         self.log.event("hedge_held", market=info.slug, token=name, size=round(size, 4),
-                                       entry=round(entry, 4), bid=round(bid, 4), drop=round(drop, 3),
+                                       entry=round(entry, 4), bid=round(bid, 4), walked=round(walked, 4),
+                                       drop=round(drop, 3),
                                        until=dt.datetime.fromtimestamp(since + self.cfg.hold_max_s,
                                                                        dt.timezone.utc).strftime("%H:%MZ"),
-                                       note=f"bid {drop:.0%} under entry: holding instead of selling at "
+                                       note=f"our size would sell {drop:.0%} under entry: holding instead of selling at "
                                             f"market until the resting sell fills, or "
                                             f"{self.cfg.hold_max_s / 3600:g} h; no buys here meanwhile")
                     continue
@@ -1091,14 +1102,17 @@ class Bot:
                 self.cancel_market(info, "hedge after fill")
                 self.log.event("hedge", market=info.slug, token=name, size=round(size, 4),
                                entry=round(entry, 4) if entry else None, bid=round(bid, 4),
+                               walked=round(walked, 4), floor=floor,
+                               sellable=round(walk[1], 2) if walk else None,
                                held_min=round((now - since) / 60, 1),
-                               result=round((bid - entry) * size, 2) if entry else None,
-                               note="not sold at entry + 1c in time: selling at market; "
+                               result=round((walked - entry) * size, 2) if entry else None,
+                               note=f"not sold at entry + 1c in time: selling at market, not under {floor:g} "
+                                    "(the rest keeps its resting sell); "
                                     f"no buys here for {self.cfg.hedge_cooldown_s / 60:g} min")
                 if self.client is not None:
                     row = {"token_id": token, "condition_id": cid, "slug": info.slug, "outcome": name,
                            "size": size, "price": bid}
-                    self.kill_sell(row, {cid: info.protocol}, event="hedge_sell")
+                    self.kill_sell(row, {cid: info.protocol}, event="hedge_sell", floor=floor)
                 pos[token] = 0.0
         if self.held_since != before:
             self.state.data["held_since"] = {k: round(v, 1) for k, v in self.held_since.items()}
