@@ -121,6 +121,7 @@ class Config:
 
     # Market scanner (AUTO_MARKETS=true): pick the markets to quote instead of using markets.json.
     auto_markets: bool = True
+    pick_hold_min: float = 10.0     # v1.56: a new pick is kept at least this long while it passes the filters
     scan_every_min: float = 1.0     # rescan this often (v1.52: was 20; a scan takes ~5 s, runs in the background)
     max_markets: int = 4            # quote at most this many markets at once
     scan_min_days_to_end: float = 3.0
@@ -195,6 +196,7 @@ def load(markets_path: str = "markets.json") -> Config:
         run_for_s=_f("RUN_FOR_S", 0.0),
         auto_markets=os.getenv("AUTO_MARKETS", "true").lower() != "false",
         scan_every_min=_f("SCAN_EVERY_MIN", 1.0),
+        pick_hold_min=_f("PICK_HOLD_MIN", 10.0),
         max_markets=int(_f("MAX_MARKETS", 4)),
         scan_min_days_to_end=_f("SCAN_MIN_DAYS_TO_END", 3.0),
         scan_max_day_move=_f("SCAN_MAX_DAY_MOVE", 0.10),

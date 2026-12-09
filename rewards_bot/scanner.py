@@ -505,19 +505,45 @@ def pick(rows: list[dict], picks: list[dict], budget: float, cfg, now, exclude=(
 STICKY = 1.25   # a market being quoted stays picked unless a new one scores this much more (or it fails a filter)
 
 
-def _sticky_sort(rows: list[dict], keep, key):
+def _sticky_sort(rows: list[dict], keep, key, hold=()):
     """Rank rows by `key`, with the markets in `keep` (quoted now) counted STICKY x better, so a
-    1-minute rescan doesn't swap markets (and cancel their orders) on small changes of the estimate."""
+    rescan doesn't swap markets (and cancel their orders) on small changes of the estimate.
+    v1.56: markets in `hold` (picked less than PICK_HOLD_MIN ago) come first: the estimate of a
+    market moves 2x between scans (Dec 9: 1.90-5.14 $/day for the same market within 5 minutes),
+    more than STICKY, so slots 3-4 swapped on almost every 30 s scan."""
     def k(r):
         v = key(r)
-        return v * STICKY if r["condition_id"] in keep and v > 0 else v
+        held = r["condition_id"] in hold
+        return (held, v * STICKY if r["condition_id"] in keep and v > 0 else v)
     rows.sort(key=k, reverse=True)
+
+
+def without_ours(raw: dict, own) -> dict:
+    """v1.56: the YES book without our own resting orders, so the scanner doesn't count us as our
+    own competition. The YES book mirrors the NO book (a NO bid at p is a YES ask at 1 - p), so our
+    NO orders are taken off the other side. `own`: dicts with token, side, price, size, filled."""
+    if not own or not raw:
+        return raw
+    bids = {round(float(l["price"]), 4): float(l["size"]) for l in raw.get("bids") or []}
+    asks = {round(float(l["price"]), 4): float(l["size"]) for l in raw.get("asks") or []}
+    for o in own:
+        try:
+            p, left = float(o["price"]), float(o.get("size", 0)) - float(o.get("filled", 0) or 0)
+        except (KeyError, TypeError, ValueError):
+            continue
+        yes, buy = str(o.get("token")).upper() == "YES", str(o.get("side")).upper() == "BUY"
+        side, px = (bids if buy else asks, p) if yes else (asks if buy else bids, 1 - p)
+        k = round(px, 4)
+        if k in side:
+            side[k] = max(0.0, side[k] - left)
+    return dict(raw, bids=[{"price": str(p), "size": str(z)} for p, z in sorted(bids.items()) if z > 1e-9],
+                asks=[{"price": str(p), "size": str(z)} for p, z in sorted(asks.items(), reverse=True) if z > 1e-9])
 
 
 WATCH = 50       # v1.55: candidates whose books and trades the bot follows on the market feed
 
 
-def scan(cfg, log=None, max_books: int = 500, exclude=(), quoting=(), feed=None) -> dict:
+def scan(cfg, log=None, max_books: int = 500, exclude=(), quoting=(), feed=None, hold=(), own=None) -> dict:
     """Rank rewarded markets and pick the ones to quote. Returns the scanner.json payload."""
     t0 = time.time()
     now = dt.datetime.now(dt.timezone.utc)
@@ -549,9 +575,12 @@ def scan(cfg, log=None, max_books: int = 500, exclude=(), quoting=(), feed=None)
     big.sort(key=lambda x: _rate(x[0]), reverse=True)
     big = [x for x in big if x[1] <= wide][:SLOT_BOOKS] + [x for x in big if x[1] > wide][:12]
     books, src = read_books([yes_no(m)["YES"] for m in keep] + [yes_no(x[0])["YES"] for x in big], feed)
-    rows = [r for r in (evaluate(m, cfg, books.get(yes_no(m)["YES"], {})) for m in keep) if r]
-    too_big = [r for r in (evaluate(x[0], _with_budget(cfg, x[1] * 1.02 + 0.01), books.get(yes_no(x[0])["YES"], {}))
-                           for x in big) if r]
+    own = own or {}
+
+    def bk(m):
+        return without_ours(books.get(yes_no(m)["YES"], {}), own.get(m["condition_id"]))
+    rows = [r for r in (evaluate(m, cfg, bk(m)) for m in keep) if r]
+    too_big = [r for r in (evaluate(x[0], _with_budget(cfg, x[1] * 1.02 + 0.01), bk(x[0])) for x in big) if r]
     for r in too_big:
         r["skip"] = f"minimum ${r['min_cost']:.2f} > ${cfg.max_market_usd:g} per market"
         r["too_big"] = True
@@ -562,7 +591,8 @@ def scan(cfg, log=None, max_books: int = 500, exclude=(), quoting=(), feed=None)
         # Only candidates that pass the filters (at most 40, best est. first) get their trades read.
         ok = [r for r in rows if r["condition_id"] not in exclude and thin(r, cfg) is None][:40]
         score_by_loss(ok, cfg)
-    _sticky_sort(rows, quoting, (lambda r: r.get("score_day", r["est_day"])) if use_loss else (lambda r: r["est_day"]))
+    _sticky_sort(rows, quoting, (lambda r: r.get("score_day", r["est_day"])) if use_loss else (lambda r: r["est_day"]),
+                 hold)
 
     budget = total
     picks = []
@@ -572,7 +602,8 @@ def scan(cfg, log=None, max_books: int = 500, exclude=(), quoting=(), feed=None)
         slot = [r for r in too_big if r["cost"] <= min(wide, budget) + 1e-9]
         if use_loss:
             score_by_loss([r for r in slot if r["condition_id"] not in exclude and thin(r, cfg) is None][:20], cfg)
-        _sticky_sort(slot, quoting, (lambda r: r.get("score_day", r["est_day"])) if use_loss else (lambda r: r["est_day"]))
+        _sticky_sort(slot, quoting, (lambda r: r.get("score_day", r["est_day"])) if use_loss else (lambda r: r["est_day"]),
+                     hold)
         for r in slot:
             r["skip"] = f"minimum ${r['min_cost']:.2f}: only for an empty slot"
         before = len(picks)
