@@ -15,6 +15,7 @@ import math
 import os
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -27,6 +28,7 @@ from .strategy import (Book, JumpGuard, QuoteSettings, RewardParams, desired_quo
                        estimate_share, exit_depth, level_sizes, our_q, walk_price)
 
 
+INFO_EVERY_S = 60          # re-read the picked markets' details (pool, tick, end date); v1.52: was 300
 REWARDS_EVERY_S = 60       # read rewards earned this often (2 calls; far under the rate limits)
 
 
@@ -38,12 +40,14 @@ class Logger:
     def __init__(self, state_dir: Path):
         self.dir = state_dir
         self.dir.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.Lock()              # the background scan logs too (v1.52)
 
     def event(self, kind: str, **kw):
         line = {"ts": now_iso(), "event": kind, **kw}
-        print(json.dumps(line), flush=True)
-        with open(self.dir / "events.jsonl", "a") as f:
-            f.write(json.dumps(line) + "\n")
+        with self.lock:
+            print(json.dumps(line), flush=True)
+            with open(self.dir / "events.jsonl", "a") as f:
+                f.write(json.dumps(line) + "\n")
 
     def row(self, name: str, row: dict):
         path = self.dir / name
@@ -92,6 +96,8 @@ class Bot:
         self.last_scan = 0.0
         self.picks: list[str] = []
         self.exiting: set[str] = set()
+        self.scan_thread: threading.Thread | None = None
+        self.scan_result: dict | None = None      # a background scan's result, applied by refresh_infos
         self.budgets: dict[str, float] = {}       # market -> its share of the money (by est. $/day per $, max 40% each)
         self.slot_fills: set[str] = set()         # picked only to fill an empty slot: minimum over MAX_MARKET_USD
         self.excluded: dict[str, float] = {}      # picks the bot can't quote -> left out of scans until
@@ -442,22 +448,46 @@ class Bot:
         return False
 
     # ----- main loop -----
+    def scan_now(self) -> dict | None:
+        """One scanner run (the markets quoted now are kept unless beaten by 25% or failing a filter)."""
+        try:
+            now = time.time()
+            excluded = {c: t for c, t in dict(self.excluded).items() if t > now}
+            return scanner.scan(self.cfg, self.log, exclude=set(excluded), quoting=set(self.picks))
+        except Exception as e:
+            self.log.event("scan_error", error=repr(e))
+            return None
+
     def run_scan(self):
         """Pick the markets to quote (AUTO_MARKETS). Keeps the previous picks if the scan fails."""
         self.last_scan = time.time()
-        try:
-            now = time.time()
-            self.excluded = {c: t for c, t in self.excluded.items() if t > now}
-            result = scanner.scan(self.cfg, self.log, exclude=set(self.excluded))
-        except Exception as e:
-            self.log.event("scan_error", error=repr(e))
+        self.excluded = {c: t for c, t in self.excluded.items() if t > self.last_scan}
+        self.apply_scan(self.scan_now())
+
+    def start_scan(self):
+        """v1.52: rescan every minute in a background thread, so quoting, hedges and stops never wait
+        on the ~5 s scan; refresh_infos applies the result on the main thread."""
+        if self.scan_thread is not None and self.scan_thread.is_alive():
+            return
+        self.last_scan = time.time()
+        self.excluded = {c: t for c, t in self.excluded.items() if t > self.last_scan}
+
+        def job():
+            self.scan_result = self.scan_now() or {}
+        self.scan_thread = threading.Thread(target=job, name="scan", daemon=True)
+        self.scan_thread.start()
+
+    def apply_scan(self, result: dict | None):
+        if not result:
             return
         result["next_scan"] = self.last_scan + self.cfg.scan_every_min * 60
+        changed = set(result["picks"]) != set(self.picks)
         scanner.save(self.cfg.state_dir, result)
         self.picks = list(result["picks"])
         self.budgets = dict(result.get("budgets") or {})
         self.slot_fills = set(result.get("slot_fills") or [])
-        self.last_info = 0.0                      # load the new picks' details now
+        if changed or not self.infos:
+            self.last_info = 0.0                  # load the new picks' details now
 
     def market_cap(self, cid: str) -> float:
         """Most money one market's buy orders may use: its scanner budget with SIZE_BY_POOL, else
@@ -476,10 +506,16 @@ class Bot:
         return list(self.picks)
 
     def refresh_infos(self):
+        if self.scan_result is not None:
+            result, self.scan_result = self.scan_result, None
+            self.apply_scan(result)
         if self.cfg.auto_markets and not self.state.stopped \
                 and time.time() - self.last_scan >= self.cfg.scan_every_min * 60:
-            self.run_scan()
-        if time.time() - self.last_info < 300 and self.infos:
+            if not self.picks:
+                self.run_scan()                   # nothing to quote yet: wait for the first scan
+            else:
+                self.start_scan()
+        if time.time() - self.last_info < INFO_EVERY_S and self.infos:
             return
         wanted = self.active_ids()
         infos: dict[str, pm.MarketInfo] = {}

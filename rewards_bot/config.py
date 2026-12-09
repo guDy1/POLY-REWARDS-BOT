@@ -84,7 +84,7 @@ class Config:
     min_volume_24h: float = 0.0     # ...and markets trading less than this ($/day); 0 = off
     max_volume_24h: float = 5000.0  # ...and markets trading more than this ($/day): they fill us most; 0 = off
     max_swing_1h: float = 0.20      # pause a market while its price range over the last hour is above this; 0 = off
-    pump_pct: float = 0.50          # pause a market while a token is this far (and 3c+) over its 1 h low; 0 = off
+    pump_pct: float = 0.30          # pause a market while a token is this far (and 3c+) over its 1 h low; 0 = off
     min_day_roi: float = 0.25       # ...and markets whose est. $/day is under this share of the order cost; 0 = off
     block_events: bool = True       # skip esports / sports matches and short events (EVENT_TERMS)
     event_terms: str = ""           # ";;"-separated regexes; "" = the built-in list in scanner.py
@@ -102,7 +102,7 @@ class Config:
     blocked: frozenset = frozenset()  # slugs / condition ids blocked by hand (live\\blocked_markets.json)
     position_stop: str = ""         # sell one position at market this far under its entry ("5c", "30%"); "" = off
     reserve: float = 15.0           # $ never committed to orders
-    balance_every_s: float = 300.0  # BANKROLL=all: re-read the account balance this often while running
+    balance_every_s: float = 60.0    # BANKROLL=all: re-read the account balance this often while running
     max_loss: float = 10.0          # stop everything when equity falls this far below the start
     max_market_usd: float = 50.0    # cap on buy orders per market
     back_ticks: int = 0
@@ -112,20 +112,20 @@ class Config:
     jump_threshold: float = 0.03
     jump_window_s: float = 60.0
     jump_cooldown_s: float = 600.0
-    loop_s: float = 20.0
+    loop_s: float = 5.0             # main cycle: positions, orders, hedge timer, stops (v1.52: was 20 s)
     fast_check_s: float = 2.0       # between cycles, re-check prices this often and pull quotes on a jump (0 = off)
     stream: bool = True             # follow Polymarket's websocket feeds (book moves, our fills)
-    stream_requote_s: float = 2.0   # re-quote at most this often when the feed shows the mid moved
+    stream_requote_s: float = 1.0   # re-quote at most this often when the feed shows the mid moved
     order_ttl_s: float = 300.0      # GTD orders expire on their own this long after posting (0 = GTC)
     run_for_s: float = 0.0          # stop by itself after this many seconds (0 = run until stopped)
 
     # Market scanner (AUTO_MARKETS=true): pick the markets to quote instead of using markets.json.
     auto_markets: bool = True
-    scan_every_min: float = 20.0    # rescan this often
+    scan_every_min: float = 1.0     # rescan this often (v1.52: was 20; a scan takes ~5 s, runs in the background)
     max_markets: int = 4            # quote at most this many markets at once
     scan_min_days_to_end: float = 3.0
     scan_max_day_move: float = 0.10  # skip markets whose price moved more than this in the last day
-    scan_pages: int = 2             # 500 rewarded markets per page, highest pool first
+    scan_pages: int = 20            # at most this many pages of 500 (highest pool first); stops below MIN_DAILY_RATE
     scan_max_spread: float = 0.03   # skip books wider than this (empty books: our share estimate is guesswork)
     scan_max_share: float = 0.50    # rank markets as if our share were at most this
     max_buy_price: float = 0.90     # never buy a token priced above this (those fills lost the most)
@@ -162,7 +162,7 @@ def load(markets_path: str = "markets.json") -> Config:
         max_volume_24h=_f("MAX_VOLUME_24H", 5000.0),
         min_day_roi=_f("MIN_DAY_ROI", 0.25),
         max_swing_1h=_f("MAX_SWING_1H", 0.20),
-        pump_pct=_f("PUMP_PCT", 0.50),
+        pump_pct=_f("PUMP_PCT", 0.30),
         block_events=os.getenv("BLOCK_EVENTS", "true").strip().lower() not in ("0", "false", "no", "off"),
         event_terms=os.getenv("EVENT_TERMS", "").strip(),
         block_avoid=os.getenv("BLOCK_AVOID", "true").strip().lower() not in ("0", "false", "no", "off"),
@@ -177,7 +177,7 @@ def load(markets_path: str = "markets.json") -> Config:
         hold_max_s=_f("HOLD_MAX_H", 6.0) * 3600,
         size_by_pool=os.getenv("SIZE_BY_POOL", "true").strip().lower() not in ("0", "false", "no", "off"),
         reserve=_f("RESERVE", 15.0),
-        balance_every_s=_f("BALANCE_EVERY_MIN", 5.0) * 60,
+        balance_every_s=_f("BALANCE_EVERY_MIN", 1.0) * 60,
         max_loss=_f("MAX_LOSS", 10.0),
         max_market_usd=_f("MAX_MARKET_USD", 50.0),
         back_ticks=int(_f("BACK_TICKS", 0)),
@@ -187,18 +187,18 @@ def load(markets_path: str = "markets.json") -> Config:
         jump_threshold=_f("JUMP_THRESHOLD", 0.03),
         jump_window_s=_f("JUMP_WINDOW_S", 60.0),
         jump_cooldown_s=_f("JUMP_COOLDOWN_S", 600.0),
-        loop_s=_f("LOOP_S", 20.0),
+        loop_s=_f("LOOP_S", 5.0),
         fast_check_s=_fast(_f("FAST_CHECK_S", 2.0)),
         stream=os.getenv("STREAM", "true").lower() != "false",
-        stream_requote_s=_f("STREAM_REQUOTE_S", 2.0),
+        stream_requote_s=_f("STREAM_REQUOTE_S", 1.0),
         order_ttl_s=_f("ORDER_TTL_S", 300.0),
         run_for_s=_f("RUN_FOR_S", 0.0),
         auto_markets=os.getenv("AUTO_MARKETS", "true").lower() != "false",
-        scan_every_min=_f("SCAN_EVERY_MIN", 20.0),
+        scan_every_min=_f("SCAN_EVERY_MIN", 1.0),
         max_markets=int(_f("MAX_MARKETS", 4)),
         scan_min_days_to_end=_f("SCAN_MIN_DAYS_TO_END", 3.0),
         scan_max_day_move=_f("SCAN_MAX_DAY_MOVE", 0.10),
-        scan_pages=int(_f("SCAN_PAGES", 2)),
+        scan_pages=int(_f("SCAN_PAGES", 20)),
         scan_max_spread=_f("SCAN_MAX_SPREAD", 0.03),
         scan_max_share=_f("SCAN_MAX_SHARE", 0.50),
         max_buy_price=_f("MAX_BUY_PRICE", 0.90),

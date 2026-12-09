@@ -5,7 +5,7 @@ from test_scanner import market
 
 
 def setup(monkeypatch, mkts):
-    monkeypatch.setattr(pm, "rewards_markets", lambda pages: mkts)
+    monkeypatch.setattr(pm, "rewards_markets", lambda pages, min_rate=None: mkts)
     monkeypatch.setattr(pm, "order_book", lambda t: {"bids": [{"price": "0.39", "size": "1000"}],
                                                      "asks": [{"price": "0.41", "size": "1000"}]})
     monkeypatch.setattr(scanner, "_end", lambda m: None)
@@ -71,7 +71,7 @@ def test_bot_and_scanner_pause_a_pumped_market(tmp_path, monkeypatch):
     info = pm.MarketInfo("c1", "warhead", "", "y", "n", 0.01, 5, 20, 6.5, 50, True, None)
     monkeypatch.setattr(pm, "price_history", lambda tok, start, end=None: [(now - 1800, 0.10)])
     b = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path))
-    assert b.swing_why("c1", info, 0.195, now) == "YES pumped 95% over its 1h low (max 50%)"
+    assert b.swing_why("c1", info, 0.195, now) == "YES pumped 95% over its 1h low (max 30%)"
     b2 = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path, pump_pct=0))
     assert b2.swing_why("c1", info, 0.195, now) is None                          # off
     monkeypatch.setattr(pm, "price_history", lambda tok, start, end=None: [(now - 60, 0.10), (now, 0.195)])

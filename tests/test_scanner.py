@@ -102,7 +102,7 @@ def test_scan_lists_good_pools_whose_minimum_does_not_fit(monkeypatch):
     small = market(condition_id="s", market_slug="small", rewards_min_size=20)    # 20 x 0.40 = $8 > $6
     big = market(condition_id="b", market_slug="big", rewards_min_size=200,
                  rewards_config=[{"rate_per_day": 500}])                            # $80: more than all
-    monkeypatch.setattr(pm, "rewards_markets", lambda pages: [small, big])
+    monkeypatch.setattr(pm, "rewards_markets", lambda pages, min_rate=None: [small, big])
     monkeypatch.setattr(pm, "order_book", lambda t: {"bids": [{"price": "0.39", "size": "100"}],
                                                      "asks": [{"price": "0.41", "size": "100"}]})
     monkeypatch.setattr(scanner, "_end", lambda m: None)
@@ -130,7 +130,7 @@ def test_scan_rechecks_the_pool_on_the_market_page_and_skips_excluded(monkeypatc
                rewards_config=[{"rate_per_day": 40}])        # the list says $40, the page says $5
     b = market(condition_id="b", market_slug="ok", rewards_min_size=10)
     x = market(condition_id="x", market_slug="excluded", rewards_min_size=10)
-    monkeypatch.setattr(pm, "rewards_markets", lambda pages: [a, b, x])
+    monkeypatch.setattr(pm, "rewards_markets", lambda pages, min_rate=None: [a, b, x])
     monkeypatch.setattr(pm, "order_book", lambda t: {"bids": [{"price": "0.39", "size": "100"}],
                                                      "asks": [{"price": "0.41", "size": "100"}]})
     monkeypatch.setattr(scanner, "_end", lambda m: None)
