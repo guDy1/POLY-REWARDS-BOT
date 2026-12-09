@@ -231,6 +231,8 @@ RULES = [
     ("SCAN_MAX_DAY_MOVE", "Picking markets", "Max price move in the last day", "cents", 10, True, 100, "cents"),
     ("MAX_SWING_1H", "Picking markets", "Swing pause: skip a market whose price ranged more than", "cents", 20,
      True, 0, "cents in the last hour (fills after a 20c+ swing lost 2.5x more; research Dec 4)"),
+    ("PUMP_PCT", "Picking markets", "Pump pause: skip a market while a token is over its 1 h low by", "pct", 50,
+     True, 0, "% (and 3c+). Dec 9: warhead YES 0.10 -> 0.195, we bought 0.18 and were dumped on"),
     ("SCAN_EVERY_MIN", "Picking markets", "Rescan every", "num", 20, True, None, "minutes"),
     ("MAX_MARKET_SHARE", "Money", "Max share of the bankroll in one market", "pct", 40, True, 100,
      "%: the rest moves to the next best market"),

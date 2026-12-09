@@ -84,6 +84,7 @@ class Config:
     min_volume_24h: float = 0.0     # ...and markets trading less than this ($/day); 0 = off
     max_volume_24h: float = 5000.0  # ...and markets trading more than this ($/day): they fill us most; 0 = off
     max_swing_1h: float = 0.20      # pause a market while its price range over the last hour is above this; 0 = off
+    pump_pct: float = 0.50          # pause a market while a token is this far (and 3c+) over its 1 h low; 0 = off
     min_day_roi: float = 0.25       # ...and markets whose est. $/day is under this share of the order cost; 0 = off
     block_events: bool = True       # skip esports / sports matches and short events (EVENT_TERMS)
     event_terms: str = ""           # ";;"-separated regexes; "" = the built-in list in scanner.py
@@ -161,6 +162,7 @@ def load(markets_path: str = "markets.json") -> Config:
         max_volume_24h=_f("MAX_VOLUME_24H", 5000.0),
         min_day_roi=_f("MIN_DAY_ROI", 0.25),
         max_swing_1h=_f("MAX_SWING_1H", 0.20),
+        pump_pct=_f("PUMP_PCT", 0.50),
         block_events=os.getenv("BLOCK_EVENTS", "true").strip().lower() not in ("0", "false", "no", "off"),
         event_terms=os.getenv("EVENT_TERMS", "").strip(),
         block_avoid=os.getenv("BLOCK_AVOID", "true").strip().lower() not in ("0", "false", "no", "off"),

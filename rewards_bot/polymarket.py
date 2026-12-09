@@ -204,6 +204,20 @@ def price_history(token_id: str, start: float, end: float | None = None) -> list
             if p.get("t") is not None and p.get("p") is not None]
 
 
+def pump(points, now: float | None = None, window_s: float = 3600, min_move: float = 0.03) -> tuple:
+    """(token, rise) of the biggest jump over the last `window_s`: how far the latest price is above the
+    lowest one seen, as a share of that low, for YES (the price) and NO (1 - price). Moves under
+    `min_move` count as 0. ("", 0.0) with fewer than 2 points."""
+    now = now or time.time()
+    ps = [p for t, p in points if t >= now - window_s]
+    if len(ps) < 2:
+        return "", 0.0
+    cur, lo, hi = ps[-1], min(ps), max(ps)
+    yes = (cur - lo) / lo if lo > 0 and cur - lo >= min_move - 1e-9 else 0.0
+    no = (hi - cur) / (1 - hi) if hi < 1 and hi - cur >= min_move - 1e-9 else 0.0
+    return ("YES", round(yes, 4)) if yes >= no else ("NO", round(no, 4))
+
+
 def swing(points, now: float | None = None, window_s: float = 3600) -> float:
     """High minus low of the prices seen in the last `window_s` seconds (0 with fewer than 2)."""
     now = now or time.time()
