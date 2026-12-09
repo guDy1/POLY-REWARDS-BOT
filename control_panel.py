@@ -1693,7 +1693,8 @@ def orders_table(data, now=None):
         dist = o.get("dist_c")
         band = o.get("in_band")
         rows.append((side, (
-            pretty_market(o.get("market")), o.get("token", "?"), side, f"{price:g}",
+            pretty_market(o.get("market")) + ("  (by hand)" if o.get("manual") else ""), o.get("token", "?"),
+            side, f"{price:g}",
             f"{left:g}" + (f"  ({filled:g} of {size:g} filled)" if filled > 0 else ""),
             money(usd),
             f"{o['mid']:.3f}" if isinstance(o.get("mid"), (int, float)) else "-",
@@ -1713,6 +1714,37 @@ def orders_table(data, now=None):
         if at and now - float(at) > 120:
             head += f"  (Last written {human_duration(now - float(at))} ago: the bot may be stopped.)"
     return rows, head
+
+
+def order_recs(data):
+    """The order dicts behind orders_table's rows, in the same order (rows it skipped left out)."""
+    out = []
+    for o in (data or {}).get("orders") or []:
+        try:
+            float(o.get("price", 0)), float(o.get("size", 0)), float(o.get("filled", 0))
+        except (TypeError, ValueError):
+            continue
+        out.append(o)
+    return out
+
+
+def order_request(slug, token, side, price, size, post_only=True):
+    """The order-*.req body for New order, or an error message."""
+    if not slug:
+        return None, "Pick a market."
+    try:
+        price, size = float(str(price).strip()), float(str(size).strip())
+    except ValueError:
+        return None, "Price and shares must be numbers."
+    if not 0 < price < 1:
+        return None, "The price is per share, between 0 and 1 (e.g. 0.12)."
+    if size <= 0:
+        return None, "Shares must be above 0."
+    token, side = str(token).upper(), str(side).upper()
+    if token not in ("YES", "NO") or side not in ("BUY", "SELL"):
+        return None, "Pick YES or NO and BUY or SELL."
+    return {"market": slug, "token": token, "side": side, "price": round(price, 4), "size": round(size, 2),
+            "post_only": bool(post_only)}, None
 
 
 def open_card(from_quotes, hist, alive):
@@ -2160,6 +2192,20 @@ class Panel:
         # orders: what Polymarket really has resting for the bot
         orf = ttk.Frame(nb, padding=(0, 6, 0, 0))
         nb.add(orf, text="  Orders  ")
+        obar = ttk.Frame(orf)
+        obar.pack(fill="x", pady=(0, 4))
+        ttk.Label(obar, text="Select an order, then:", foreground=self.GREY).pack(side="left")
+        self.ocancel_btn = ttk.Button(obar, text="Cancel order", command=self.cancel_order)
+        self.ocancel_btn.pack(side="left", padx=(8, 0))
+        self.oclose_btn = ttk.Button(obar, text="Close position (sell now)",
+                                     command=lambda: self.close_position(self.selected_order()))
+        self.oclose_btn.pack(side="left", padx=(6, 0))
+        self.ohold_btn = ttk.Button(obar, text="Don't hedge (keep holding)",
+                                    command=lambda: self.toggle_no_hedge(self.selected_order()))
+        self.ohold_btn.pack(side="left", padx=(6, 0))
+        ttk.Button(obar, text="Avoid this market", command=lambda: self.avoid_market(self.ord_tree)).pack(
+            side="left", padx=(6, 0))
+        ttk.Button(obar, text="New order…", command=self.new_order).pack(side="right")
         self.ord_lbl = ttk.Label(orf, text="", anchor="w")
         self.ord_lbl.pack(fill="x", pady=(0, 4))
         cols = [("market", "Market", 330), ("token", "Token", 55), ("side", "Side", 50), ("price", "Price", 60),
@@ -2170,8 +2216,12 @@ class Panel:
                                                                     "exp"), stretch=("market",))
         self.ord_tree.tag_configure("BUY", foreground=self.GREEN)
         self.ord_tree.tag_configure("SELL", foreground=self.RED)
+        self.ord_tree.tag_configure("manual", foreground="#2563eb")
+        self.ord_tree.bind("<<TreeviewSelect>>", lambda _e: self.sync_order_buttons(), add="+")
         self.ord_empty = ttk.Label(self.ord_tree, text="No open orders.", foreground=self.GREY)
         self.ord_mtime = None
+        self.ord_recs = {}
+        self.sync_order_buttons()
 
         # scanner
         scf = ttk.Frame(nb, padding=(0, 6, 0, 0))
@@ -2875,13 +2925,24 @@ class Panel:
         if mt == self.ord_mtime and mt is not None and time.time() - mt < 120:
             return
         self.ord_mtime = mt
-        rows, head = orders_table(read_json(path))
+        data = read_json(path)
+        rows, head = orders_table(data)
         self.ord_lbl.config(text=head)
         tree = self.ord_tree
+        keep = tree.selection()
         tree.delete(*tree.get_children())
-        for i, (tag, values) in enumerate(rows):
-            tree.insert("", "end", iid=f"o{i}", values=values, tags=(tag,))
+        self.ord_recs = {}
+        for (tag, values), o in zip(rows, order_recs(data)):
+            iid = f"{o.get('id')}|{o.get('market', '')}"
+            if iid in self.ord_recs:
+                continue
+            self.ord_recs[iid] = o
+            tree.insert("", "end", iid=iid, values=values, tags=(tag,) + (("manual",) if o.get("manual") else ()))
+        keep = [i for i in keep if tree.exists(i)]
+        if keep:
+            tree.selection_set(keep)
         self.place_empty(tree, self.ord_empty)
+        self.sync_order_buttons()
 
     def render_scanner(self):
         path = os.path.join(self.p.state_dir, "scanner.json")
@@ -3206,9 +3267,9 @@ class Panel:
         self.hold_btn.config(state=state, text="Resume hedging" if f is not None and position_key(f)
                              in self.no_hedge_keys() else "Don't hedge (keep holding)")
 
-    def close_position(self):
+    def close_position(self, f=None):
         """Ask the running bot to sell the selected position at market (a close-*.req file)."""
-        f = self.selected_fill()
+        f = f if f is not None else self.selected_fill()
         if f is None:
             return
         if self.mode not in ("running", "paused", "stale", "external", "stop_exit"):
@@ -3230,9 +3291,9 @@ class Panel:
         except OSError as e:
             messagebox.showerror("Close position", f"Could not ask the bot: {e}")
 
-    def toggle_no_hedge(self):
+    def toggle_no_hedge(self, f=None):
         """Keep the selected position (no hedge, position stop or exit sell), or undo that."""
-        f = self.selected_fill()
+        f = f if f is not None else self.selected_fill()
         if f is None:
             return
         key = position_key(f)
@@ -3250,6 +3311,117 @@ class Panel:
         except OSError as e:
             messagebox.showerror("Don't hedge", f"Could not save: {e}")
         self.render_fills()
+        self.sync_order_buttons()
+
+    # ---- Orders tab actions (v1.55) ----
+    def bot_running(self, what):
+        if self.mode not in ("running", "paused", "stale", "external", "stop_exit"):
+            messagebox.showinfo("Bot not running", f"Start the bot first: the running bot {what} (it is "
+                                "the one signed in to Polymarket).")
+            return False
+        return True
+
+    def selected_order(self):
+        sel = [i for i in self.ord_tree.selection() if i in self.ord_recs]
+        return self.ord_recs[sel[0]] if sel else None
+
+    def sync_order_buttons(self):
+        o = self.selected_order()
+        state = "normal" if o is not None else "disabled"
+        for b in (self.ocancel_btn, self.oclose_btn, self.ohold_btn):
+            b.config(state=state)
+        self.ohold_btn.config(text="Resume hedging" if o is not None and position_key(o) in self.no_hedge_keys()
+                              else "Don't hedge (keep holding)")
+
+    def write_req(self, prefix, body):
+        path = os.path.join(self.p.state_dir, f"{prefix}-{int(time.time() * 1000)}.req")
+        os.makedirs(self.p.state_dir, exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as fh:
+            fh.write(body)
+        os.replace(path + ".tmp", path)
+
+    def cancel_order(self):
+        o = self.selected_order()
+        if o is None or not self.bot_running("cancels the order"):
+            return
+        what = f"{o.get('side')} {o.get('token')} {o.get('size', 0) - o.get('filled', 0):g} @ {o.get('price'):g}"
+        note = ("" if o.get("manual") else "\n\nThis is one of the bot's own quotes: it puts it back on the next "
+                "cycle unless the market is paused or avoided (Avoid this market).")
+        if not messagebox.askyesno("Cancel order?", f"Cancel {what} in {pretty_market(o.get('market'))}?" + note):
+            return
+        try:
+            self.write_req("cancel", str(o.get("id") or ""))
+        except OSError as e:
+            messagebox.showerror("Cancel order", f"Could not ask the bot: {e}")
+
+    def order_markets(self):
+        """The markets the bot works in now (slug -> title), for New order."""
+        out = {}
+        for slug in list(getattr(self.feed, "markets", {}) or {}):
+            out[slug] = pretty_market(slug)
+        for o in (read_json(os.path.join(self.p.state_dir, "open_orders.json")).get("orders") or []):
+            out.setdefault(o.get("market"), pretty_market(o.get("market")))
+        out.pop(None, None)
+        return out
+
+    def new_order(self):
+        """Place an order by hand through the running bot (an order-*.req file)."""
+        if not self.bot_running("places the order"):
+            return
+        markets = self.order_markets()
+        if not markets:
+            messagebox.showinfo("New order", "The bot has no markets yet. Orders go in markets the bot "
+                                "is working in (quoted or holding shares).")
+            return
+        win = tk.Toplevel(self.root)
+        win.title("New order")
+        fr = ttk.Frame(win, padding=12)
+        fr.pack(fill="both", expand=True)
+        slugs = sorted(markets, key=lambda k: markets[k])
+        sel = self.selected_order()
+        mk = tk.StringVar(value=markets.get(sel.get("market")) if sel and sel.get("market") in markets
+                          else markets[slugs[0]])
+        tok = tk.StringVar(value=(sel or {}).get("token") or "YES")
+        side = tk.StringVar(value="BUY")
+        price = tk.StringVar(value=f"{(sel or {}).get('price', '')}")
+        size = tk.StringVar(value="")
+        post_only = tk.BooleanVar(value=True)
+        rows = [("Market", ttk.Combobox(fr, textvariable=mk, values=[markets[k] for k in slugs], width=60,
+                                        state="readonly")),
+                ("Token", ttk.Combobox(fr, textvariable=tok, values=["YES", "NO"], width=8, state="readonly")),
+                ("Side", ttk.Combobox(fr, textvariable=side, values=["BUY", "SELL"], width=8, state="readonly")),
+                ("Price (0-1)", ttk.Entry(fr, textvariable=price, width=10)),
+                ("Shares", ttk.Entry(fr, textvariable=size, width=10))]
+        for i, (lbl, w) in enumerate(rows):
+            ttk.Label(fr, text=lbl).grid(row=i, column=0, sticky="w", pady=2)
+            w.grid(row=i, column=1, sticky="w", pady=2)
+        ttk.Checkbutton(fr, text="Post only (maker: rejected if it would trade right away)",
+                        variable=post_only).grid(row=len(rows), column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Label(fr, text="Good till cancelled. The bot leaves it alone (no re-pricing); if it fills, the "
+                           "shares are managed like any position (hedge, exit sell).", foreground=self.GREY,
+                  wraplength=460).grid(row=len(rows) + 1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        def send():
+            slug = next((k for k in slugs if markets[k] == mk.get()), None)
+            req, err = order_request(slug, tok.get(), side.get(), price.get(), size.get(), post_only.get())
+            if err:
+                messagebox.showerror("New order", err, parent=win)
+                return
+            if not messagebox.askyesno("Place order?", f"{req['side']} {req['size']:g} {req['token']} @ "
+                                       f"{req['price']:g} in {markets[slug]}\n\n"
+                                       f"{'Cost' if req['side'] == 'BUY' else 'Brings'} "
+                                       f"{money(req['price'] * req['size'])}.", parent=win):
+                return
+            try:
+                self.write_req("order", json.dumps(req))
+            except OSError as e:
+                messagebox.showerror("New order", f"Could not ask the bot: {e}", parent=win)
+                return
+            win.destroy()
+        bar = ttk.Frame(fr)
+        bar.grid(row=len(rows) + 2, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        ttk.Button(bar, text="Place order", command=send).pack(side="right")
+        ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="right", padx=(0, 6))
 
     def add_event_row(self, rec):
         ev = rec.get("event")

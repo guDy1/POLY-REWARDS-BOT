@@ -247,7 +247,10 @@ def swing_check(r: dict, cfg, yes_token: str | None) -> str | None:
 LOSS_WINDOW_S = 72 * 3600     # trades read per candidate
 LOSS_CACHE_S = 300            # re-read a market's trades at most this often (v1.52: was 30 min)
 MIN_SELL_SHARES = 5.0
-_LOSS_CACHE: dict[str, tuple[float, dict]] = {}
+# v1.55: each candidate's trades kept between scans (by condition id); a scan reads only what is new
+# since the newest one kept, so the score is always current (v1.52 kept a 5-minute-old answer).
+_LOSS_CACHE: dict[str, dict] = {}
+FEED = None        # the bot's stream.Feed: lets a scan skip markets the feed saw no trade in
 
 
 def taker_sells(trades: list[dict], yes_token: str) -> dict:
@@ -275,25 +278,56 @@ def blend_rate(count: float, hours: float, prior: float = PRIOR_SELLS_DAY, prior
     return (count + prior * prior_h / 24.0) / (hours + prior_h) * 24.0
 
 
-def sells_per_day(condition_id: str, yes_token: str, age_h: float | None, now: float | None = None) -> dict:
+def _ts(t: dict) -> float:
+    try:
+        return float(t.get("timestamp") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def market_trades(condition_id: str, now: float, tokens=()) -> tuple[list, float]:
+    """A market's trades over the last LOSS_WINDOW_S and the time they cover from. The first read
+    takes up to 4 pages; after that only trades at or after the newest one kept are read (one small
+    request, more pages only when there are more new trades) and those replace the kept ones from
+    that second on, so nothing is counted twice or missed. With the feed following both tokens
+    and no trade printed since the last read, nothing is read at all. A full re-read every
+    LOSS_CACHE_S x 12 (1 h) guards against drift."""
+    since = now - LOSS_WINDOW_S
+    c = _LOSS_CACHE.get(condition_id)
+    if c is None or now - c["full"] > LOSS_CACHE_S * 12:
+        rows = pm.recent_trades(condition_id, since, max_pages=4)
+        start = since
+        if rows and len(rows) >= 2000:            # page cap reached: count from the oldest read
+            start = min(_ts(t) for t in rows)
+        c = {"rows": rows, "start": start, "read": now, "full": now}
+        _LOSS_CACHE[condition_id] = c
+        return rows, start
+    if FEED is not None and tokens and FEED.quiet_since(tokens, c["read"]):
+        c["read"] = now
+        return c["rows"], c["start"]
+    newest = max((_ts(t) for t in c["rows"]), default=since)
+    fresh = pm.recent_trades(condition_id, newest, max_pages=4)
+    old = [t for t in c["rows"] if since <= _ts(t) < newest] if any(_ts(t) for t in c["rows"]) \
+        else []
+    c["rows"] = old + [t for t in fresh if _ts(t) >= newest]
+    c["read"] = now
+    c["start"] = max(c["start"], since)
+    return c["rows"], c["start"]
+
+
+def sells_per_day(condition_id: str, yes_token: str, age_h: float | None, now: float | None = None,
+                  tokens=()) -> dict:
     """Taker sells per day per token over the last 72 h, or the market's life when it is younger
     (blended with PRIOR_SELLS_DAY, see blend_rate). Also returns "hours": the history behind it."""
     now = now or time.time()
-    hit = _LOSS_CACHE.get(condition_id)
-    if hit and now - hit[0] < LOSS_CACHE_S:
-        return hit[1]
-    since = now - LOSS_WINDOW_S
-    trades = pm.recent_trades(condition_id, since, max_pages=4)
-    span = LOSS_WINDOW_S
-    if trades and len(trades) >= 2000:               # page cap reached: count from the oldest read
-        span = max(now - min(t["timestamp"] for t in trades), 3600)
+    trades, start = market_trades(condition_id, now, tokens=tokens)
+    span = min(LOSS_WINDOW_S, max(now - start, 3600))
     if age_h is not None:
         span = min(span, max(age_h * 3600, 3600))
     hours = span / 3600
     n = taker_sells(trades, yes_token)
     out = {k: blend_rate(v, hours) for k, v in n.items()}
     out["hours"] = round(hours, 1)
-    _LOSS_CACHE[condition_id] = (now, out)
     return out
 
 
@@ -310,7 +344,8 @@ def score_by_loss(rows: list[dict], cfg, haircut: float = 0.8, workers: int = 8)
 
     def one(r):
         try:
-            s = sells_per_day(r["condition_id"], r["yes_token"], r.get("age_h"))
+            s = sells_per_day(r["condition_id"], r["yes_token"], r.get("age_h"),
+                              tokens=[t for t in (r["yes_token"], r.get("no_token")) if t])
         except Exception:
             return
         toks = {b[0] for b in r.get("buys") or []}
@@ -322,13 +357,61 @@ def score_by_loss(rows: list[dict], cfg, haircut: float = 0.8, workers: int = 8)
         list(ex.map(one, rows))
 
 
-def evaluate(m: dict, cfg) -> dict | None:
-    """Read the book and estimate our $/day for a minimum-size quote within MAX_MARKET_USD."""
+def yes_no(m: dict) -> dict:
     toks = {t["outcome"].upper(): t["token_id"] for t in m["tokens"]}
     if "YES" not in toks:
         toks = {"YES": m["tokens"][0]["token_id"], "NO": m["tokens"][1]["token_id"]}
+    return toks
+
+
+BOOK_CHUNK = 50      # books per POST /books request
+
+
+def read_books(tokens: list[str], feed=None, workers: int = 8) -> tuple[dict, dict]:
+    """v1.55: the books of many tokens, fast: from the feed when it follows the token, the rest
+    with POST /books, 50 per request, in parallel (Dec 9: 470 books in 0.3 s instead of 8.4 s with
+    470 single reads). A book a batch did not return is read on its own, as before. Returns
+    (books by token, counts by source)."""
+    out: dict[str, dict] = {}
+    n = {"feed": 0, "batch": 0, "single": 0}
+    if feed is not None:
+        for t in tokens:
+            raw = feed.book_raw(t)
+            if raw is not None:
+                out[t] = raw
+                n["feed"] += 1
+    need = [t for t in dict.fromkeys(tokens) if t not in out]
+
+    def chunk(part):
+        try:
+            got = pm.order_books(part) or {}
+        except Exception:
+            got = {}
+        res = {t: got[t] for t in part if t in got}
+        k = len(res)
+        for t in part:
+            if t not in res:
+                try:
+                    res[t] = pm.order_book(t)
+                except Exception:
+                    pass
+        return res, k
+    parts = [need[i:i + BOOK_CHUNK] for i in range(0, len(need), BOOK_CHUNK)]
+    if parts:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for res, k in ex.map(chunk, parts):
+                out.update(res)
+                n["batch"] += k
+                n["single"] += len(res) - k
+    return out, n
+
+
+def evaluate(m: dict, cfg, raw: dict | None = None) -> dict | None:
+    """Estimate our $/day for a minimum-size quote within MAX_MARKET_USD from the market's book
+    (`raw`, read by read_books; read here when not given)."""
+    toks = yes_no(m)
     try:
-        book = Book.from_raw(pm.order_book(toks["YES"]))
+        book = Book.from_raw(raw if raw is not None else pm.order_book(toks["YES"]))
     except Exception:
         return None
     if book.mid is None or book.best_ask - book.best_bid > cfg.scan_max_spread + 1e-9:
@@ -361,7 +444,7 @@ def evaluate(m: dict, cfg) -> dict | None:
             "cost": round(cost, 2), "share": round(share, 4), "est_day": round(est, 2),
             "min_cost": round(min_cost(m), 2), "depth": round(book_depth(book), 2),
             "end": end.strftime("%Y-%m-%d") if end else "", "volume_24h": round(float(m.get("volume_24hr") or 0)),
-            "age_h": age_hours(m), "yes_token": toks["YES"],
+            "age_h": age_hours(m), "yes_token": toks["YES"], "no_token": toks.get("NO"),
             "buys": [[q.token, q.price, q.size] for q in quotes if q.side == "BUY"]}
 
 
@@ -431,7 +514,10 @@ def _sticky_sort(rows: list[dict], keep, key):
     rows.sort(key=k, reverse=True)
 
 
-def scan(cfg, log=None, max_books: int = 500, exclude=(), quoting=()) -> dict:
+WATCH = 50       # v1.55: candidates whose books and trades the bot follows on the market feed
+
+
+def scan(cfg, log=None, max_books: int = 500, exclude=(), quoting=(), feed=None) -> dict:
     """Rank rewarded markets and pick the ones to quote. Returns the scanner.json payload."""
     t0 = time.time()
     now = dt.datetime.now(dt.timezone.utc)
@@ -462,10 +548,10 @@ def scan(cfg, log=None, max_books: int = 500, exclude=(), quoting=()) -> dict:
             big.append((m, mc))
     big.sort(key=lambda x: _rate(x[0]), reverse=True)
     big = [x for x in big if x[1] <= wide][:SLOT_BOOKS] + [x for x in big if x[1] > wide][:12]
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        rows = [r for r in ex.map(lambda m: evaluate(m, cfg), keep) if r]
-        too_big = [r for r in ex.map(lambda x: evaluate(x[0], _with_budget(cfg, x[1] * 1.02 + 0.01)), big)
-                   if r]
+    books, src = read_books([yes_no(m)["YES"] for m in keep] + [yes_no(x[0])["YES"] for x in big], feed)
+    rows = [r for r in (evaluate(m, cfg, books.get(yes_no(m)["YES"], {})) for m in keep) if r]
+    too_big = [r for r in (evaluate(x[0], _with_budget(cfg, x[1] * 1.02 + 0.01), books.get(yes_no(x[0])["YES"], {}))
+                           for x in big) if r]
     for r in too_big:
         r["skip"] = f"minimum ${r['min_cost']:.2f} > ${cfg.max_market_usd:g} per market"
         r["too_big"] = True
@@ -499,6 +585,8 @@ def scan(cfg, log=None, max_books: int = 500, exclude=(), quoting=()) -> dict:
         r["budget"] = budgets[r["condition_id"]]
     out = {"scanned_at": time.time(), "took_s": round(time.time() - t0, 1),
            "markets_seen": len(markets), "books_read": len(keep), "dropped": dropped,
+           "books_from": src,
+           "watch": [t for r in (rows + too_big)[:WATCH] for t in (r["yes_token"], r.get("no_token")) if t],
            "budget": round(max(0.0, cfg.bankroll - cfg.reserve), 2),
            "per_market": round(cfg.max_market_usd, 2),
            "picks": [r["condition_id"] for r in picks], "budgets": budgets,

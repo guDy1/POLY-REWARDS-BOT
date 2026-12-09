@@ -36,12 +36,13 @@ class BookState:
         self.best_bid: float | None = None     # Polymarket also sends these on each change
         self.best_ask: float | None = None
         self.updated = 0.0
+        self.seeded = 0.0                      # time of the last full snapshot (a reconnect re-sends it)
 
     def snapshot(self, msg: dict):
         self.bids = {_f(l.get("price")): _f(l.get("size")) for l in msg.get("bids") or msg.get("buys") or []}
         self.asks = {_f(l.get("price")): _f(l.get("size")) for l in msg.get("asks") or msg.get("sells") or []}
         self.best_bid = self.best_ask = None
-        self.updated = time.time()
+        self.updated = self.seeded = time.time()
 
     def change(self, price: float, side: str, size: float, best_bid=None, best_ask=None):
         levels = self.bids if side.upper() in ("BUY", "BID") else self.asks
@@ -144,6 +145,12 @@ class Feed:
         self.assets: list[str] = []
         self.markets: list[str] = []
         self.fills: list[dict] = []
+        self.extra: list[str] = []           # v1.55: scanner candidates' tokens (books + trade prints, no wake)
+        self.prints: dict[str, float] = {}   # token -> time of its last trade print on the feed
+        self.orders: dict[str, dict] = {}    # v1.55: our open orders from the user feed, by order id
+        self.order_seen = 0.0                # last order event (PLACEMENT / UPDATE / CANCELLATION)
+        self.subscribed: set[str] = set()    # tokens the open market socket is subscribed to
+        self.dead: dict[str, float] = {}     # order ids we cancelled: later events for them are ignored
         self.last_msg = {"market": 0.0, "user": 0.0}
         self.up = {"market": False, "user": False}
         self.running = False
@@ -171,30 +178,111 @@ class Feed:
             b = self.books.get(token)
             return (None, None) if b is None else b.top()
 
+    def book_raw(self, token: str) -> dict | None:
+        """v1.55: a token's book from the feed in the REST /book shape, or None when the feed is
+        down or has no snapshot for it yet (the scanner then reads it over HTTP)."""
+        if not self.ok("market"):
+            return None
+        with self.lock:
+            b = self.books.get(token)
+            if b is None or not b.seeded:
+                return None
+            return {"asset_id": token,
+                    "bids": [{"price": str(p), "size": str(z)} for p, z in sorted(b.bids.items()) if z > 0],
+                    "asks": [{"price": str(p), "size": str(z)} for p, z in sorted(b.asks.items(), reverse=True)
+                             if z > 0]}
+
+    def quiet_since(self, tokens, since: float) -> bool:
+        """v1.55: True when the feed has followed every one of `tokens` without a gap since `since`
+        and printed no trade on them: their trade history can't have changed, so the scanner skips
+        re-reading it. Any doubt (feed down, a reconnect, a token not followed) answers False."""
+        if not self.ok("market"):
+            return False
+        with self.lock:
+            for t in tokens:
+                b = self.books.get(t)
+                if b is None or not b.seeded or b.seeded > since or self.prints.get(t, 0.0) >= since:
+                    return False
+        return True
+
+    def open_orders(self, condition_id: str) -> list[dict]:
+        """v1.55: our open orders in a market as the user feed last reported them, in the REST
+        get_orders shape."""
+        with self.lock:
+            return [dict(o) for o in self.orders.values() if o.get("market") == condition_id]
+
+    def seed_orders(self, condition_id: str, orders: list[dict]):
+        """Replace what the feed knows about a market's orders with a full REST read (the 30 s
+        safety check and the first read of a market)."""
+        with self.lock:
+            for k in [k for k, o in self.orders.items() if o.get("market") == condition_id]:
+                self.orders.pop(k, None)
+            for o in orders:
+                if o.get("id") and str(o["id"]) not in self.dead:
+                    self.orders[str(o["id"])] = dict(o, market=condition_id)
+
+    def drop_order(self, order_id: str):
+        now = time.time()
+        with self.lock:
+            self.orders.pop(str(order_id), None)
+            self.dead[str(order_id)] = now
+            if len(self.dead) > 2000:
+                for k in [k for k, t in self.dead.items() if now - t > 3600]:
+                    self.dead.pop(k, None)
+
     def pop_fills(self) -> list[dict]:
         with self.lock:
             out, self.fills = self.fills, []
         return out
 
     # ----- subscriptions -----
-    def watch(self, assets: list[str], markets: list[str]):
-        """Set the tokens (market feed) and condition ids (user feed) to follow. A change
-        reconnects the feeds with the new list."""
+    def watch(self, assets: list[str], markets: list[str], extra=()):
+        """Set the tokens we quote (market feed; their changes wake the bot), the condition ids
+        (user feed) and v1.55 `extra` tokens (scanner candidates: books and trade prints kept, no
+        wake). A token change is sent to the open market socket as subscribe / unsubscribe frames,
+        so candidates coming and going don't drop the feed; a change of markets reconnects the
+        user feed."""
         assets, markets = sorted(set(assets)), sorted(set(markets))
-        if assets == self.assets and markets == self.markets:
+        extra = sorted(set(extra) - set(assets))
+        if assets == self.assets and markets == self.markets and extra == self.extra:
             return
+        users_changed = markets != self.markets
         with self.lock:
-            self.assets, self.markets = assets, markets
+            self.assets, self.markets, self.extra = assets, markets, extra
+            keep = set(assets) | set(extra)
             for t in list(self.books):
-                if t not in assets:
+                if t not in keep:
                     self.books.pop(t)
-        for kind in list(self.socks):            # the loops reconnect quietly with the new lists
-            s = self.socks.pop(kind, None)
+            for t in list(self.prints):
+                if t not in keep:
+                    self.prints.pop(t)
+            if users_changed:
+                for k in [k for k, o in self.orders.items() if o.get("market") not in markets]:
+                    self.orders.pop(k, None)
+        sock = self.socks.get("market")
+        want = set(assets) | set(extra)
+        if sock is not None and self.up.get("market"):
+            add, drop = sorted(want - self.subscribed), sorted(self.subscribed - want)
             try:
-                if s is not None:
-                    s.close()
+                if add:
+                    sock.send(json.dumps({"assets_ids": add, "operation": "subscribe"}))
+                if drop:
+                    sock.send(json.dumps({"assets_ids": drop, "operation": "unsubscribe"}))
+                self.subscribed = want
             except Exception:
-                pass
+                self._close("market")            # the loop reconnects with the full list
+        elif sock is not None and want != self.subscribed:
+            self._close("market")
+        if users_changed:
+            self._close("user")
+
+    def _close(self, kind: str):
+        s = self.socks.pop(kind, None)
+        try:
+            if s is not None:
+                s.close()
+        except Exception:
+            pass
 
     def start(self):
         if self.running:
@@ -219,7 +307,8 @@ class Feed:
     # ----- the socket loops -----
     def _subscribe_msg(self, kind: str) -> dict | None:
         if kind == "market":
-            return {"assets_ids": self.assets, "type": "market"} if self.assets else None
+            ids = list(self.assets) + [t for t in self.extra if t not in self.assets]
+            return {"assets_ids": ids, "type": "market"} if ids else None
         if not self.markets or self.creds is None:
             return None
         return {"auth": {"apiKey": self.creds.api_key, "secret": self.creds.api_secret,
@@ -247,6 +336,8 @@ class Feed:
                     sock = websocket.create_connection(url, timeout=2.0)
                 self.socks[kind] = sock
                 sock.send(json.dumps(sub))
+                if kind == "market":
+                    self.subscribed = set(sub.get("assets_ids") or [])
                 self.up[kind] = True
                 self.last_msg[kind] = time.time()
                 self._event("feed", feed=kind, connected=True,
@@ -313,11 +404,16 @@ class Feed:
             except Exception:
                 pass
         with self.lock:
-            if et == "book":
+            if et == "last_trade_price":
                 tok = str(msg.get("asset_id", ""))
-                if tok in self.assets:
+                if tok in self.assets or tok in self.extra:
+                    self.prints[tok] = time.time()
+            elif et == "book":
+                tok = str(msg.get("asset_id", ""))
+                if tok in self.assets or tok in self.extra:
                     self.books.setdefault(tok, BookState()).snapshot(msg)
-                    self.wake.set()
+                    if tok in self.assets:
+                        self.wake.set()
             elif et == "price_change":
                 changes = msg.get("price_changes")
                 if changes is None:              # older format: one asset, "changes" list
@@ -329,14 +425,16 @@ class Feed:
                         continue
                     b.change(_f(c.get("price")), str(c.get("side", "")), _f(c.get("size")),
                              c.get("best_bid"), c.get("best_ask"))
-                    self.wake.set()
+                    if tok in self.assets:
+                        self.wake.set()
             elif et == "best_bid_ask":
                 b = self.books.get(str(msg.get("asset_id", "")))
                 if b is not None:
                     b.best_bid = _f(msg.get("best_bid"), None)
                     b.best_ask = _f(msg.get("best_ask"), None)
                     b.updated = time.time()
-                    self.wake.set()
+                    if str(msg.get("asset_id", "")) in self.assets:
+                        self.wake.set()
 
     def _tick(self, et: str, msg: dict):
         """Trade-by-trade logging (TICK_LOG) of the tokens we watch."""
@@ -357,6 +455,9 @@ class Feed:
     def _user(self, et: str, msg: dict):
         """A trade of ours. We quote as a maker, so our side is in maker_orders; a trade where we
         were the taker (a market sell) is reported with our order as the taker order."""
+        if et == "order":
+            self._order(msg)
+            return
         if et != "trade":
             return
         status = str(msg.get("status", "")).upper()
@@ -402,6 +503,30 @@ class Feed:
                     self.fills.append(f)
         if fills:
             self.wake.set()
+
+
+    def _order(self, msg: dict):
+        """v1.55: one of our orders was placed, (partly) matched or cancelled. Kept in the REST
+        get_orders shape so the bot reads the feed and the REST answer the same way."""
+        oid = str(msg.get("id") or "")
+        if not oid:
+            return
+        owner = self.creds.api_key if self.creds is not None else None
+        if owner is not None and msg.get("owner") not in (None, owner):
+            return
+        kind = str(msg.get("type", "")).upper()
+        left = _f(msg.get("original_size")) - _f(msg.get("size_matched"))
+        with self.lock:
+            self.order_seen = time.time()
+            if oid in self.dead:
+                return
+            if kind == "CANCELLATION" or left <= 1e-9 or str(msg.get("status", "")).upper() in (
+                    "CANCELED", "CANCELLED", "MATCHED", "INVALID"):
+                self.orders.pop(oid, None)
+                return
+            self.orders[oid] = {k: msg.get(k) for k in (
+                "id", "market", "asset_id", "side", "price", "original_size", "size_matched", "outcome",
+                "created_at", "expiration", "order_type", "status")}
 
 
 def _flip(side) -> str:
