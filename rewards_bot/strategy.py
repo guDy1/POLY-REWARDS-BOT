@@ -52,6 +52,29 @@ def exit_depth(book: Book, token: str, within: float = 0.02) -> float:
     return sum((1 - p) * s for p, s in book.asks if p - top <= within + 1e-9)
 
 
+def walk_price(book: Book, token: str, size: float, floor: float = 0.0) -> tuple[float, float] | None:
+    """Average price a market sell of `size` shares of `token` would get, walking the bids from the
+    best down (YES bids are the book's bids, NO bids are 1 - the YES asks), and the shares the book
+    takes at `floor` or better. Shares the book can't take are counted at its lowest bid, so a thin
+    book reads as a deep drop. None when there are no bids. (v1.49: Dec 9, 57 Russian warhead shares
+    at a 0.15 best bid averaged 0.1175 when swept.)"""
+    levels = book.bids if token == "YES" else [(round(1 - p, 6), s) for p, s in book.asks]
+    if not levels or size <= 0:
+        return None
+    left, usd, taken = size, 0.0, 0.0
+    for p, s in levels:
+        q = min(left, s)
+        usd += p * q
+        if p >= floor - 1e-9:
+            taken += q
+        left -= q
+        if left <= 1e-9:
+            break
+    if left > 1e-9:
+        usd += levels[-1][0] * left
+    return usd / size, taken
+
+
 def level_sizes(book: Book, token: str, price: float, tick: float, n: int = 4) -> list[float]:
     """Shares bid for `token` at `price` and at the n-1 ticks under it (token terms; our own resting
     order included when it is on the book). NO bids are the YES asks at 1 - price."""

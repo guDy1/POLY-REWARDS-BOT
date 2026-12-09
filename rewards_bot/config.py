@@ -96,6 +96,7 @@ class Config:
     hold_drop_pct: float = 0.20     # big-drop hold: at hedge time a bid this far under entry is not sold at market...
     hold_max_s: float = 21600.0     # ...until the shares have been held this long (0.20 / 6 h; HOLD_DROP_PCT=0 = off)
     hedge_after_s: float = 180.0    # after a fill: sell at entry + 1c for this long, then at market (0 = off)
+    hedge_max_slip: float = 0.02    # a hedge sell never goes more than this under the best bid (FAK limit)
     size_by_pool: bool = True       # split the money over markets by reward pool, bigger orders in better pools
     blocked: frozenset = frozenset()  # slugs / condition ids blocked by hand (live\\blocked_markets.json)
     position_stop: str = ""         # sell one position at market this far under its entry ("5c", "30%"); "" = off
@@ -168,6 +169,7 @@ def load(markets_path: str = "markets.json") -> Config:
         hedge_cooldown_s=_f("HEDGE_COOLDOWN_MIN", 30.0) * 60,
         pos_stop_pause_s=_f("POS_STOP_PAUSE_MIN", 30.0) * 60,
         hedge_after_s=_f("HEDGE_AFTER_MIN", 3.0) * 60,
+        hedge_max_slip=_f("HEDGE_MAX_SLIP", 0.02),
         hold_drop_pct=_f("HOLD_DROP_PCT", 0.20),
         tick_log=os.getenv("TICK_LOG", "true").strip().lower() not in ("0", "false", "no", "off"),
         hold_max_s=_f("HOLD_MAX_H", 6.0) * 3600,
