@@ -60,7 +60,7 @@ def setup_scan(monkeypatch, sells):
                tokens=[{"token_id": "ya", "outcome": "Yes", "price": 0.4}, {"token_id": "na", "outcome": "No", "price": 0.6}])
     b = market(condition_id="b", market_slug="quiet", rewards_min_size=10, rewards_config=[{"rate_per_day": 60}],
                tokens=[{"token_id": "yb", "outcome": "Yes", "price": 0.4}, {"token_id": "nb", "outcome": "No", "price": 0.6}])
-    monkeypatch.setattr(pm, "rewards_markets", lambda pages: [a, b])
+    monkeypatch.setattr(pm, "rewards_markets", lambda pages, min_rate=None: [a, b])
     monkeypatch.setattr(pm, "order_book", lambda t: {"bids": [{"price": "0.39", "size": "100"}],
                                                      "asks": [{"price": "0.41", "size": "100"}]})
     monkeypatch.setattr(scanner, "_end", lambda m: None)

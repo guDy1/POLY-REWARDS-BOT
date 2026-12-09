@@ -245,7 +245,7 @@ def swing_check(r: dict, cfg, yes_token: str | None) -> str | None:
 # rewards minus that predicted loss turned the replay's top 8 from -$14/day to +$65/day.
 # Calibration (live): every taker sell of 5+ shares cost us about 0.71c per share of our order.
 LOSS_WINDOW_S = 72 * 3600     # trades read per candidate
-LOSS_CACHE_S = 1800           # re-read a market's trades at most this often
+LOSS_CACHE_S = 300            # re-read a market's trades at most this often (v1.52: was 30 min)
 MIN_SELL_SHARES = 5.0
 _LOSS_CACHE: dict[str, tuple[float, dict]] = {}
 
@@ -419,11 +419,23 @@ def pick(rows: list[dict], picks: list[dict], budget: float, cfg, now, exclude=(
     return budget
 
 
-def scan(cfg, log=None, max_books: int = 250, exclude=()) -> dict:
+STICKY = 1.25   # a market being quoted stays picked unless a new one scores this much more (or it fails a filter)
+
+
+def _sticky_sort(rows: list[dict], keep, key):
+    """Rank rows by `key`, with the markets in `keep` (quoted now) counted STICKY x better, so a
+    1-minute rescan doesn't swap markets (and cancel their orders) on small changes of the estimate."""
+    def k(r):
+        v = key(r)
+        return v * STICKY if r["condition_id"] in keep and v > 0 else v
+    rows.sort(key=k, reverse=True)
+
+
+def scan(cfg, log=None, max_books: int = 500, exclude=(), quoting=()) -> dict:
     """Rank rewarded markets and pick the ones to quote. Returns the scanner.json payload."""
     t0 = time.time()
     now = dt.datetime.now(dt.timezone.utc)
-    markets = pm.rewards_markets(pages=cfg.scan_pages)
+    markets = pm.rewards_markets(pages=cfg.scan_pages, min_rate=cfg.min_daily_rate)
     dropped: dict[str, int] = {}
     keep = []
     for m in markets:
@@ -464,7 +476,7 @@ def scan(cfg, log=None, max_books: int = 250, exclude=()) -> dict:
         # Only candidates that pass the filters (at most 40, best est. first) get their trades read.
         ok = [r for r in rows if r["condition_id"] not in exclude and thin(r, cfg) is None][:40]
         score_by_loss(ok, cfg)
-        rows.sort(key=lambda r: r.get("score_day", r["est_day"]), reverse=True)
+    _sticky_sort(rows, quoting, (lambda r: r.get("score_day", r["est_day"])) if use_loss else (lambda r: r["est_day"]))
 
     budget = total
     picks = []
@@ -474,7 +486,7 @@ def scan(cfg, log=None, max_books: int = 250, exclude=()) -> dict:
         slot = [r for r in too_big if r["cost"] <= min(wide, budget) + 1e-9]
         if use_loss:
             score_by_loss([r for r in slot if r["condition_id"] not in exclude and thin(r, cfg) is None][:20], cfg)
-            slot.sort(key=lambda r: r.get("score_day", r["est_day"]), reverse=True)
+        _sticky_sort(slot, quoting, (lambda r: r.get("score_day", r["est_day"])) if use_loss else (lambda r: r["est_day"]))
         for r in slot:
             r["skip"] = f"minimum ${r['min_cost']:.2f}: only for an empty slot"
         before = len(picks)
@@ -493,7 +505,7 @@ def scan(cfg, log=None, max_books: int = 250, exclude=()) -> dict:
            "slot_fills": [r["condition_id"] for r in picks if r.get("slot_fill")], "candidates": rows[:40],
            "too_big": [r for r in too_big if r.get("picked")]
                       + [r for r in too_big if not r.get("picked")][:8]}
-    if log is not None:
+    if log is not None and set(out["picks"]) != set(quoting):     # every minute: log only changes
         log.event("scan", seen=len(markets), books=len(keep), took_s=out["took_s"],
                   picks=[f"{r['slug']} (${r['est_day']}/day, ${r['cost']})" for r in picks])
     return out

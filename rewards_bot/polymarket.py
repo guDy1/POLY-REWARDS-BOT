@@ -146,8 +146,14 @@ def wallet_positions(wallet: str) -> list[dict]:
         cursor = pg.get("next_cursor")
 
 
-def rewards_markets(pages: int = 4) -> list[dict]:
-    """Rewarded markets, highest daily rate first."""
+def _pool(m: dict) -> float:
+    return sum(float(c.get("rate_per_day") or 0) for c in m.get("rewards_config") or [])
+
+
+def rewards_markets(pages: int = 4, min_rate: float | None = None) -> list[dict]:
+    """Rewarded markets, highest daily rate first. With `min_rate`, keeps reading pages (up to `pages`)
+    until a page ends under that pool (v1.52: Dec 9, 2,350 markets had a $10+/day pool; reading only
+    the top 1,000 missed 1,350 of them)."""
     out, cur = [], None
     for _ in range(pages):
         p = {"page_size": 500, "order_by": "rate_per_day", "position": "DESC"}
@@ -157,6 +163,8 @@ def rewards_markets(pages: int = 4) -> list[dict]:
         out += d.get("data", [])
         cur = d.get("next_cursor")
         if not cur or cur == "LTE=" or not d.get("data"):
+            break
+        if min_rate is not None and _pool(d["data"][-1]) < min_rate:
             break
     return out
 
