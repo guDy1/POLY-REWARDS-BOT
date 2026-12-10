@@ -102,7 +102,15 @@ class Bot:
         self.budgets: dict[str, float] = {}       # market -> its share of the money (by est. $/day per $, max 40% each)
         self.slot_fills: set[str] = set()         # picked only to fill an empty slot: minimum over MAX_MARKET_USD
         self.excluded: dict[str, float] = {}      # picks the bot can't quote -> left out of scans until
-        self.pos_stop_until: dict[str, float] = {}    # market -> no buying there until (after a position stop or hedge)
+        # market -> no buying there until (after a position stop or hedge). v1.60: kept in state.json, so a
+        # restart doesn't lift it (Dec 10: hedged out of OpenAI-Broadcom at 02:21, bid again minutes later)
+        self.pos_stop_until: dict[str, float] = {k: float(v) for k, v in
+                                                 (self.state.data.get("pos_stop_until") or {}).items()
+                                                 if float(v) > time.time()}
+        # v1.60: "cid|token id" -> no buys on that token until (Cancel in the panel's Orders tab)
+        self.no_buy_until: dict[str, float] = {k: float(v) for k, v in
+                                               (self.state.data.get("no_buy_until") or {}).items()
+                                               if float(v) > time.time()}
         self.pos_stop_fired: dict[str, float] = {}    # token -> when its position stop last sold
         # token -> when the bot first saw shares held; kept in state.json so a restart doesn't start
         # the hedge timer again (Dec 4: positions held 18 min across restarts)
@@ -839,6 +847,7 @@ class Bot:
                     continue
                 self.pos_stop_fired[token] = now
                 self.pos_stop_until[cid] = now + self.cfg.pos_stop_pause_s
+                self.save_cooldowns()
                 self.cancel_market(info, "position stop-loss")
                 self.quoting.discard(cid)
                 self.log.event("position_stop", market=info.slug, token=name, size=round(size, 4),
@@ -895,6 +904,7 @@ class Bot:
             self.quoting.discard(cid)
             self.pos_stop_fired[token] = now
             self.pos_stop_until[cid] = now + self.cfg.hedge_cooldown_s
+            self.save_cooldowns()
             self.no_hedge.discard(key)
             if self.client is None:
                 self.log.event("manual_close", market=slug, outcome=name, size=round(size, 4), ok=False,
@@ -923,6 +933,18 @@ class Bot:
         except OSError:
             pass
 
+    def save_cooldowns(self):
+        """v1.60: the no-buy cooldowns go to state.json (expired ones dropped)."""
+        now = time.time()
+        self.pos_stop_until = {k: v for k, v in self.pos_stop_until.items() if v > now}
+        self.no_buy_until = {k: v for k, v in self.no_buy_until.items() if v > now}
+        new = ({k: round(v, 1) for k, v in self.pos_stop_until.items()},
+               {k: round(v, 1) for k, v in self.no_buy_until.items()})
+        if new == (self.state.data.get("pos_stop_until"), self.state.data.get("no_buy_until")):
+            return
+        self.state.data["pos_stop_until"], self.state.data["no_buy_until"] = new
+        self.state.save()
+
     def order_requests(self):
         """v1.55, the panel's Orders tab:
         - cancel-*.req: cancel that order id (one of the bot's quotes comes back next cycle unless
@@ -939,13 +961,27 @@ class Bot:
             if not oid:
                 continue
             ok, err = True, None
+            # v1.60: one of the bot's own buys cancelled by hand stays off: no buys on that token in
+            # that market for MANUAL_CANCEL_MIN (it used to come back on the next cycle, 5 s later)
+            mine = None if oid in self.manual_orders else next(
+                (o for o in self.own_orders if str(o.get("id")) == oid), None)
             try:
                 self.cancel([oid])
             except Exception as e:
                 ok, err = False, str(e)[:160]
             self.manual_orders.pop(oid, None)
             self.save_manual()
-            self.log.event("manual_cancel", order_id=oid, ok=ok, **({"error": err} if err else {}))
+            extra = {}
+            if ok and mine is not None and str(mine.get("side", "")).upper() == "BUY":
+                info = self.infos.get(mine.get("cid"))
+                if info is not None:
+                    tid = info.yes_token if mine.get("token") == "YES" else info.no_token
+                    until = time.time() + MANUAL_CANCEL_MIN * 60
+                    self.no_buy_until[f"{info.condition_id}|{tid}"] = until
+                    self.save_cooldowns()
+                    extra = {"market": info.slug, "token": mine.get("token"),
+                             "note": f"no buys of {mine.get('token')} here for {MANUAL_CANCEL_MIN:g} min"}
+            self.log.event("manual_cancel", order_id=oid, ok=ok, **extra, **({"error": err} if err else {}))
         for req in sorted(self.cfg.state_dir.glob("order-*.req")):
             try:
                 d = json.loads(req.read_text(encoding="utf-8"))
@@ -1345,6 +1381,7 @@ class Bot:
                     # was held, then sold at 0.23 an hour later once the drop was under 20%).
                     holds[token]["last_bid"] = round(bid, 4)
                     self.pos_stop_until[cid] = max(self.pos_stop_until.get(cid, 0), since + self.cfg.hold_max_s)
+                    self.save_cooldowns()
                     continue
                 if self.cfg.hedge_after_s <= 0 or now - since < self.cfg.hedge_after_s:
                     continue
@@ -1364,6 +1401,7 @@ class Bot:
                     # 8-20c a share vs 2-11c holding, and holding did worse only 10-25% of the time.
                     # Keep the shares (the resting exit sell stays); sell at market after HOLD_MAX_H.
                     self.pos_stop_until[cid] = max(self.pos_stop_until.get(cid, 0), since + self.cfg.hold_max_s)
+                    self.save_cooldowns()
                     holds = self.state.data.setdefault("holds", {})
                     if token not in holds:       # what the market sell would have paid now (tracking)
                         holds[token] = {"market": info.slug, "token": name, "size": round(size, 4),
@@ -1386,6 +1424,7 @@ class Bot:
                 # like a position stop: no new buys in this market for 30 min (on Dec 3 the bot
                 # bid again in the SpaceX market seconds after hedging out of it)
                 self.pos_stop_until[cid] = now + self.cfg.hedge_cooldown_s
+                self.save_cooldowns()
                 self.cancel_market(info, "hedge after fill")
                 self.log.event("hedge", market=info.slug, token=name, size=round(size, 4),
                                entry=round(entry, 4) if entry else None, bid=round(bid, 4),
@@ -1719,6 +1758,8 @@ class Bot:
 
         book_rows: list[dict] = []
         for cid, info in self.infos.items():
+            if self.stop_file.exists() or self.kill_file.exists():
+                return                             # v1.60: Stop acts now, not after every market
             why = self.tradable(info)
             book = books.get(cid)
             if why is None and (book is None or book.mid is None):
@@ -1794,6 +1835,10 @@ class Bot:
                     or self.is_blocked(info):
                 # sell-only: also after a position stop, after the stop-loss, and in a market blocked by hand
                 wanted = [q for q in wanted if q.side == "SELL"]
+            if self.no_buy_until:              # v1.60: buys cancelled by hand stay off for a while
+                tok_id = {"YES": info.yes_token, "NO": info.no_token}
+                wanted = [q for q in wanted if not (q.side == "BUY" and self.no_buy_until.get(
+                    f"{cid}|{tok_id[q.token]}", 0) > time.time())]
             available -= sum(q.price * q.size for q in wanted if q.side == "BUY")
 
             tokens = {"YES": info.yes_token, "NO": info.no_token}
@@ -2142,30 +2187,43 @@ class Bot:
                             self.log.event("fast_check_error", error=repr(e))
                     time.sleep(min(self.sleep_slice(), max(0.0, end - time.time())))
         finally:
+            self.shutdown()
+
+    def shutdown(self):
+        """v1.60: cancel every order first, with the deposit check alongside it (both are network
+        calls: they used to run one after the other, the cancel last), then say "stopped"."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        def cancel():
+            if self.client is not None:
+                self.client.cancel_all()
+                self.log.event("shutdown", note="cancelled all open orders")
+
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            jobs = [ex.submit(cancel), ex.submit(self.final_transfer_check)]
             if self.feed is not None:
                 self.feed.stop()
             try:
                 self.data.flush()
             except Exception as e:
                 self.log.event("data_error", error=repr(e)[:200])
-            try:
-                self.final_transfer_check()
-            except Exception as e:
-                self.log.event("activity_error", error=repr(e)[:160])
-            if self.refused:
-                self.write_status("crashed", error=self.last_error)
-            else:
-                self.write_status("stop_loss" if self.state.stopped else "stopped")
-            try:
-                self.stop_file.unlink()
-            except FileNotFoundError:
-                pass
-            if self.client is not None:
-                self.client.cancel_all()
-                self.log.event("shutdown", note="cancelled all open orders")
+            for j, what in zip(jobs, ("shutdown_error", "activity_error")):
+                try:
+                    j.result()
+                except Exception as e:
+                    self.log.event(what, error=str(e)[:160])
+        if self.refused:
+            self.write_status("crashed", error=self.last_error)
+        else:
+            self.write_status("stop_loss" if self.state.stopped else "stopped")
+        try:
+            self.stop_file.unlink()
+        except FileNotFoundError:
+            pass
 
 
 SCORING_EVERY_S = 60.0
+MANUAL_CANCEL_MIN = 30.0        # v1.60: a bot buy cancelled from the Orders tab stays off this long
 
 
 def match_taker(rows: list[dict], ts: float, token: str, price=None, size=None) -> str:
