@@ -78,7 +78,7 @@ except ValueError:
 DEFAULT_STOP = "10%"
 DEFAULT_MARKETS = "4"
 DEFAULT_HEDGE = "3 min"
-DEFAULT_BACK = "off"
+DEFAULT_BACK = "1 tick"     # v1.61 (was off: Dec 3-10 replay -$9 off vs about +$9 at 1 tick)
 
 
 def back_ticks(txt):
@@ -288,6 +288,10 @@ RULES = [
      "seconds (renewed while the bot runs)"),
     ("FAST_CHECK_S", "Risk", "Fast price check every", "num", 0.25, True, 0,
      "seconds, between cycles (0.25 at least: Polymarket allows 50 book reads a second; 0.25 s uses 4)"),
+    ("FILL_RISK", "Risk", "Fill-risk rule: move a bid back or pull it after big sells", "flag", None, True, None,
+     "per bid: when a sell in the last hour was bigger than the shares in front of us, go 1 tick further back "
+     "or skip (replay Dec 3-10: -$9 actual, about +$12 with Back off 1 tick + this)"),
+    ("FILL_RISK_MIN", "Risk", "  ... counting the sells of the last", "num", 60, True, None, "minutes"),
     ("STREAM", "Risk", "Live websocket feeds (prices and our fills)", "flag", None, True, None,
      "off: REST checks only"),
     ("TICK_LOG", "Risk", "Log every trade and best-price change of our markets", "flag", None, True, None,
@@ -3934,7 +3938,9 @@ class Panel:
                 "position_stop": str(d.get("position_stop") or POSITION_STOP_OFF),
                 "max_markets": str(d.get("max_markets") or DEFAULT_MARKETS),
                 "hedge": str(d.get("hedge") or DEFAULT_HEDGE),
-                "back": str(d.get("back") or DEFAULT_BACK),
+                # v1.61: saved "off" from before is moved to 1 tick once (marker written on the next save)
+                "back": DEFAULT_BACK if not d.get("v161") and str(d.get("back") or "off") == "off"
+                else str(d.get("back") or DEFAULT_BACK),
                 "run_for": d.get("run_for") if d.get("run_for") in DURATIONS else "Until I press Stop"}
 
     def save_choice(self):
@@ -3947,7 +3953,7 @@ class Panel:
                            "max_markets": self.markets_var.get().strip(),
                            "hedge": self.hedge_var.get().strip(),
                            "back": self.back_var.get().strip(),
-                           "run_for": self.duration.get()}, f)
+                           "run_for": self.duration.get(), "v161": True}, f)
         except OSError:
             pass
 

@@ -25,7 +25,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import polymarket as pm
-from .strategy import Book, QuoteSettings, RewardParams, desired_quotes, estimate_share, our_q, sides_info, fit_exit_depth
+from .strategy import (Book, QuoteSettings, RewardParams, desired_quotes, estimate_share, our_q, sides_info,
+                       fit_exit_depth, fill_loss_day, queue_ahead)
 
 # Markets the research says to avoid: fast, news/tick-driven prices that pick off resting quotes.
 # Each entry is one regular expression (case-insensitive); the panel's Rules tab can edit both lists
@@ -266,6 +267,22 @@ def taker_sells(trades: list[dict], yes_token: str) -> dict:
     return out
 
 
+def taker_sell_sizes(trades: list[dict], yes_token: str, since: float) -> dict:
+    """v1.61: sizes of the taker sells that hit each token's bid ("YES" / "NO") at or after `since`
+    (any size: the fill-risk rule compares each one with the queue in front of our bid)."""
+    out = {"YES": [], "NO": []}
+    for t in trades:
+        if _ts(t) < since:
+            continue
+        is_yes = str(t.get("token_id", "")) == str(yes_token)
+        sell = str(t.get("side", "")).upper() == "SELL"
+        try:
+            out["YES" if is_yes == sell else "NO"].append(float(t.get("size") or 0))
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
 PRIOR_SELLS_DAY = 10.0        # a market with little history starts at this many taker sells/day per token
 PRIOR_HOURS = 24.0            # ...weighted like this many hours of its own trades (live markets Dec 3-5 averaged
                               # 10.3 sells/day on the token we quoted; 8 of the 11 filled were under 30 h old)
@@ -351,7 +368,17 @@ def score_by_loss(rows: list[dict], cfg, haircut: float = 0.8, workers: int = 8)
         toks = {b[0] for b in r.get("buys") or []}
         r["sells_day"] = round(sum(s.get(t, 0.0) for t in toks), 1)
         r["sells_hours"] = s.get("hours")
-        r["exp_loss_day"] = round(expected_loss(r, s, fr, lps), 2)
+        loss = expected_loss(r, s, fr, lps)
+        if getattr(cfg, "fill_risk", False) and r.get("q_ahead"):
+            # v1.61: a burst of big sells in the last hour weighs more than the 72 h average
+            win = getattr(cfg, "fill_risk_window_s", 3600.0)
+            c = _LOSS_CACHE.get(r["condition_id"]) or {}
+            sizes = taker_sell_sizes(c.get("rows") or [], r["yes_token"], time.time() - win)
+            burst = sum(fill_loss_day(sizes.get(tok, []), qa, size, win, lps)
+                        for (tok, _px, size), qa in zip(r.get("buys") or [], r["q_ahead"]))
+            r["burst_loss_day"] = round(burst, 2)
+            loss = max(loss, burst)
+        r["exp_loss_day"] = round(loss, 2)
         r["score_day"] = round(haircut * r["est_day"] - r["exp_loss_day"], 2)
     with ThreadPoolExecutor(max_workers=workers) as ex:
         list(ex.map(one, rows))
@@ -445,7 +472,8 @@ def evaluate(m: dict, cfg, raw: dict | None = None) -> dict | None:
             "min_cost": round(min_cost(m), 2), "depth": round(book_depth(book), 2),
             "end": end.strftime("%Y-%m-%d") if end else "", "volume_24h": round(float(m.get("volume_24hr") or 0)),
             "age_h": age_hours(m), "yes_token": toks["YES"], "no_token": toks.get("NO"),
-            "buys": [[q.token, q.price, q.size] for q in quotes if q.side == "BUY"]}
+            "buys": [[q.token, q.price, q.size] for q in quotes if q.side == "BUY"],
+            "q_ahead": [round(queue_ahead(book, q.token, q.price, 0.01), 1) for q in quotes if q.side == "BUY"]}
 
 
 SLOT_BOOKS = 30   # bigger-minimum markets read per scan for empty slots (highest pools first)

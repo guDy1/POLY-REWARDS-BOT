@@ -380,3 +380,58 @@ def our_q(book: Book, quotes: list[Quote], params: RewardParams) -> float:
     if 0.10 <= mid <= 0.90:
         return max(min(q_bid, q_ask), max(q_bid, q_ask) / 3)
     return min(q_bid, q_ask)
+
+
+# ---- v1.61: fill risk from the queue in front of us and the last hour's sells ----------------------
+FILL_RISK_HAIRCUT = 0.9       # rewards paid came to ~90% of the estimate (Dec 3-10)
+
+
+def queue_ahead(book: Book, token: str, price: float, tick: float, own: float = 0.0) -> float:
+    """Shares a seller must fill before reaching a bid of ours at `price` on `token`: every bid
+    above it plus what already waits at that price (we join the back), minus our own order there."""
+    if token == "YES":
+        q = sum(s for p, s in book.bids if p >= price - tick / 2)
+    else:
+        q = sum(s for p, s in book.asks if p <= 1 - price + tick / 2)
+    return max(0.0, q - own)
+
+
+def fill_loss_day(sells: list[float], q_ahead: float, size: float, window_s: float,
+                  loss_per_share: float) -> float:
+    """$/day a bid is expected to lose to fills, from the sells of the last `window_s` seconds: each
+    sell reaches us only with the part bigger than the queue in front, up to our size (Dec 10
+    replay: the last hour predicted 262 shares vs 333 real; a 72 h average predicted 35)."""
+    if not sells or window_s <= 0:
+        return 0.0
+    shares = sum(min(max(s - q_ahead, 0.0), size) for s in sells)
+    return shares * 86400.0 / window_s * loss_per_share
+
+
+def fill_risk_pick(book: Book, params: RewardParams, tick: float, q: "Quote", sells: list[float],
+                   window_s: float, loss_per_share: float, own: float = 0.0, extra_ticks: int = 1):
+    """v1.61: for one buy quote, the price (this one, or up to `extra_ticks` ticks further back inside
+    the reward band) with the best expected reward minus fill loss per day, or None when every
+    option loses money. Returns (quote or None, info dict)."""
+    mid = book.mid
+    if mid is None:
+        return q, {}
+    tm = mid if q.token == "YES" else 1 - mid
+    lo = ceil_tick(tm - params.max_spread / 100.0 + tick / 2, tick)
+    best, info, opts = None, {}, []
+    for k in range(extra_ticks + 1):
+        px = round(q.price - k * tick, 6)
+        if px < lo - EPS or px <= 0:
+            break
+        qk = Quote(q.token, q.side, px, q.size)
+        ahead = queue_ahead(book, q.token, px, tick, own if k == 0 else 0.0)
+        r = estimate_share(book, params, our_q(book, [qk], params)) * params.daily_rate * FILL_RISK_HAIRCUT
+        loss = fill_loss_day(sells, ahead, q.size, window_s, loss_per_share)
+        opts.append((r - loss, k, qk, ahead, r, loss))
+    if not opts:
+        return q, {}
+    net, k, qk, ahead, r, loss = max(opts, key=lambda o: (o[0], -o[1]))
+    info = {"ticks_back": k, "q_ahead": round(ahead, 1), "reward_day": round(r, 3),
+            "loss_day": round(loss, 3), "biggest_sell": round(max(sells), 1) if sells else 0.0}
+    if net <= 0 and loss > 0:
+        return None, info
+    return qk, info
