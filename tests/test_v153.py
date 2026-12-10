@@ -80,7 +80,8 @@ def test_calendar_weeks_and_cumulative_pnl():
     assert weeks[0][0] == (0, None) and weeks[0][1] == (1, None)          # Dec 2026 starts on a Tuesday
     cells = {d: r for w in weeks for d, r in w if d}
     assert cells[8]["total"] == 2.0 and cells[9]["total"] == 1.0 and cells[10] is None
-    assert cp.cumulative_pnl(list(reversed(rows))) == [("2026-12-08", -1.0, 2.0), ("2026-12-09", -0.5, 3.0)]
+    assert cp.cumulative_pnl(list(reversed(rows))) == [("2026-12-07", 0.0, 0.0), ("2026-12-08", -1.0, 2.0),
+                                                      ("2026-12-09", -0.5, 3.0)]   # v1.58: starts at $0
     assert cp.pnl_color(None, 1) == "#f1f3f4" and cp.pnl_color(1.0, 1.0) == "#1e8e3e"
     assert cp.pnl_color(-1.0, 1.0) == "#c5221f"
 
