@@ -39,7 +39,14 @@ FILL_COLS = ["fill_id", "ts", "utc", "market", "cid", "token", "side", "size", "
 SCAN_COLS = ["ts", "rank", "slug", "cid", "picked", "est_day", "score_day", "exp_loss_day", "sells_day",
              "share", "cost", "pool_day", "min_size", "mid", "spread", "age_h", "volume_24h", "skip"]
 DAY_COLS = ["day", "market", "secs_two_sided", "secs_one_sided", "secs_sell_only", "secs_paused",
-            "pause_reasons", "avg_order_shares", "avg_dist_c", "est_rewards", "fills", "buys"]
+            "pause_reasons", "avg_order_shares", "avg_dist_c", "est_rewards", "fills", "buys",
+            # v1.59: market sells (5+ shares, live feed) on a token while our bid rested on it, and
+            # buys of the other token at the same time (they can match our bid too); order-seconds
+            # our orders rested, and of those, seconds Polymarket said they were scoring
+            "mkt_sells_while_bid", "mkt_opp_buys_while_bid", "order_secs_resting", "order_secs_scoring"]
+OUTCOME_COLS = ["fill_id", "market", "token", "bought_utc", "shares", "buy_price", "ended", "ended_utc",
+                "exit_price", "minutes_held", "pnl"]
+SCORING_COLS = ["ts", "utc", "market", "order_id", "side", "token", "price", "size", "scoring"]
 
 
 def _utc_day(ts: float) -> str:
@@ -82,7 +89,9 @@ class DataLog:
         self.last_scan = 0.0
         self.last_picks: tuple = ()
         self.n = 0
+        self.scoring_state: dict[str, bool] = {}   # order id -> last scoring answer (log changes only)
         self._load_pending()
+        self.lots: dict[str, list] = self._load_json("open_lots.json", {})   # "cid|token" -> [[fid, ts, shares, price]]
 
     # ----- files -----
     def _append(self, name: str, cols: list[str], row: dict):
@@ -95,6 +104,21 @@ class DataLog:
                 if new:
                     w.writeheader()
                 w.writerow(row)
+        except OSError:
+            pass
+
+    def _load_json(self, name, default):
+        try:
+            return json.loads((self.dir / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return default
+
+    def _save_json(self, name, data):
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            tmp = (self.dir / name).with_suffix(".tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            os.replace(tmp, self.dir / name)
         except OSError:
             pass
 
@@ -118,7 +142,7 @@ class DataLog:
 
     # ----- fills -----
     def fill(self, info, token: str, side: str, size: float, price, held: float, book=None,
-             taker=None, pause=None, scan=None, picked_at=None, now=None) -> str:
+             taker=None, pause=None, scan=None, picked_at=None, now=None, how: str = "") -> str:
         now = now or time.time()
         self.n += 1
         fid = f"{int(now * 1000)}-{self.n}"
@@ -142,7 +166,69 @@ class DataLog:
             d = self.days.setdefault((_utc_day(now), info.slug), self._new_day())
             d["fills"] += 1
             d["buys"] += side == "BUY"
+        self._outcome(info.slug, f"{info.condition_id}|{token}", token, fid, side, size, price, now, how)
         return fid
+
+    def _outcome(self, slug, key, token, fid, side, size, price, now, how):
+        """v1.59: how each bought lot ended (fill_outcomes.csv), first in first out per token: the
+        sell's kind (exit sell / hedge / position stop / kill switch / by hand), price, time held, P&L.
+        Lots still held stay in open_lots.json (kept across restarts)."""
+        utc = lambda t: dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        with self.lock:
+            lots = self.lots.setdefault(key, [])
+            if side == "BUY":
+                lots.append([fid, now, float(size), price])
+            else:
+                left = float(size)
+                while left > 1e-6 and lots:
+                    lot = lots[0]
+                    take = min(left, lot[2])
+                    pnl = round(take * (price - lot[3]), 4) if price is not None and lot[3] is not None else ""
+                    self._append("fill_outcomes.csv", OUTCOME_COLS, {
+                        "fill_id": lot[0], "market": slug, "token": token, "bought_utc": utc(lot[1]),
+                        "shares": round(take, 4), "buy_price": lot[3], "ended": how or "exit sell",
+                        "ended_utc": utc(now), "exit_price": price,
+                        "minutes_held": round((now - lot[1]) / 60, 1), "pnl": pnl})
+                    lot[2] -= take
+                    left -= take
+                    if lot[2] <= 1e-6:
+                        lots.pop(0)
+            if not lots:
+                self.lots.pop(key, None)
+            self._save_json("open_lots.json", self.lots)
+
+    def sells_seen(self, slug: str, sells: int, opp_buys: int, now=None):
+        """v1.59: market sells (and other-token buys) that came while our bid rested: fill share =
+        our buy fills / these."""
+        if not sells and not opp_buys:
+            return
+        now = now or time.time()
+        with self.lock:
+            d = self.days.setdefault((_utc_day(now), slug), self._new_day())
+            d["mkt_sells"] += sells
+            d["mkt_opp"] += opp_buys
+
+    def scoring(self, rows, secs: float, now=None):
+        """v1.59: Polymarket's answer to "is this order earning rewards" for our resting orders.
+        rows: [(slug, order_id, side, token, price, size, scoring)], asked every `secs` seconds.
+        Adds order-seconds resting / scoring to markets_daily; orders_scoring.csv gets a row when an
+        order is first seen and whenever its answer changes."""
+        now = now or time.time()
+        secs = max(0.0, min(secs, 600.0))
+        utc = dt.datetime.fromtimestamp(now, dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        with self.lock:
+            for slug, oid, side, token, price, size, ok in rows:
+                d = self.days.setdefault((_utc_day(now), slug), self._new_day())
+                d["rest"] += secs
+                d["score"] += secs if ok else 0.0
+        for slug, oid, side, token, price, size, ok in rows:
+            if self.scoring_state.get(oid) != bool(ok):
+                self.scoring_state[oid] = bool(ok)
+                self._append("orders_scoring.csv", SCORING_COLS, {
+                    "ts": round(now, 1), "utc": utc, "market": slug, "order_id": oid, "side": side,
+                    "token": token, "price": price, "size": size, "scoring": int(bool(ok))})
+        live = {r[1] for r in rows}
+        self.scoring_state = {k: v for k, v in self.scoring_state.items() if k in live}
 
     def markouts(self, price_of, taker_of=None, now=None):
         """Measure what is due: price_of(cid, token) -> the token's mid now (or None: tried again
@@ -179,7 +265,8 @@ class DataLog:
     @staticmethod
     def _new_day():
         return {"two": 0.0, "one": 0.0, "sell": 0.0, "paused": 0.0, "reasons": {}, "size_t": 0.0,
-                "dist_t": 0.0, "q_t": 0.0, "est": 0.0, "fills": 0, "buys": 0}
+                "dist_t": 0.0, "q_t": 0.0, "est": 0.0, "fills": 0, "buys": 0,
+                "mkt_sells": 0, "mkt_opp": 0, "rest": 0.0, "score": 0.0}
 
     def market_tick(self, slug: str, secs: float, state: str, reason: str = "", est_day: float = 0.0,
                     size: float | None = None, dist_c: float | None = None, now=None):
@@ -255,7 +342,11 @@ class DataLog:
                 "pause_reasons": json.dumps(reasons, sort_keys=True),
                 "avg_order_shares": round(size, 2), "avg_dist_c": round(dist, 2),
                 "est_rewards": round(f("est_rewards") + d["est"], 4),
-                "fills": int(f("fills") + d["fills"]), "buys": int(f("buys") + d["buys"])}
+                "fills": int(f("fills") + d["fills"]), "buys": int(f("buys") + d["buys"]),
+                "mkt_sells_while_bid": int(f("mkt_sells_while_bid") + d.get("mkt_sells", 0)),
+                "mkt_opp_buys_while_bid": int(f("mkt_opp_buys_while_bid") + d.get("mkt_opp", 0)),
+                "order_secs_resting": round(f("order_secs_resting") + d.get("rest", 0.0)),
+                "order_secs_scoring": round(f("order_secs_scoring") + d.get("score", 0.0))}
 
     # ----- scans -----
     def scan(self, result: dict, now=None):

@@ -147,6 +147,7 @@ class Feed:
         self.fills: list[dict] = []
         self.extra: list[str] = []           # v1.55: scanner candidates' tokens (books + trade prints, no wake)
         self.prints: dict[str, float] = {}   # token -> time of its last trade print on the feed
+        self.print_counts: dict[str, list] = {}   # v1.59: token -> [taker sells, taker buys] of 5+ shares
         self.orders: dict[str, dict] = {}    # v1.55: our open orders from the user feed, by order id
         self.order_seen = 0.0                # last order event (PLACEMENT / UPDATE / CANCELLATION)
         self.subscribed: set[str] = set()    # tokens the open market socket is subscribed to
@@ -410,6 +411,9 @@ class Feed:
                 tok = str(msg.get("asset_id", ""))
                 if tok in self.assets or tok in self.extra:
                     self.prints[tok] = time.time()
+                if tok in self.assets and _f(msg.get("size")) >= 5:
+                    c = self.print_counts.setdefault(tok, [0, 0])
+                    c[0 if str(msg.get("side", "")).upper() == "SELL" else 1] += 1
             elif et == "book":
                 tok = str(msg.get("asset_id", ""))
                 if tok in self.assets or tok in self.extra:
