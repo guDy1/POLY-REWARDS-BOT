@@ -43,7 +43,10 @@ DAY_COLS = ["day", "market", "secs_two_sided", "secs_one_sided", "secs_sell_only
             # v1.59: market sells (5+ shares, live feed) on a token while our bid rested on it, and
             # buys of the other token at the same time (they can match our bid too); order-seconds
             # our orders rested, and of those, seconds Polymarket said they were scoring
-            "mkt_sells_while_bid", "mkt_opp_buys_while_bid", "order_secs_resting", "order_secs_scoring"]
+            "mkt_sells_while_bid", "mkt_opp_buys_while_bid", "order_secs_resting", "order_secs_scoring",
+            # v1.61: the fill-risk rule's predicted $ lost to fills (compare with fill_outcomes.csv),
+            # and seconds a bid was pulled by it
+            "pred_fill_loss", "fill_risk_skip_secs"]
 OUTCOME_COLS = ["fill_id", "market", "token", "bought_utc", "shares", "buy_price", "ended", "ended_utc",
                 "exit_price", "minutes_held", "pnl"]
 SCORING_COLS = ["ts", "utc", "market", "order_id", "side", "token", "price", "size", "scoring"]
@@ -266,10 +269,11 @@ class DataLog:
     def _new_day():
         return {"two": 0.0, "one": 0.0, "sell": 0.0, "paused": 0.0, "reasons": {}, "size_t": 0.0,
                 "dist_t": 0.0, "q_t": 0.0, "est": 0.0, "fills": 0, "buys": 0,
-                "mkt_sells": 0, "mkt_opp": 0, "rest": 0.0, "score": 0.0}
+                "mkt_sells": 0, "mkt_opp": 0, "rest": 0.0, "score": 0.0, "pred": 0.0, "skip": 0.0}
 
     def market_tick(self, slug: str, secs: float, state: str, reason: str = "", est_day: float = 0.0,
-                    size: float | None = None, dist_c: float | None = None, now=None):
+                    size: float | None = None, dist_c: float | None = None, now=None,
+                    pred_loss_day: float = 0.0, risk_skip: bool = False):
         """Count `secs` of one market's time in `state` (two / one / sell / paused)."""
         if secs <= 0 or secs > 600:
             return
@@ -284,6 +288,9 @@ class DataLog:
                 d["dist_t"] += dist_c * secs
                 d["q_t"] += secs
             d["est"] += est_day * secs / 86400
+            d["pred"] = d.get("pred", 0.0) + pred_loss_day * secs / 86400
+            if risk_skip:
+                d["skip"] = d.get("skip", 0.0) + secs
         if now - self.last_flush > FLUSH_S:
             self.flush(now)
 
@@ -346,7 +353,9 @@ class DataLog:
                 "mkt_sells_while_bid": int(f("mkt_sells_while_bid") + d.get("mkt_sells", 0)),
                 "mkt_opp_buys_while_bid": int(f("mkt_opp_buys_while_bid") + d.get("mkt_opp", 0)),
                 "order_secs_resting": round(f("order_secs_resting") + d.get("rest", 0.0)),
-                "order_secs_scoring": round(f("order_secs_scoring") + d.get("score", 0.0))}
+                "order_secs_scoring": round(f("order_secs_scoring") + d.get("score", 0.0)),
+                "pred_fill_loss": round(f("pred_fill_loss") + d.get("pred", 0.0), 4),
+                "fill_risk_skip_secs": round(f("fill_risk_skip_secs") + d.get("skip", 0.0))}
 
     # ----- scans -----
     def scan(self, result: dict, now=None):

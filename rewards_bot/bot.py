@@ -25,6 +25,7 @@ from . import history
 from . import scanner
 from .datalog import DataLog
 from .strategy import (Book, JumpGuard, Quote, QuoteSettings, RewardParams, desired_quotes, diff_orders, sides_info,
+                       fill_risk_pick,
                        fit_exit_depth,
                        estimate_share, exit_depth, level_sizes, our_q, walk_price)
 
@@ -143,6 +144,11 @@ class Bot:
         self.reward_seen: dict[str, str] = {}         # day -> last rewards answer logged (log changes only)
         self.payouts: dict[str, float] = {}           # payout tx -> USDC, sent to the wallet this session
         self.hold_logged: set[str] = set()            # tokens kept by the big-drop hold (logged once)
+        self.fill_danger: dict = {}      # v1.61: (cid, token) -> biggest sell of the last hour
+        self.fill_pred: dict = {}        # cid -> predicted fill loss $/day of the bids placed
+        self.fill_skipped: dict = {}     # cid -> a bid was pulled by the rule this cycle
+        self.fill_ahead: dict = {}       # (cid, token) -> queue in front when last decided
+        self.fill_risk_state: dict = {}  # (cid, token) -> last fill-risk choice (logged on change)
         self.no_hedge: set[str] = set()               # "slug|YES": held by hand from the panel's Fills tab
         self.blocked: dict[str, dict] = {}            # markets blocked by hand (panel: Avoid this market)
         self.blocked_mtime = None
@@ -925,6 +931,129 @@ class Bot:
         except (OSError, ValueError):
             return {}
 
+    def recent_sells(self, cid: str, info) -> dict:
+        """v1.61: sizes of the sells that hit each token's bid over the fill-risk window, from the
+        scanner's trade cache (read incrementally; nothing is read while the feed saw no trade)."""
+        now = time.time()
+        try:
+            rows, _start = scanner.market_trades(cid, now, tokens=[info.yes_token, info.no_token])
+        except Exception as e:
+            self.log.event("fill_risk_error", market=info.slug, error=str(e)[:160])
+            return {"YES": [], "NO": []}
+        return scanner.taker_sell_sizes(rows, info.yes_token, now - self.cfg.fill_risk_window_s)
+
+    def apply_fill_risk(self, cid: str, info, book, params, wanted: list) -> list:
+        """v1.61 fill-risk rule: each buy goes where expected reward minus expected fill loss is best,
+        its current price (Back off already applied) or 1 tick further back, or is dropped when both
+        lose. The loss counts the last hour's sells that would get past the shares in front of us
+        (replay Dec 3-10: after such a sell, sells reached a bid 1 tick back 7x faster)."""
+        sells = self.recent_sells(cid, info)
+        tokens = {"YES": info.yes_token, "NO": info.no_token}
+        own = {}
+        for o in self.open_orders(cid):
+            if str(o.get("side", "")).upper() == "BUY":
+                try:
+                    left = float(o.get("original_size") or 0) - float(o.get("size_matched") or 0)
+                    own[(str(o.get("asset_id")), round(float(o.get("price")), 4))] = left
+                except (TypeError, ValueError):
+                    pass
+        out, notes = [], {}
+        for q in wanted:
+            if q.side != "BUY":
+                out.append(q)
+                continue
+            mine = own.get((tokens[q.token], round(q.price, 4)), 0.0)
+            new, why = fill_risk_pick(book, params, info.tick or 0.01, q, sells.get(q.token, []),
+                                      self.cfg.fill_risk_window_s, self.cfg.loss_per_share, own=mine)
+            biggest = why.get("biggest_sell", 0.0)
+            self.fill_danger[(cid, q.token)] = biggest
+            self.fill_ahead[(cid, q.token)] = why.get("q_ahead")
+            state = "skip" if new is None else f"{why.get('ticks_back', 0)} back"
+            notes[q.token] = state
+            key = (cid, q.token)
+            if self.fill_risk_state.get(key) != state:
+                self.fill_risk_state[key] = state
+                self.log.event("fill_risk", market=info.slug, token=q.token, choice=state,
+                               price=new.price if new is not None else q.price, **why)
+            if new is not None:
+                out.append(new)
+                self.fill_pred[cid] += why.get("loss_day", 0.0)
+            else:
+                self.fill_skipped[cid] = True
+        return out
+
+    def queue_thinned(self, cid: str, info) -> bool:
+        """v1.61: True when, on the live book, the shares in front of one of our resting bids are now
+        fewer than the biggest sell of the last hour: that sell would reach us, so re-decide."""
+        b = self.feed.books.get(info.yes_token) if self.feed is not None else None
+        if b is None:
+            return False
+        tick = info.tick or 0.01
+        for oid, rec in self.my_orders.items():
+            if rec.get("cid") != cid or rec.get("side") != "BUY":
+                continue
+            name = "YES" if rec.get("token") == info.yes_token else "NO"
+            danger = self.fill_danger.get((cid, name), 0.0)
+            decided = self.fill_ahead.get((cid, name))
+            if danger <= 0 or (decided is not None and decided < danger):
+                continue                       # nothing big lately, or already decided knowing it
+            px = float(rec.get("price") or 0)
+            if name == "YES":
+                ahead = sum(sz for p, sz in b.bids.items() if p >= px - tick / 2)
+            else:
+                ahead = sum(sz for p, sz in b.asks.items() if p <= 1 - px + tick / 2)
+            if ahead - float(rec.get("size") or 0) < danger:
+                return True
+        return False
+
+    def mark_manual_for_repost(self):
+        """v1.61: Stop cancels every order, the ones placed by hand from the panel too. Keep them in
+        manual_orders.json marked "repost" so the next Start places them again (same price and size)."""
+        if not self.manual_orders:
+            return
+        for v in self.manual_orders.values():
+            v["repost"] = True
+        self.save_manual()
+        self.log.event("manual_saved", orders=len(self.manual_orders),
+                       note="hand-placed orders cancelled by Stop: placed again on the next Start")
+
+    def repost_manual(self, pos: dict[str, float]):
+        """v1.61: place again the hand-placed orders that Stop cancelled. A sell only for the shares
+        still held (all of them if fewer than ordered); dropped when the market is gone or nothing is held."""
+        todo = [(k, v) for k, v in self.manual_orders.items() if v.get("repost")]
+        if not todo:
+            return
+        for k, v in todo:
+            self.manual_orders.pop(k, None)
+            hit = [i for i in self.infos.values() if i.slug == v.get("market")]
+            name, side = v.get("token"), v.get("side")
+            price, size = float(v.get("price") or 0), float(v.get("size") or 0)
+            why = None
+            if not hit:
+                why = "market not among the bot's markets"
+            elif self.client is None:
+                why = "not live"
+            info = hit[0] if hit else None
+            if info is not None and side == "SELL" and why is None:
+                held = pos.get(info.yes_token if name == "YES" else info.no_token, 0.0)
+                if held < 0.01:
+                    why = "no shares held any more"
+                size = min(size, math.floor(held * 100) / 100)
+            if why is None and size < (info.min_order or 5):
+                why = "under the 5-share order minimum"
+            oid = None
+            if why is None:
+                try:
+                    oid = self.post(info, Quote(name, side, round(price, 4), round(size, 2)), ttl=0)
+                except Exception as e:
+                    why = str(e)[:200]
+            if oid:
+                self.manual_orders[str(oid)] = {"market": v.get("market"), "token": name, "side": side,
+                                                "price": price, "size": size, "at": time.time()}
+            self.log.event("manual_reposted", market=v.get("market"), token=name, side=side, price=price,
+                           size=size, ok=bool(oid), **({"order_id": oid} if oid else {"why": why}))
+        self.save_manual()
+
     def save_manual(self):
         try:
             tmp = self.manual_path().with_suffix(".tmp")
@@ -1673,6 +1802,9 @@ class Bot:
             if last is not None and abs(mid - last) >= info.tick - 1e-9 \
                     and (self.last_step is None or now - self.last_step >= self.cfg.stream_requote_s):
                 wake = True
+            if self.cfg.fill_risk and cid in self.quoting and self.queue_thinned(cid, info) \
+                    and (self.last_step is None or now - self.last_step >= self.cfg.stream_requote_s):
+                wake = True                    # v1.61: re-decide that bid now (move back or pull)
         if self.cfg.hedge_after_s > 0:
             for token in set(self.held_since) | set(self.fill_time):
                 start = min(self.held_since.get(token, now), self.fill_time.get(token, now))
@@ -1742,6 +1874,7 @@ class Bot:
 
         self.position_actions(pos, books)
         self.order_requests()
+        self.repost_manual(pos)
         if self.cfg.position_stop:
             self.check_position_stops(pos, books)
         self.check_hedges(pos, books)
@@ -1839,6 +1972,9 @@ class Bot:
                 tok_id = {"YES": info.yes_token, "NO": info.no_token}
                 wanted = [q for q in wanted if not (q.side == "BUY" and self.no_buy_until.get(
                     f"{cid}|{tok_id[q.token]}", 0) > time.time())]
+            self.fill_pred[cid], self.fill_skipped[cid] = 0.0, False
+            if self.cfg.fill_risk and any(q.side == "BUY" for q in wanted):
+                wanted = self.apply_fill_risk(cid, info, book, params, wanted)
             available -= sum(q.price * q.size for q in wanted if q.side == "BUY")
 
             tokens = {"YES": info.yes_token, "NO": info.no_token}
@@ -1868,7 +2004,7 @@ class Bot:
             for q, oid in zip(post, posted):
                 if oid:
                     self.my_orders[oid] = {"cid": cid, "side": q.side, "token": tokens[q.token],
-                                           "price": q.price,
+                                           "price": q.price, "size": q.size,
                                            "until": time.time() + ttl + 60 if ttl > 0 else float("inf")}
             if self.feed is not None and self.feed.ticks is not None:     # our bid, for the tick log
                 for t in (info.yes_token, info.no_token):
@@ -1929,7 +2065,9 @@ class Bot:
                 info.slug, tick_s, state, est_day=share * info.daily_rate if buys else 0.0,
                 size=sum(q.size for q in buys) / len(buys) if buys else None,
                 dist_c=sum(abs((q.price if q.token == "YES" else 1 - q.price) - book.mid) for q in buys)
-                * 100 / len(buys) if buys else None)
+                * 100 / len(buys) if buys else None,
+                pred_loss_day=self.fill_pred.get(cid, 0.0) if buys else 0.0,
+                risk_skip=self.fill_skipped.get(cid, False))
 
         if self.client is not None:
             self.save_open_orders(book_rows)
@@ -2198,6 +2336,7 @@ class Bot:
             if self.client is not None:
                 self.client.cancel_all()
                 self.log.event("shutdown", note="cancelled all open orders")
+                self.mark_manual_for_repost()
 
         with ThreadPoolExecutor(max_workers=2) as ex:
             jobs = [ex.submit(cancel), ex.submit(self.final_transfer_check)]

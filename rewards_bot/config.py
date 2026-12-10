@@ -105,7 +105,9 @@ class Config:
     balance_every_s: float = 60.0    # BANKROLL=all: re-read the account balance this often while running
     max_loss: float = 10.0          # stop everything when equity falls this far below the start
     max_market_usd: float = 50.0    # cap on buy orders per market
-    back_ticks: int = 0
+    back_ticks: int = 0             # load() / the panel default to 1 tick since v1.61
+    fill_risk: bool = False         # v1.61: per-bid fill-risk rule (last hour of sells vs queue in front); on in load()
+    fill_risk_window_s: float = 3600.0
     size_mult: float = 1.0
     min_daily_rate: float = 10.0    # skip a market whose reward pool falls below this
     min_hours_to_end: float = 48.0  # stop quoting this long before a market's end date
@@ -181,7 +183,9 @@ def load(markets_path: str = "markets.json") -> Config:
         balance_every_s=_f("BALANCE_EVERY_MIN", 1.0) * 60,
         max_loss=_f("MAX_LOSS", 10.0),
         max_market_usd=_f("MAX_MARKET_USD", 50.0),
-        back_ticks=int(_f("BACK_TICKS", 0)),
+        back_ticks=int(_f("BACK_TICKS", 1)),
+        fill_risk=os.getenv("FILL_RISK", "true").strip().lower() not in ("0", "false", "no", "off"),
+        fill_risk_window_s=_f("FILL_RISK_MIN", 60) * 60,
         size_mult=_f("SIZE_MULT", 1.0),
         min_daily_rate=_f("MIN_DAILY_RATE", 10.0),
         min_hours_to_end=_f("MIN_HOURS_TO_END", 48.0),
