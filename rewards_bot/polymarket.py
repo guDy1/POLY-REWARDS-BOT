@@ -182,7 +182,16 @@ def make_client(cfg):
     client = ClobClient(CLOB, chain_id=CHAIN_ID, key=cfg.private_key, creds=creds,
                         signature_type=cfg.signature_type, funder=cfg.funder or None)
     if creds is None:
-        client.set_api_creds(client.create_or_derive_api_key())
+        # v1.59: an existing key is the usual case: derive it first (create_or_derive asked to
+        # create a new one first, which fails with a 400 for every start after the first)
+        got = None
+        try:
+            got = client.derive_api_key()
+        except Exception:
+            got = None
+        if got is None or not getattr(got, "api_key", None):
+            got = client.create_or_derive_api_key()
+        client.set_api_creds(got)
     return client
 
 

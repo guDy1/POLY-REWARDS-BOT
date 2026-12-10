@@ -125,6 +125,10 @@ class Bot:
         self.slug_of: dict[str, str] = {}             # cid -> slug, for per-market rewards
         self.rewards_markets_seen: dict[str, str] = {}
         self.last_tick = 0.0
+        self.bid_tokens: dict[str, set] = {}          # v1.59: cid -> tokens our bids rested on last cycle
+        self.last_print_counts: dict[str, list] | None = None
+        self.sell_kind: dict[str, tuple] = {}         # token -> (time, event) of the bot's last market sell
+        self.last_scoring = 0.0
         self.own_orders: list[dict] = []              # v1.56: our open orders last cycle (scanner leaves them out)
         self.manual_orders: dict[str, dict] = self.load_manual()   # v1.55: placed by hand (panel)
         self.last_rewards = 0.0
@@ -494,8 +498,28 @@ class Bot:
         if wallet.last_typed is None:
             return False
         key_addr = Account.from_key(self.cfg.private_key).address
+        # v1.59: the answer for this key and wallet is kept from the last start (it took ~4 s
+        # before the first order); a new key or wallet is checked again, and signature rejections
+        # still stop the bot (note_rejection)
+        memo = self.cfg.state_dir.parent / "wallet_check.json"
+        try:
+            old = json.loads(memo.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            old = {}
+        if old.get("key") == key_addr and str(old.get("wallet", "")).lower() == str(self.cfg.funder).lower() \
+                and old.get("verdict") in ("ok", "plain"):
+            if old["verdict"] == "plain":
+                wallet.plain_signatures = True
+                return True
+            return False
         res = wallet.diagnose(self.cfg.funder, key_addr, wallet.last_typed, order.signature,
                               self.cfg.private_key)
+        if res.get("verdict") in ("ok", "plain"):
+            try:
+                memo.write_text(json.dumps({"key": key_addr, "wallet": self.cfg.funder,
+                                            "verdict": res["verdict"], "at": time.time()}), encoding="utf-8")
+            except OSError:
+                pass
         self.log.event("wallet_check", verdict=res["verdict"], why=res.get("why", ""),
                        key=wallet.short(key_addr), wallet=wallet.short(self.cfg.funder),
                        owner=wallet.short(res.get("owner") or ""))
@@ -730,7 +754,7 @@ class Bot:
                                round(new, 4), book=self.last_books.get(cid),
                                taker=tk if tk and time.time() - tk["ts"] < 180 else None,
                                pause=self.skip_reason.get(cid), scan=self.scan_rows.get(cid),
-                               picked_at=self.picked_at.get(cid))
+                               picked_at=self.picked_at.get(cid), how=self.sale_kind(t, side))
             except Exception as e:
                 self.log.event("data_error", error=repr(e)[:200])
 
@@ -773,6 +797,8 @@ class Bot:
                     got = float(resp.get("takingAmount") or 0) / float(resp.get("makingAmount") or 0)
                 except (TypeError, ValueError, ZeroDivisionError):
                     got = None
+            if ok:
+                self.sell_kind[r["token_id"]] = (time.time(), event)
             if ok and got:
                 self.fill_px[r["token_id"]] = (time.time(), "SELL", got)
             self.log.event(event, market=r["slug"], outcome=r["outcome"], size=size,
@@ -1648,6 +1674,12 @@ class Bot:
             self.log.event("data_error", error=repr(e)[:200])
         tick_s = now - self.last_tick if self.last_tick else 0.0
         self.last_tick = now
+        try:
+            self.count_market_sells()
+            if self.client is not None and now - self.last_scoring >= SCORING_EVERY_S:
+                self.check_scoring(now)
+        except Exception as e:
+            self.log.event("data_error", error=repr(e)[:200])
 
         if self.client is not None and not self.balance_seeded:
             self.seed_balance(cash, now)
@@ -1732,6 +1764,7 @@ class Bot:
                     self.skip_reason[cid] = key
                 self.cancel_market(info, why, buys_only=sell_only, keep_manual=True)
                 if not sell_only:
+                    self.bid_tokens.pop(cid, None)
                     self.data.market_tick(info.slug, tick_s, "paused", key)
                     continue
             else:
@@ -1845,6 +1878,7 @@ class Bot:
                            **({"levels": levels} if levels else {}),
                            mode=self.mode)
             buys = [q for q in wanted if q.side == "BUY"]
+            self.bid_tokens[cid] = {tokens[q.token] for q in buys}
             state = "sell" if not buys else ("two" if len({q.token for q in buys}) > 1 else "one")
             self.data.market_tick(
                 info.slug, tick_s, state, est_day=share * info.daily_rate if buys else 0.0,
@@ -1912,6 +1946,51 @@ class Bot:
         if markets and self.rewards_markets_seen.get(day) != key:
             self.rewards_markets_seen[day] = key
             self.log.event("rewards_markets", date=day, markets=markets)
+
+    def sale_kind(self, token_id: str, side: str) -> str:
+        """v1.59: how a sell was made, for fill_outcomes.csv."""
+        if side != "SELL":
+            return ""
+        t, ev = self.sell_kind.get(token_id, (0.0, ""))
+        if time.time() - t > 300:
+            return "exit sell"
+        return {"hedge_sell": "hedge", "kill_sell": "kill switch", "position_stop_sell": "position stop",
+                "manual_close": "closed by hand", "exit_sell": "exit sell (market, under 5 shares)"}.get(ev, ev)
+
+    def count_market_sells(self):
+        """v1.59: market sells on the tokens our bids rested on since the last cycle (live feed),
+        and buys of the other token, into markets_daily (fill share = our fills / these)."""
+        if self.feed is None or not self.feed.ok():
+            self.last_print_counts = None
+            return
+        with self.feed.lock:
+            now_counts = {t: list(c) for t, c in self.feed.print_counts.items()}
+        prev, self.last_print_counts = self.last_print_counts, now_counts
+        if prev is None:
+            return
+        delta = lambda t, i: max(0, now_counts.get(t, [0, 0])[i] - prev.get(t, [0, 0])[i])
+        for cid, toks in self.bid_tokens.items():
+            info = self.infos.get(cid)
+            if info is None or not toks:
+                continue
+            other = {info.yes_token: info.no_token, info.no_token: info.yes_token}
+            sells = sum(delta(t, 0) for t in toks)
+            opp = sum(delta(other.get(t, ""), 1) for t in toks)
+            self.data.sells_seen(info.slug, sells, opp)
+
+    def check_scoring(self, now: float):
+        """v1.59: ask Polymarket which of our resting orders are earning rewards (once a minute)."""
+        from py_clob_client_v2.clob_types import OrdersScoringParams
+        secs = now - self.last_scoring if self.last_scoring else SCORING_EVERY_S
+        self.last_scoring = now
+        rows = [r for r in self.own_orders if r.get("id")]
+        if not rows:
+            return
+        ans = self.client.are_orders_scoring(OrdersScoringParams(orderIds=[str(r["id"]) for r in rows]))
+        if not isinstance(ans, dict):
+            return
+        self.data.scoring([(r.get("market", ""), str(r["id"]), r.get("side"), r.get("token"), r.get("price"),
+                            r.get("size"), bool(ans.get(str(r["id"])))) for r in rows], secs, now)
 
     def token_mid(self, cid: str, token: str) -> float | None:
         """A token's mid now (markouts): from the live feed, else the order book."""
@@ -2084,6 +2163,9 @@ class Bot:
             if self.client is not None:
                 self.client.cancel_all()
                 self.log.event("shutdown", note="cancelled all open orders")
+
+
+SCORING_EVERY_S = 60.0
 
 
 def match_taker(rows: list[dict], ts: float, token: str, price=None, size=None) -> str:

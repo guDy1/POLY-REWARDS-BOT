@@ -1108,70 +1108,160 @@ def quote_value(q):
     return total
 
 
+_SUMMARY_CACHE = {}        # v1.59: state folder -> what was read so far (files are only appended to)
+_SUMMARY_DISK = "summary_cache.pkl"     # in state_archive\: archived sessions never change
+
+
+def _new_acc():
+    return {"eq_off": 0, "ev_off": 0, "eq_size": -1, "ev_size": -1, "rows": [], "mode": "", "fills": 0,
+            "buys": 0, "paid": {}, "first_set": None, "hedges": 0, "kills": 0, "transfers": [],
+            "fill_days": {}, "quoted": set(), "minutes": {}}
+
+
+def _read_new(path, off):
+    """Complete lines appended to a file since `off`: (lines, new offset)."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return [], off
+    if size < off:
+        return None, 0                      # the file was replaced: read it again from the start
+    if size == off:
+        return [], off
+    with open(path, "rb") as f:
+        f.seek(off)
+        chunk = f.read(size - off)
+    end = chunk.rfind(b"\n") + 1
+    return chunk[:end].decode("utf-8", errors="replace").splitlines(), off + end
+
+
+def _summary_disk_load(folder):
+    import pickle
+    try:
+        with open(os.path.join(folder, _SUMMARY_DISK), "rb") as f:
+            return pickle.load(f)
+    except Exception:
+        return {}
+
+
+def _summary_disk_save(folder, data):
+    import pickle
+    try:
+        tmp = os.path.join(folder, _SUMMARY_DISK + ".tmp")
+        with open(tmp, "wb") as f:
+            pickle.dump(data, f)
+        os.replace(tmp, os.path.join(folder, _SUMMARY_DISK))
+    except Exception:
+        pass
+
+
+_SUMMARY_LOCK = threading.Lock()        # the history thread and the Results tab both read sessions
+
+
+def _summary_acc(state_dir):
+    with _SUMMARY_LOCK:
+        return _summary_acc_locked(state_dir)
+
+
+def _summary_acc_locked(state_dir):
+    """v1.59: equity.csv and events.jsonl are read once; later calls read only what was added
+    (the Results tab used to re-read the whole 20+ MB events file every time). Archived sessions
+    are also kept on disk, so even the first opening after a restart is quick."""
+    key = os.path.normcase(os.path.abspath(state_dir))
+    parent = os.path.dirname(key)
+    archived = os.path.basename(parent).lower() == "state_archive"
+    eq_path, ev_path = os.path.join(state_dir, "equity.csv"), os.path.join(state_dir, "events.jsonl")
+    acc = _SUMMARY_CACHE.get(key)
+    if acc is None and archived:
+        acc = _summary_disk_load(parent).get(os.path.basename(key))
+    if acc is None:
+        acc = _new_acc()
+    sizes = []
+    for pth in (eq_path, ev_path):
+        try:
+            sizes.append(os.path.getsize(pth))
+        except OSError:
+            sizes.append(-1)
+    if sizes == [acc["eq_size"], acc["ev_size"]]:
+        _SUMMARY_CACHE[key] = acc
+        return acc
+    lines, off = _read_new(eq_path, acc["eq_off"])
+    if lines is None:
+        acc = _new_acc()
+        lines, off = _read_new(eq_path, 0)
+    for line in lines:
+        parts = line.strip().split(",")
+        if len(parts) < 4 or parts[0] == "ts":
+            continue
+        ep = to_epoch(parts[0])
+        try:
+            acc["rows"].append((ep, float(parts[1]), float(parts[2]), float(parts[3])))
+        except ValueError:
+            continue
+    acc["eq_off"] = off
+    lines, off = _read_new(ev_path, acc["ev_off"])
+    if lines is None:                       # events replaced: start over (equity too)
+        _SUMMARY_CACHE.pop(key, None)
+        acc2 = _new_acc()
+        acc2["rows"], acc2["eq_off"] = acc["rows"], acc["eq_off"]
+        acc = acc2
+        lines, off = _read_new(ev_path, 0)
+    for line in lines:
+        if not any(k in line for k in SESSION_KEYS):
+            continue
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        ev = r.get("event")
+        if ev == "start" and not acc["mode"]:
+            acc["mode"] = r.get("mode", "")
+        elif ev == "fill":
+            acc["fills"] += 1
+            acc["buys"] += r.get("side") == "BUY"
+            fd = acc["fill_days"].setdefault(local_day(to_epoch(r.get("ts"))), [0, 0])
+            fd[0] += 1
+            fd[1] += r.get("side") == "BUY"
+        elif ev == "rewards":
+            acc["paid"][r.get("date", "?")] = paid_total(r.get("data"))
+        elif ev == "bankroll_set" and acc["first_set"] is None:
+            acc["first_set"] = r
+        elif ev == "hedge":
+            acc["hedges"] += 1
+        elif ev == "kill_switch":
+            acc["kills"] += 1
+        elif ev in ("deposit", "withdrawal"):
+            try:
+                acc["transfers"].append((to_epoch(r.get("ts")) or 0, float(r.get("usdc") or 0),
+                                         to_epoch(r.get("since")), to_epoch(r.get("until"))))
+            except (TypeError, ValueError):
+                pass
+        elif ev == "quote":
+            mk = r.get("market", "")
+            if any(str(x).startswith("BUY") for x in r.get("quotes") or []):
+                acc["quoted"].add(mk)
+            minute = (to_epoch(r.get("ts")) or 0) // 60
+            acc["minutes"].setdefault(minute, {})[mk] = quote_value(r)
+    acc["ev_off"] = off
+    acc["eq_size"], acc["ev_size"] = sizes
+    _SUMMARY_CACHE[key] = acc
+    if archived:
+        disk = _summary_disk_load(parent)
+        disk[os.path.basename(key)] = acc
+        _summary_disk_save(parent, disk)
+    return acc
+
+
 def session_summary(state_dir):
     """One session (a state folder, current or archived): run time, P&L, rewards, fills.
     None if the bot never ran there."""
-    eq = os.path.join(state_dir, "equity.csv")
-    rows = []
-    try:
-        with open(eq, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                parts = line.strip().split(",")
-                if len(parts) < 4 or parts[0] == "ts":
-                    continue
-                ep = to_epoch(parts[0])
-                try:
-                    rows.append((ep, float(parts[1]), float(parts[2]), float(parts[3])))
-                except ValueError:
-                    continue
-    except OSError:
-        pass
-    mode, fills, buys, paid, first_set = "", 0, 0, {}, None
-    hedges = kills = 0
-    transfers = []                   # (epoch, usdc): deposits (+) and withdrawals (-) the bot found
-    fill_days = {}                   # panel day -> [fills, buys]
-    quoted = set()
-    minutes = {}                     # minute -> {market: $ tied up}, for the average deployed
-    try:
-        with open(os.path.join(state_dir, "events.jsonl"), encoding="utf-8", errors="replace") as f:
-            for line in f:
-                if not any(k in line for k in SESSION_KEYS):
-                    continue
-                try:
-                    r = json.loads(line)
-                except ValueError:
-                    continue
-                ev = r.get("event")
-                if ev == "start" and not mode:
-                    mode = r.get("mode", "")
-                elif ev == "fill":
-                    fills += 1
-                    buys += r.get("side") == "BUY"
-                    fd = fill_days.setdefault(local_day(to_epoch(r.get("ts"))), [0, 0])
-                    fd[0] += 1
-                    fd[1] += r.get("side") == "BUY"
-                elif ev == "rewards":
-                    paid[r.get("date", "?")] = paid_total(r.get("data"))
-                elif ev == "bankroll_set" and first_set is None:
-                    first_set = r
-                elif ev == "hedge":
-                    hedges += 1
-                elif ev == "kill_switch":
-                    kills += 1
-                elif ev in ("deposit", "withdrawal"):
-                    try:
-                        transfers.append((to_epoch(r.get("ts")) or 0, float(r.get("usdc") or 0),
-                                          to_epoch(r.get("since")), to_epoch(r.get("until"))))
-                    except (TypeError, ValueError):
-                        pass
-                elif ev == "quote":
-                    mk = r.get("market", "")
-                    if any(str(s).startswith("BUY") for s in r.get("quotes") or []):
-                        quoted.add(mk)
-                    minute = (to_epoch(r.get("ts")) or 0) // 60
-                    minutes.setdefault(minute, {})[mk] = quote_value(r)
-    except OSError:
-        pass
+    acc = _summary_acc(state_dir)
+    # copies of what callers may change, so the cache stays as read (rows and minutes are only read)
+    rows, mode, fills, buys, paid, first_set = (acc["rows"], acc["mode"], acc["fills"], acc["buys"],
+                                                dict(acc["paid"]), acc["first_set"])
+    hedges, kills, transfers = acc["hedges"], acc["kills"], list(acc["transfers"])
+    fill_days = {d: list(v) for d, v in acc["fill_days"].items()}
+    quoted, minutes = set(acc["quoted"]), acc["minutes"]
     if not rows:
         return None
     secs, last = 0.0, None
@@ -2095,11 +2185,10 @@ class Panel:
                                          values=profile.modes, width=20)
             self.mode_box.grid(row=row, column=1, pady=(0, 4))
             row += 1
-        ttk.Label(opts, text="Run for:").grid(row=row, column=0, sticky="e", padx=(0, 4))
+        # v1.59: no "Run for" box: the bot runs until Stop (the box is kept, not shown)
         self.duration = tk.StringVar(value="Until I press Stop")
         self.duration_box = ttk.Combobox(opts, textvariable=self.duration, state="readonly",
                                          values=list(DURATIONS), width=20)
-        self.duration_box.grid(row=row, column=1)
         self.duration.trace_add("write", lambda *_: self.schedule_push())
         self.push_after = None
         self.pushed_duration = self.duration.get()
@@ -2112,8 +2201,7 @@ class Panel:
             self.markets_var = tk.StringVar(value=saved["max_markets"])
             self.hedge_var = tk.StringVar(value=saved["hedge"])
             self.back_var = tk.StringVar(value=saved["back"])
-            self.duration.set(saved["run_for"])
-            self.pushed_duration = saved["run_for"]
+            self.pushed_duration = self.duration.get()
             for i, (label, var, values, hint) in enumerate([
                     ("Bankroll:", self.bank_var,
                      ([WHOLE_BALANCE] if "Live (REAL MONEY)" in profile.modes else [])
@@ -2310,10 +2398,10 @@ class Panel:
         self.hist_lbl = ttk.Label(hbar, text="Loading...", anchor="w")
         self.hist_lbl.pack(side="left", fill="x")
         cols = [("closed", "Closed", 120), ("market", "Market", 320), ("token", "Token", 55),
-                ("shares", "Shares", 65), ("buy", "Bought at", 70), ("cost", "Cost", 70), ("sell", "Sold at", 70),
-                ("how", "How it closed", 190), ("held", "Held for", 80), ("pnl", "P&L", 80),
+                ("shares", "Shares", 65), ("buy", "Bought at", 70), ("how", "How it ended", 190),
+                ("sell", "Sold at", 70), ("held", "Held for", 80), ("pnl", "P&L", 80),
                 ("rew", "Est. rewards", 85)]
-        self.hist_tree = self.make_tree("history", thf, cols, right=("shares", "buy", "cost", "sell", "held", "pnl",
+        self.hist_tree = self.make_tree("history", thf, cols, right=("shares", "buy", "sell", "held", "pnl",
                                                                      "rew"),
                                         stretch=("market", "how"))
         self.hist_tree.tag_configure("win", foreground=self.GREEN)
@@ -2434,7 +2522,7 @@ class Panel:
         self.rules_fixed.config(text=(
             f"Bankroll {self.bank_var.get()} · Stop-loss {self.stop_var.get()} · Position stop "
             f"{self.pstop_var.get()} · Max markets {self.markets_var.get()} · Hedge after "
-            f"{self.hedge_var.get()} · Back off {self.back_var.get()} · Run for {self.duration.get()}"))
+            f"{self.hedge_var.get()} · Back off {self.back_var.get()}"))
 
     def read_rule_vars(self):
         out = {}
@@ -2808,8 +2896,8 @@ class Panel:
             sublbl.config(text=sub)
 
         dep = self.status.get("deposits") if self.managed_alive() else None
-        show("equity", equity, (f"cash {money(cash)}" if cash is not None else "no data yet")
-             + (f" · {money(dep, True)} deposited" if isinstance(dep, (int, float)) and abs(dep) >= 0.01 else ""),
+        show("equity", equity, ("" if cash is not None else "no data yet")      # v1.59: no "cash $X"
+             + (f"{money(dep, True)} deposited" if isinstance(dep, (int, float)) and abs(dep) >= 0.01 else ""),
              signed=False)
         # Trading P&L, rewards and total count from the start of this session (the last Reset
         # session); every session's totals stay in the Results tab. Trades come from the
@@ -2828,21 +2916,18 @@ class Panel:
             trading = pnl
         paid_days = dict(self.hist.get("session_paid") or {}) if self.hist is not None else {}
         paid = sum(paid_days.values()) if self.hist is not None else None
-        calib = (self.hist or {}).get("calib") if self.hist is not None else None
         est = sum(self.reward_factor() * (m["quote"] or {}).get("est_reward_day", 0)
                   for m in self.feed.markets.values()
                   if (m["status"] or ("",))[0] == "quoting" and m["quote"])
         hours = self.clock.secs / 3600
         per_h = f"{money(paid / hours)}/h earned" if paid is not None and hours >= 0.1 else "-/h earned"
         show("rewards", paid if paid is not None else ("-" if self.hist is not None else "…"),
-             f"this session · {per_h} · est. {money(est)}/day now"
-             + (f" (×{calib[0]:.2f}: what Polymarket paid vs estimated, last {calib[1]} "
-                f"day{'s' * (calib[1] != 1)})" if calib else ""), signed=False,
+             f"this session · {per_h} · est. {money(est)}/day now", signed=False,
              color=self.GREEN if paid else self.GREY)
         got = self.hist.get("received") if self.hist is not None else None   # payouts (stop-loss)
         total = trading + (paid or 0) if isinstance(trading, (int, float)) else None
         if total is not None:
-            show("total", total, "trading + rewards, this session (all sessions: Results)")
+            show("total", total, "trading + rewards, this session")
         else:
             show("total", "-", "loading…", signed=False, color=self.GREY)
         value, opnl, n, unknown = open_card(self.open_positions(), self.hist, self.managed_alive())
@@ -2952,8 +3037,7 @@ class Panel:
             tree.insert("", "end", iid=f"h{i}|{r['slug']}",
                         tags=("win" if r["pnl"] > 0.004 else "loss" if r["pnl"] < -0.004 else "",),
                         values=(fmt_time(r["closed"], "%d %b %H:%M"), pretty_market(r["slug"]), r["token"],
-                                f"{r['size']:g}", f"{r['buy']:g}", money(r["size"] * r["buy"]), f"{r['sell']:g}",
-                                r["how"],
+                                f"{r['size']:g}", f"{r['buy']:g}", r["how"], f"{r['sell']:g}",
                                 human_duration((r["closed"] or 0) - (r["opened"] or 0)),
                                 money(r["pnl"], True),
                                 money(k * r["est_rewards"]) if isinstance(r.get("est_rewards"), (int, float))
