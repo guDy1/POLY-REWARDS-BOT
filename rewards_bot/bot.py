@@ -23,6 +23,7 @@ from . import config as config_mod
 from . import polymarket as pm
 from . import history
 from . import scanner
+from .datalog import DataLog
 from .strategy import (Book, JumpGuard, Quote, QuoteSettings, RewardParams, desired_quotes, diff_orders, sides_info,
                        fit_exit_depth,
                        estimate_share, exit_depth, level_sizes, our_q, walk_price)
@@ -116,6 +117,14 @@ class Bot:
         self.orders_dirty: set[str] = set()           # markets posted / cancelled in since that read
         self.watch_extra: list[str] = []              # v1.55: scanner candidates' tokens for the feed
         self.picked_at: dict[str, float] = {}         # v1.56: when each pick was first picked
+        # v1.57: analysis data in <live>/data (fills with markouts, markets per day, scans)
+        self.data = DataLog(cfg.state_dir.parent / "data")
+        self.last_books: dict[str, Book] = {}          # cid -> this cycle's book (fill context)
+        self.last_taker: dict[str, dict] = {}         # token -> the taker order of our last feed fill
+        self.scan_rows: dict[str, dict] = {}          # cid -> the scanner's last row for it
+        self.slug_of: dict[str, str] = {}             # cid -> slug, for per-market rewards
+        self.rewards_markets_seen: dict[str, str] = {}
+        self.last_tick = 0.0
         self.own_orders: list[dict] = []              # v1.56: our open orders last cycle (scanner leaves them out)
         self.manual_orders: dict[str, dict] = self.load_manual()   # v1.55: placed by hand (panel)
         self.last_rewards = 0.0
@@ -550,6 +559,15 @@ class Bot:
         self.budgets = dict(result.get("budgets") or {})
         self.slot_fills = set(result.get("slot_fills") or [])
         self.watch_extra = list(result.get("watch") or [])
+        rows = (result.get("candidates") or []) + (result.get("too_big") or [])
+        self.scan_rows = {r["condition_id"]: r for r in rows if r.get("condition_id")}
+        for r in rows:
+            if r.get("condition_id") and r.get("slug"):
+                self.slug_of[r["condition_id"]] = r["slug"]
+        try:
+            self.data.scan(result, now)
+        except Exception as e:
+            self.log.event("data_error", error=repr(e)[:200])
         if changed or not self.infos:
             self.last_info = 0.0                  # load the new picks' details now
 
@@ -705,6 +723,16 @@ class Bot:
                            size=round(abs(delta), 4),
                            price=round(price, 4) if price is not None and 0 < price < 1 else None,
                            held=round(new, 4))
+            try:
+                tk = self.last_taker.get(t)
+                self.data.fill(info, outcome, side, round(abs(delta), 4),
+                               round(price, 4) if price is not None and 0 < price < 1 else None,
+                               round(new, 4), book=self.last_books.get(cid),
+                               taker=tk if tk and time.time() - tk["ts"] < 180 else None,
+                               pause=self.skip_reason.get(cid), scan=self.scan_rows.get(cid),
+                               picked_at=self.picked_at.get(cid))
+            except Exception as e:
+                self.log.event("data_error", error=repr(e)[:200])
 
     def kill_switch(self) -> dict:
         """Cancel every open order, then sell every share the wallet holds at the market (FAK:
@@ -1542,6 +1570,9 @@ class Bot:
             if f.get("maker") and not ours:
                 continue                            # not one of the orders this bot placed
             bid, ask = self.token_top(info, name)
+            if f.get("taker_size") is not None:
+                self.last_taker[f.get("token")] = {"taker_size": f.get("taker_size"),
+                                                   "taker_price": f.get("taker_price"), "ts": now}
             self.log.event("fill_seen", market=info.slug, token=name, side=f.get("side"),
                            size=round(f.get("size") or 0, 4), price=f.get("price"),
                            **({"taker_size": f["taker_size"]} if f.get("taker_size") is not None else {}),
@@ -1608,8 +1639,15 @@ class Bot:
             except Exception as e:
                 self.log.event("book_error", market=info.slug, error=str(e))
 
+        self.last_books = books
         if self.client is not None:
             self.note_live_fills(pos, mids)
+        try:
+            self.data.markouts(self.token_mid, self.taker_wallet)
+        except Exception as e:
+            self.log.event("data_error", error=repr(e)[:200])
+        tick_s = now - self.last_tick if self.last_tick else 0.0
+        self.last_tick = now
 
         if self.client is not None and not self.balance_seeded:
             self.seed_balance(cash, now)
@@ -1694,6 +1732,7 @@ class Bot:
                     self.skip_reason[cid] = key
                 self.cancel_market(info, why, buys_only=sell_only, keep_manual=True)
                 if not sell_only:
+                    self.data.market_tick(info.slug, tick_s, "paused", key)
                     continue
             else:
                 self.skip_reason.pop(cid, None)
@@ -1805,6 +1844,13 @@ class Bot:
                            **({"on_book": on_book} if on_book is not None else {}),
                            **({"levels": levels} if levels else {}),
                            mode=self.mode)
+            buys = [q for q in wanted if q.side == "BUY"]
+            state = "sell" if not buys else ("two" if len({q.token for q in buys}) > 1 else "one")
+            self.data.market_tick(
+                info.slug, tick_s, state, est_day=share * info.daily_rate if buys else 0.0,
+                size=sum(q.size for q in buys) / len(buys) if buys else None,
+                dist_c=sum(abs((q.price if q.token == "YES" else 1 - q.price) - book.mid) for q in buys)
+                * 100 / len(buys) if buys else None)
 
         if self.client is not None:
             self.save_open_orders(book_rows)
@@ -1838,7 +1884,57 @@ class Bot:
             if self.reward_seen.get(day.isoformat()) != key:
                 self.reward_seen[day.isoformat()] = key
                 self.log.event("rewards", date=day.isoformat(), data=r)
+            self.log_rewards_markets(day.isoformat())
         self.check_payouts()
+
+    def log_rewards_markets(self, day: str):
+        """v1.57: the day's rewards per market (Polymarket's own split), logged when it changes,
+        for the Results tab's P&L by market."""
+        try:
+            rows = self.client.get_earnings_for_user_for_day(day)
+        except Exception as e:
+            self.log.event("rewards_error", error=str(e)[:200], what="per market")
+            return
+        for cid, info in self.infos.items():
+            self.slug_of[cid] = info.slug
+        markets: dict[str, dict] = {}
+        for r in rows or []:
+            cid = str(r.get("condition_id") or "")
+            try:
+                usd = float(r.get("earnings") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not cid or usd <= 0:
+                continue
+            m = markets.setdefault(cid, {"slug": self.slug_of.get(cid, ""), "earnings": 0.0})
+            m["earnings"] = round(m["earnings"] + usd, 6)
+        key = json.dumps(markets, sort_keys=True)
+        if markets and self.rewards_markets_seen.get(day) != key:
+            self.rewards_markets_seen[day] = key
+            self.log.event("rewards_markets", date=day, markets=markets)
+
+    def token_mid(self, cid: str, token: str) -> float | None:
+        """A token's mid now (markouts): from the live feed, else the order book."""
+        info = self.infos.get(cid)
+        if info is None:
+            info = pm.market_info(cid)
+        tid = info.yes_token if token == "YES" else info.no_token
+        if self.feed is not None and self.feed.ok():
+            m = self.feed.mid(tid)
+            if m is not None:
+                return round(m, 4)
+        b = self.last_books.get(cid) if cid in self.infos else None
+        if b is None or b.mid is None:
+            b = Book.from_raw(pm.order_book(info.yes_token))
+        if b.mid is None:
+            return None
+        return round(b.mid if token == "YES" else 1 - b.mid, 4)
+
+    def taker_wallet(self, cid: str, fill_id: str, token: str = "", price=None, size=None) -> str | None:
+        """The wallet that took our order (markouts): the trade on the market's tape closest to the
+        fill in time, price and size."""
+        rows = pm.recent_trades(cid, since=float(fill_id.split("-")[0]) / 1000 - 600, max_pages=1)
+        return match_taker(rows, float(fill_id.split("-")[0]) / 1000, token, price, size)
 
     def check_payouts(self):
         """Reward payouts sent to the wallet since this session's baseline (kept out of the stop-loss)."""
@@ -1970,6 +2066,10 @@ class Bot:
             if self.feed is not None:
                 self.feed.stop()
             try:
+                self.data.flush()
+            except Exception as e:
+                self.log.event("data_error", error=repr(e)[:200])
+            try:
                 self.final_transfer_check()
             except Exception as e:
                 self.log.event("activity_error", error=repr(e)[:160])
@@ -1984,6 +2084,33 @@ class Bot:
             if self.client is not None:
                 self.client.cancel_all()
                 self.log.event("shutdown", note="cancelled all open orders")
+
+
+def match_taker(rows: list[dict], ts: float, token: str, price=None, size=None) -> str:
+    """v1.57: the taker's wallet for one of our fills, from the market's trade tape. The bot notes a
+    fill when the positions change, up to a minute or two after the trade, so the best match by
+    time, then the same outcome, price and size, wins."""
+    best, score = None, None
+    for r in rows:
+        try:
+            t = float(r.get("timestamp") or 0)
+        except (TypeError, ValueError):
+            continue
+        if t > ts + 30 or ts - t > 300:
+            continue
+        sc = ts - t if t <= ts else (t - ts) * 2
+        if token and str(r.get("outcome", "")).upper() not in ("", token.upper()):
+            sc += 1000
+        try:
+            if price is not None and abs(float(r.get("price")) - float(price)) > 0.011:
+                sc += 300
+            if size is not None and abs(float(r.get("size")) - float(size)) > 0.5:
+                sc += 60
+        except (TypeError, ValueError):
+            pass
+        if score is None or sc < score:
+            best, score = r, sc
+    return str(best.get("proxyWallet") or best.get("proxy_wallet") or "") if best else ""
 
 
 def skip_key(why: str) -> str:

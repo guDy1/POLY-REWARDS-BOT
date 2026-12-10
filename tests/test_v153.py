@@ -98,6 +98,18 @@ class FakeCanvas:
     def winfo_height(self):
         return self.h
 
+    def cget(self, k):                       # v1.57: charts have a fixed size
+        return {"width": self.w, "height": self.h}[k]
+
+    def bbox(self, *_):
+        return None
+
+    def tag_bind(self, *a):
+        pass
+
+    def config(self, **k):
+        pass
+
     def __getattr__(self, name):
         if name.startswith("create_"):
             return lambda *a, **k: self.items.append((name, a, k))
@@ -113,6 +125,8 @@ def test_calendar_and_graph_draw(monkeypatch):
     t = object.__new__(cp.ResultsTab)
     t.app = type("A", (), {"font": "Arial"})()
     t.cal, t.graph, t.month_lbl = FakeCanvas(), FakeCanvas(), FakeLabel()
+    t.rvf, t.mkt, t.scat, t.heat = FakeCanvas(), FakeCanvas(), FakeCanvas(), FakeCanvas()
+    t.hidden, t.hist, t.data_dir = {}, {}, ""
     t.day_rows = [{"day": "2026-12-08", "trading": -1.0, "total": 2.0},
                   {"day": "2026-12-09", "trading": -2.23, "total": -1.5}]
     t.month = (2026, 12)

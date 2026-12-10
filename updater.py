@@ -46,7 +46,7 @@ WINDOWS = os.name == "nt"
 NO_WINDOW = 0x08000000 if WINDOWS else 0
 
 # Never written by the updater (relative paths, "/" separators).
-PROTECTED_DIRS = ("state/", "state_archive/", "update_backup/", ".venv/", "venv/", ".git/")
+PROTECTED_DIRS = ("state/", "state_archive/", "data/", "update_backup/", ".venv/", "venv/", ".git/")
 PROTECTED_FILES = (".env", ".installed_version")
 
 
