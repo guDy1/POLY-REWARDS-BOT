@@ -3486,8 +3486,11 @@ class Panel:
         if o is None or not self.bot_running("cancels the order"):
             return
         what = f"{o.get('side')} {o.get('token')} {o.get('size', 0) - o.get('filled', 0):g} @ {o.get('price'):g}"
-        note = ("" if o.get("manual") else "\n\nThis is one of the bot's own quotes: it puts it back on the next "
-                "cycle unless the market is paused or avoided (Avoid this market).")
+        note = ("" if o.get("manual") else
+                "\n\nThis is one of the bot's own buys: it won't buy this token in this market for 30 min."
+                if str(o.get("side", "")).upper() == "BUY" else
+                "\n\nThis is one of the bot's own exit sells: it puts it back on the next cycle (use Don't "
+                "hedge to keep the shares).")
         if not messagebox.askyesno("Cancel order?", f"Cancel {what} in {pretty_market(o.get('market'))}?" + note):
             return
         try:
