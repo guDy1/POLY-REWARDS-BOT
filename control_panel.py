@@ -4017,7 +4017,14 @@ def cumulative_pnl(rows):
     """v1.53 P&L graph: (day, cumulative trading P&L, cumulative total = trading + rewards received),
     oldest first, from the By-day rows (deposits are not in them)."""
     out, tr, tot = [], 0.0, 0.0
-    for r in sorted(rows or [], key=lambda r: r["day"]):
+    rows = sorted(rows or [], key=lambda r: r["day"])
+    if rows:                                   # v1.58: both lines start at $0, the day before the first
+        try:
+            out.append(((datetime.strptime(rows[0]["day"], "%Y-%m-%d") - timedelta(days=1))
+                        .strftime("%Y-%m-%d"), 0.0, 0.0))
+        except ValueError:
+            pass
+    for r in rows:
         tr += r["trading"]
         tot += r["total"]
         out.append((r["day"], tr, tot))
@@ -4188,18 +4195,13 @@ class ResultsTab:
         inner.add(day_tab, text="  By day  ")
         frame = sess_tab
         cols_path = os.path.join(PROFILES[0].dir, "column_widths.json")
-        # v1.57: two rows of charts above the By-day table (drag the bar between them to resize):
-        # calendar | cumulative P&L | rewards vs fills, then P&L by market | fills vs rewards per
-        # hour quoted | fill losses by hour. Click a legend entry to hide or show that series.
-        pane = ttk.PanedWindow(day_tab, orient="vertical")
-        pane.pack(fill="both", expand=True)
-        charts = ttk.Frame(pane)
-        lower = ttk.Frame(pane)
-        pane.add(charts, weight=0)
-        pane.add(lower, weight=1)
-        row1, row2 = ttk.Frame(charts), ttk.Frame(charts)
+        # v1.58: one row above the By-day table, as in v1.56: calendar | cumulative P&L (about
+        # square) | rewards vs fills. Click a legend entry to hide or show that series. P&L by
+        # market, fills vs rewards per hour and fill losses by hour open in their own window
+        # (More charts).
+        row1 = ttk.Frame(day_tab)
         row1.pack(fill="x", pady=(0, 6))
-        row2.pack(fill="x", pady=(0, 6))
+        lower = day_tab
         calf = ttk.Frame(row1)
         calf.pack(side="left", padx=(0, 12))
         nav = ttk.Frame(calf)
@@ -4214,14 +4216,12 @@ class ResultsTab:
         mk = lambda parent, w, h=side: tk.Canvas(parent, width=w, height=h, bg="white", highlightthickness=0)
         self.graph = mk(row1, side + 30)
         self.rvf = mk(row1, side + 110)
-        self.mkt = mk(row2, 7 * 62 + 2, side + 60)     # 30 markets need the room
-        self.scat = mk(row2, side + 30, side + 60)
-        self.heat = mk(row2, side + 110, side + 60)
+        self.side = side
+        self.mkt = self.scat = self.heat = self.more = None    # the More charts window, while open
         for c in (self.graph, self.rvf):
             c.pack(side="left", padx=(0, 12), anchor="n")
-        self.mkt.pack(side="left", padx=(0, 12), anchor="n")
-        for c in (self.scat, self.heat):
-            c.pack(side="left", padx=(0, 12), anchor="n")
+        self.more_btn = ttk.Button(row1, text="More charts", command=self.toggle_more)
+        self.more_btn.pack(side="left", anchor="n")
         self.hidden = {}                              # chart -> legend entries hidden by a click
         self.hist = {}
         self.data_dir = ""
@@ -4246,7 +4246,7 @@ class ResultsTab:
                               "Rewards received = what Polymarket sent for that date's rewards (its days are UTC; "
                               "it pays just after midnight UTC, 21:00 here, so today's rewards show tonight). "
                               "Total = trading + rewards received. Bot run time = hours the bot ran that day. "
-                              "The charts under the calendar follow its month.",
+                              "Rewards vs fills and More charts follow the calendar's month.",
                   foreground="#5f6368", wraplength=1100, justify="left",
                   padding=(0, 6, 0, 4)).pack(anchor="w")
         enable_columns(self.dtree, "results_days", cols_path)
@@ -4375,9 +4375,38 @@ class ResultsTab:
                                   fill="black", font=(self.app.font, 9, "bold"))
         self.month_lbl.config(text=f"{datetime(y, m, 1):%B %Y}   {money(month_total, True)}")
 
+    def toggle_more(self):
+        """More charts: P&L by market, fills vs rewards per hour quoted and fill losses by hour, in
+        their own window. The button opens it, or closes it when open."""
+        if self.more is not None:
+            self.close_more()
+            return
+        win = tk.Toplevel(self.frame)
+        win.title("More charts")
+        win.protocol("WM_DELETE_WINDOW", self.close_more)
+        side = self.side
+        mk = lambda w: tk.Canvas(win, width=w, height=side + 60, bg="white", highlightthickness=0)
+        self.mkt, self.scat, self.heat = mk(7 * 62 + 2), mk(side + 30), mk(side + 110)
+        for c in (self.mkt, self.scat, self.heat):
+            c.pack(side="left", padx=6, pady=6, anchor="n")
+        self.more = win
+        self.more_btn.config(text="Hide more charts")
+        self.draw_charts()
+
+    def close_more(self):
+        if self.more is not None:
+            try:
+                self.more.destroy()
+            except Exception:
+                pass
+        self.more = self.mkt = self.scat = self.heat = None
+        self.more_btn.config(text="More charts")
+
     def draw_charts(self):
         for f, c in ((self.draw_calendar, self.cal), (self.draw_graph, self.graph), (self.draw_rvf, self.rvf),
                      (self.draw_markets, self.mkt), (self.draw_scatter, self.scat), (self.draw_heat, self.heat)):
+            if c is None:                             # More charts closed
+                continue
             try:
                 f()
             except Exception as e:                    # one chart's bad data must not blank the others

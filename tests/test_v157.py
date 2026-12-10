@@ -180,3 +180,16 @@ def test_all_charts_draw_and_a_legend_click_hides_a_series(tmp_path):
     before = bars()
     t.toggle("rvf", "rec", t.draw_rvf)
     assert bars() == before - 1 and t.hidden["rvf"] == {"rec"}
+
+
+def test_v158_more_charts_closed_are_skipped_and_pnl_starts_at_zero():
+    from test_v153 import FakeCanvas, FakeLabel
+    t = object.__new__(cp.ResultsTab)
+    t.app = type("A", (), {"font": "Arial"})()
+    t.cal, t.graph, t.rvf = FakeCanvas(), FakeCanvas(), FakeCanvas()
+    t.mkt = t.scat = t.heat = None                  # More charts window closed
+    t.month_lbl, t.hidden, t.hist, t.data_dir, t.month = FakeLabel(), {}, {}, "", (2026, 12)
+    t.day_rows = [{"day": "2026-12-01", "trading": -9.0, "received": 0.0, "total": -9.0}]
+    t.draw_charts()
+    assert cp.cumulative_pnl(t.day_rows)[0] == ("2026-11-30", 0.0, 0.0)
+    assert sum(1 for n, *_ in t.graph.items if n == "create_line") >= 7
