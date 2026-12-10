@@ -22,6 +22,7 @@ What it shows, refreshed every second from the files the bot writes in state/:
 
 Uses only the Python standard library (tkinter).
 """
+import csv
 import json
 import os
 import re
@@ -144,13 +145,9 @@ REWARD_FACTOR = 1.0
 CALIB_DAYS = 7
 
 
-def reward_calibration(events, now=None):
-    """What Polymarket really counted vs the bot's estimate, over the last CALIB_DAYS finished UTC
-    days the bot quoted on: (factor, days used, estimated $, earned $), or None with no such day.
-    The estimate is each quote's est_reward_day over the time to the next quote of that market
-    (gaps over 2 minutes not counted); earned is the day's last "rewards" reading."""
-    now = now or time.time()
-    today = time.strftime("%Y-%m-%d", time.gmtime(now))
+def est_market_days(events):
+    """v1.57: the bot's reward estimate per UTC day and market, {day: {slug: $}}: each quote's
+    est_reward_day over the time to the next quote of that market (gaps over 2 minutes not counted)."""
     est, last = {}, {}
     for q in sorted((e for e in events if e.get("event") == "quote"), key=lambda e: e.get("_epoch") or 0):
         mk, t, r = q.get("market"), q.get("_epoch") or 0, q.get("est_reward_day")
@@ -159,8 +156,36 @@ def reward_calibration(events, now=None):
         prev = last.get(mk)
         if prev and 0 < t - prev[0] <= 120:
             d = time.strftime("%Y-%m-%d", time.gmtime(prev[0]))
-            est[d] = est.get(d, 0.0) + prev[1] * (t - prev[0]) / 86400
+            day = est.setdefault(d, {})
+            day[mk] = day.get(mk, 0.0) + prev[1] * (t - prev[0]) / 86400
         last[mk] = (t, r)
+    return est
+
+
+def rewards_by_market(events):
+    """v1.57: Polymarket's own split of each UTC day's rewards over the markets, {day: {slug: $}},
+    from the bot's "rewards_markets" events (the latest one per day counts)."""
+    out = {}
+    for e in sorted((e for e in events if e.get("event") == "rewards_markets"), key=lambda e: e.get("_epoch") or 0):
+        day = {}
+        for cid, m in (e.get("markets") or {}).items():
+            name = (m or {}).get("slug") or cid[:10]
+            try:
+                day[name] = day.get(name, 0.0) + float((m or {}).get("earnings") or 0)
+            except (TypeError, ValueError):
+                continue
+        out[e.get("date", "?")] = day
+    return out
+
+
+def reward_calibration(events, now=None):
+    """What Polymarket really counted vs the bot's estimate, over the last CALIB_DAYS finished UTC
+    days the bot quoted on: (factor, days used, estimated $, earned $), or None with no such day.
+    The estimate is each quote's est_reward_day over the time to the next quote of that market
+    (gaps over 2 minutes not counted); earned is the day's last "rewards" reading."""
+    now = now or time.time()
+    today = time.strftime("%Y-%m-%d", time.gmtime(now))
+    est = {d: sum(v.values()) for d, v in est_market_days(events).items()}
     earned = lifetime_paid(events)
     days = sorted(d for d in est if d < today and est[d] >= 0.25 and d in earned)[-CALIB_DAYS:]
     if not days:
@@ -1150,9 +1175,12 @@ def session_summary(state_dir):
     if not rows:
         return None
     secs, last = 0.0, None
+    run_days = {}                                  # v1.57: seconds run per panel day
     for ep, *_ in rows:
         if last is not None and 0 <= ep - last <= RunClock.GAP_S:
             secs += ep - last
+            d = local_day(ep)
+            run_days[d] = run_days.get(d, 0.0) + ep - last
         last = ep
     start_eq = rows[0][2] - rows[0][3]
     pnl = rows[-1][3]
@@ -1180,7 +1208,7 @@ def session_summary(state_dir):
             "start_cash": rows[0][1], "end_cash": rows[-1][1],
             "transfers": transfers, "deposits": sum(x[1] for x in transfers),
             "cash_pts": [(ep, c) for ep, c, *_ in rows],
-            "eq_days": equity_days(rows), "fill_days": fill_days,
+            "eq_days": equity_days(rows), "fill_days": fill_days, "run_days": run_days,
             "rewards_kind": "earned" if paid else "-",
             "total": total, "fills": fills, "buys": buys, "paid_days": paid,
             "roi": total / start_eq if start_eq > 0 else None,
@@ -1244,13 +1272,14 @@ def equity_days(rows):
 def daily_rows(sessions, received=None):
     """The Results "By day" table, newest first: per panel day (UTC-3) the trading P&L (the
     session P&L's change, which leaves out deposits the bot found, minus reward payouts that
-    landed that day), rewards earned
-    (Polymarket's day, UTC) and received for it, fills and buys, and equity at the day's end."""
+    landed that day), rewards received for that day (Polymarket's day, UTC), fills and buys,
+    time the bot ran and equity at the day's end. Total = trading + received (v1.57)."""
     days = {}
 
     def day(d):
         return days.setdefault(d, {"day": d, "eq_change": 0.0, "transfers": 0.0, "payouts": 0.0,
-                                   "earned": 0.0, "received": 0.0, "fills": 0, "buys": 0, "end_equity": None})
+                                   "earned": 0.0, "received": 0.0, "fills": 0, "buys": 0, "end_equity": None,
+                                   "run_secs": 0.0})
     for sm in sessions:
         eqd = dict(sm.get("eq_days") or {})
         # The session's P&L can differ from its rows' changes (a pre-v1.20 baseline without the
@@ -1268,6 +1297,8 @@ def daily_rows(sessions, received=None):
         for d, (n, b) in (sm.get("fill_days") or {}).items():
             day(d)["fills"] += n
             day(d)["buys"] += b
+        for d, secs in (sm.get("run_days") or {}).items():
+            day(d)["run_secs"] += secs
     earned = {}
     for sm in sessions:                       # a day's latest total (later sessions read it later)
         for d, v in (sm.get("paid_days") or {}).items():
@@ -1282,14 +1313,14 @@ def daily_rows(sessions, received=None):
     for d in sorted(days, reverse=True):
         x = days[d]
         x["trading"] = x["eq_change"] - x["payouts"]
-        x["total"] = x["trading"] + x["earned"]
-        if any(abs(x[k]) >= 0.005 for k in ("trading", "earned", "received", "transfers")) or x["fills"]:
+        x["total"] = x["trading"] + x["received"]          # v1.57: rewards received, not "earned"
+        if any(abs(x[k]) >= 0.005 for k in ("trading", "received", "transfers")) or x["fills"]:
             out.append(x)
     return out
 
 
 HISTORY_EVENTS = ("hedge_sell", "kill_sell", "position_stop_sell", "manual_close", "exit_sell", "fill", "quote",
-                  "rewards")
+                  "rewards", "rewards_markets")
 
 
 _EVENT_CACHE = {}          # events file -> (bytes read, records): each reload reads only what is new
@@ -1395,6 +1426,8 @@ def build_history(profile):
         out["start"] = session_start(profile, out["sessions"])
         out["session_paid"] = session_paid(events, out["start"])
         out["calib"] = reward_calibration(events)
+        out["rewards_markets"] = rewards_by_market(events)
+        out["est_markets"] = est_market_days(events)
         addr = wallet_address(profile)
         if not addr:
             out["error"] = "Start the live bot once so the panel learns the wallet address."
@@ -1516,6 +1549,23 @@ def exclude_payouts(sessions, received):
             s["total"] = s["pnl"] + s["rewards"]
             s["roi"] = s["total"] / s["start_equity"] if s["start_equity"] > 0 else None
             s["per_h"] = s["total"] / (s["secs"] / 3600) if s["secs"] >= 180 else None
+    return sessions
+
+
+def count_received(sessions, tot=None):
+    """v1.57: results count the rewards Polymarket actually sent (split_received) instead of what it
+    reported as earned: Total = trading P&L + rewards received, for each session and the totals."""
+    for s in list(sessions) + ([tot] if tot is not None else []):
+        rec = s.get("received")
+        if not isinstance(rec, (int, float)):
+            continue
+        s["total"] = s["pnl"] + rec
+        base = s.get("start_equity") or 0
+        s["roi"] = s["total"] / base if base > 0 else None
+        s["per_h"] = s["total"] / (s["secs"] / 3600) if s.get("secs", 0) >= 180 else None
+    if tot is not None:
+        tot["won"] = sum(1 for x in sessions if x["total"] > 0.004)
+        tot["lost"] = sum(1 for x in sessions if x["total"] < -0.004)
     return sessions
 
 
@@ -2260,10 +2310,10 @@ class Panel:
         self.hist_lbl = ttk.Label(hbar, text="Loading...", anchor="w")
         self.hist_lbl.pack(side="left", fill="x")
         cols = [("closed", "Closed", 120), ("market", "Market", 320), ("token", "Token", 55),
-                ("shares", "Shares", 65), ("buy", "Bought at", 70), ("sell", "Sold at", 70),
+                ("shares", "Shares", 65), ("buy", "Bought at", 70), ("cost", "Cost", 70), ("sell", "Sold at", 70),
                 ("how", "How it closed", 190), ("held", "Held for", 80), ("pnl", "P&L", 80),
                 ("rew", "Est. rewards", 85)]
-        self.hist_tree = self.make_tree("history", thf, cols, right=("shares", "buy", "sell", "held", "pnl",
+        self.hist_tree = self.make_tree("history", thf, cols, right=("shares", "buy", "cost", "sell", "held", "pnl",
                                                                      "rew"),
                                         stretch=("market", "how"))
         self.hist_tree.tag_configure("win", foreground=self.GREEN)
@@ -2894,13 +2944,16 @@ class Panel:
                 unreal += r["size"] * (px - r["buy"])
                 value += r["size"] * px
         total = wins = 0
+        cost = 0.0
         for r in h["closed"]:
             total += r["pnl"]
+            cost += r["size"] * r["buy"]
             wins += r["pnl"] > 0.004
             tree.insert("", "end", iid=f"h{i}|{r['slug']}",
                         tags=("win" if r["pnl"] > 0.004 else "loss" if r["pnl"] < -0.004 else "",),
                         values=(fmt_time(r["closed"], "%d %b %H:%M"), pretty_market(r["slug"]), r["token"],
-                                f"{r['size']:g}", f"{r['buy']:g}", f"{r['sell']:g}", r["how"],
+                                f"{r['size']:g}", f"{r['buy']:g}", money(r["size"] * r["buy"]), f"{r['sell']:g}",
+                                r["how"],
                                 human_duration((r["closed"] or 0) - (r["opened"] or 0)),
                                 money(r["pnl"], True),
                                 money(k * r["est_rewards"]) if isinstance(r.get("est_rewards"), (int, float))
@@ -2908,8 +2961,10 @@ class Panel:
             i += 1
         n = len(h["closed"])
         rew = k * sum(r.get("est_rewards") or 0 for r in h["closed"])
-        txt = (f"{n} closed trade{'s' * (n != 1)}: {wins} won, {n - wins} lost or flat, total "
-               f"{money(total, True)} (est. rewards while quoting them {money(rew)})")
+        txt = (f"{n} closed trade{'s' * (n != 1)}: {wins} won, {n - wins} lost or flat, total cost "
+               f"{money(cost)}, total {money(total, True)}"
+               + (f" ({total / cost:+.1%} of cost)" if cost > 0 else "")
+               + f" (est. rewards while quoting them {money(rew)})")
         if h["open"]:
             txt += (f"  ·  {len(h['open'])} open, worth {money(value)} ({money(unreal, True)} so far; "
                     f"see the Fills tab)")
@@ -3959,13 +4014,119 @@ def calendar_weeks(rows, year, month):
 
 
 def cumulative_pnl(rows):
-    """v1.53 P&L graph: (day, cumulative trading P&L, cumulative total = trading + rewards earned),
+    """v1.53 P&L graph: (day, cumulative trading P&L, cumulative total = trading + rewards received),
     oldest first, from the By-day rows (deposits are not in them)."""
     out, tr, tot = [], 0.0, 0.0
     for r in sorted(rows or [], key=lambda r: r["day"]):
         tr += r["trading"]
         tot += r["total"]
         out.append((r["day"], tr, tot))
+    return out
+
+
+# ---- v1.57 Results charts: the data behind each one (pure functions, tested) ----
+def toggle_hidden(hidden, key):
+    """Click on a legend entry: hide that series, or show it again."""
+    hidden = set(hidden)
+    hidden.symmetric_difference_update({key})
+    return hidden
+
+
+def month_key(y, m):
+    return f"{y:04d}-{m:02d}"
+
+
+def rewards_vs_fills(rows, y, m):
+    """Per day of the calendar's month: (day, rewards received, trading P&L, net), oldest first."""
+    mk = month_key(y, m)
+    return [(r["day"], r.get("received") or 0.0, r["trading"], (r.get("received") or 0.0) + r["trading"])
+            for r in sorted(rows or [], key=lambda r: r["day"]) if r["day"].startswith(mk)]
+
+
+def market_rewards(paid_by_market, est_by_market, factor, y, m):
+    """Rewards per market in the month: Polymarket's own per-market split where the bot logged it
+    for that day, else the bot's estimate x the calibration factor. {slug: ($, estimated?)}."""
+    mk, out = month_key(y, m), {}
+    days = set(paid_by_market or {}) | set(est_by_market or {})
+    for d in sorted(days):
+        if not d.startswith(mk):
+            continue
+        real = (paid_by_market or {}).get(d)
+        src, est = (real, False) if real else ((est_by_market or {}).get(d) or {}, True)
+        for slug, usd in src.items():
+            v, e = out.get(slug, (0.0, False))
+            out[slug] = (v + (usd * (factor if est else 1.0)), e or est)
+    return out
+
+
+def market_pnl(closed, rewards, y, m, n=15):
+    """P&L by market in the month: trading (closed trades, by the day they closed) + rewards.
+    Returns [(slug, trading, rewards, estimated?)]: the n best and n worst by net, best first."""
+    mk, trading = month_key(y, m), {}
+    for t in closed or []:
+        if local_day(t.get("closed") or 0).startswith(mk):
+            trading[t.get("slug", "?")] = trading.get(t.get("slug", "?"), 0.0) + (t.get("pnl") or 0.0)
+    rows = [(s, trading.get(s, 0.0), (rewards.get(s) or (0.0, False))[0], (rewards.get(s) or (0.0, False))[1])
+            for s in set(trading) | set(rewards)]
+    rows.sort(key=lambda r: r[1] + r[2], reverse=True)
+    if len(rows) > 2 * n:
+        rows = rows[:n] + rows[-n:]
+    return rows
+
+
+def read_markets_daily(folder, y, m):
+    """data/markets_daily/<day>.csv rows of the month, summed per market: {slug: {hours, fills, est}}."""
+    out = {}
+    d = os.path.join(folder, "markets_daily")
+    try:
+        names = sorted(f for f in os.listdir(d) if f.startswith(month_key(y, m)) and f.endswith(".csv"))
+    except OSError:
+        return out
+    for name in names:
+        try:
+            with open(os.path.join(d, name), encoding="utf-8") as f:
+                for r in csv.DictReader(f):
+                    try:
+                        secs = float(r.get("secs_two_sided") or 0) + float(r.get("secs_one_sided") or 0)
+                        x = out.setdefault(r["market"], {"hours": 0.0, "fills": 0, "est": 0.0})
+                        x["hours"] += secs / 3600
+                        x["fills"] += int(float(r.get("fills") or 0))
+                        x["est"] += float(r.get("est_rewards") or 0)
+                    except (KeyError, ValueError):
+                        continue
+        except OSError:
+            continue
+    return out
+
+
+def scatter_points(daily, pnl_rows, factor=1.0):
+    """One dot per market quoted for at least 15 min: (slug, fills per hour quoted, rewards per hour
+    quoted, hours quoted, net). Rewards from P&L by market where known, else markets_daily's
+    estimate x the calibration factor."""
+    by = {s: (t, r) for s, t, r, _ in pnl_rows or []}
+    out = []
+    for slug, x in (daily or {}).items():
+        h = x["hours"]
+        if h < 0.25:
+            continue
+        t, r = by.get(slug, (0.0, None))
+        if r is None or r == 0:
+            r = x["est"] * factor
+        out.append((slug, x["fills"] / h, r / h, h, t + r))
+    return out
+
+
+def heat_cells(closed, y, m):
+    """Hour of day x weekday (panel time, UTC-3) of the month's closed trades, by when they opened
+    (our buy filled): {(weekday 0=Mon, hour): (fill losses $, trades)}."""
+    mk, out = month_key(y, m), {}
+    for t in closed or []:
+        ts = t.get("opened") or 0
+        if not local_day(ts).startswith(mk):
+            continue
+        d = datetime.fromtimestamp(ts, LOCAL_TZ)
+        loss, n = out.get((d.weekday(), d.hour), (0.0, 0))
+        out[(d.weekday(), d.hour)] = (loss + min(0.0, t.get("pnl") or 0.0), n + 1)
     return out
 
 
@@ -3985,15 +4146,15 @@ class ResultsTab:
     COLS = [("session", "Session started", 130), ("time", "Run time", 70),
             ("start", "Start equity", 80), ("end", "End equity", 80),
             ("dep", "Deposits", 75), ("pnl", "Trading P&L", 80),
-            ("earned", "Rewards earned", 95), ("received", "Rewards received", 105),
+            ("received", "Rewards received", 105),
             ("total", "Total", 70), ("roi", "ROI", 65), ("perh", "$/hour", 65),
             ("dd", "Max drawdown", 90), ("deployed", "Avg deployed", 85),
             ("rpd", "Reward/$/day", 85), ("ppf", "P&L per fill", 80), ("fills", "Fills (buys)", 80),
             ("hk", "Hedges / kills", 90), ("markets", "Markets", 65)]
 
-    DCOLS = [("day", "Day", 110), ("trading", "Trading P&L", 95), ("earned", "Rewards earned", 105),
-             ("received", "Rewards received", 115), ("total", "Total", 85), ("fills", "Fills (buys)", 90),
-             ("dep", "Deposits", 80), ("end", "Equity at day end", 120)]
+    DCOLS = [("day", "Day", 110), ("trading", "Trading P&L", 95),
+             ("received", "Rewards received", 115), ("total", "Total", 85), ("run", "Bot run time", 90),
+             ("fills", "Fills (buys)", 90), ("dep", "Deposits", 80), ("end", "Equity at day end", 120)]
 
     TCOLS = [("date", "Date", 150), ("type", "Type", 190), ("usdc", "Amount", 80),
              ("net", "Net put in", 90), ("what", "Details", 520)]
@@ -4027,11 +4188,20 @@ class ResultsTab:
         inner.add(day_tab, text="  By day  ")
         frame = sess_tab
         cols_path = os.path.join(PROFILES[0].dir, "column_widths.json")
-        # v1.53: P&L calendar (left) and cumulative P&L graph (right) above the By-day table
-        charts = ttk.Frame(day_tab)
-        charts.pack(fill="x", pady=(0, 6))
-        calf = ttk.Frame(charts)
-        calf.pack(side="left", padx=(0, 16))
+        # v1.57: two rows of charts above the By-day table (drag the bar between them to resize):
+        # calendar | cumulative P&L | rewards vs fills, then P&L by market | fills vs rewards per
+        # hour quoted | fill losses by hour. Click a legend entry to hide or show that series.
+        pane = ttk.PanedWindow(day_tab, orient="vertical")
+        pane.pack(fill="both", expand=True)
+        charts = ttk.Frame(pane)
+        lower = ttk.Frame(pane)
+        pane.add(charts, weight=0)
+        pane.add(lower, weight=1)
+        row1, row2 = ttk.Frame(charts), ttk.Frame(charts)
+        row1.pack(fill="x", pady=(0, 6))
+        row2.pack(fill="x", pady=(0, 6))
+        calf = ttk.Frame(row1)
+        calf.pack(side="left", padx=(0, 12))
         nav = ttk.Frame(calf)
         nav.pack(fill="x")
         ttk.Button(nav, text="<", width=3, command=lambda: self.move_month(-1)).pack(side="left")
@@ -4040,13 +4210,25 @@ class ResultsTab:
         ttk.Button(nav, text=">", width=3, command=lambda: self.move_month(1)).pack(side="right")
         self.cal = tk.Canvas(calf, width=7 * 62 + 2, height=6 * 44 + 24, bg="white", highlightthickness=0)
         self.cal.pack()
-        self.graph = tk.Canvas(charts, height=6 * 44 + 50, bg="white", highlightthickness=0)
-        self.graph.pack(side="left", fill="x", expand=True)
-        self.graph.bind("<Configure>", lambda e: self.draw_graph())
+        side = 6 * 44 + 54                            # about square, as tall as the calendar
+        mk = lambda parent, w, h=side: tk.Canvas(parent, width=w, height=h, bg="white", highlightthickness=0)
+        self.graph = mk(row1, side + 30)
+        self.rvf = mk(row1, side + 110)
+        self.mkt = mk(row2, 7 * 62 + 2, side + 60)     # 30 markets need the room
+        self.scat = mk(row2, side + 30, side + 60)
+        self.heat = mk(row2, side + 110, side + 60)
+        for c in (self.graph, self.rvf):
+            c.pack(side="left", padx=(0, 12), anchor="n")
+        self.mkt.pack(side="left", padx=(0, 12), anchor="n")
+        for c in (self.scat, self.heat):
+            c.pack(side="left", padx=(0, 12), anchor="n")
+        self.hidden = {}                              # chart -> legend entries hidden by a click
+        self.hist = {}
+        self.data_dir = ""
         self.day_rows = []
         today = datetime.now()
         self.month = (today.year, today.month)
-        dwrap = ttk.Frame(day_tab)
+        dwrap = ttk.Frame(lower)
         dwrap.pack(fill="both", expand=True)
         self.dtree = ttk.Treeview(dwrap, columns=[c[0] for c in self.DCOLS], show="headings")
         for key, title, w in self.DCOLS:
@@ -4059,10 +4241,12 @@ class ResultsTab:
         self.dtree.tag_configure("total", font=(app.font, 10, "bold"), background="#eef3fb")
         self.dtree.tag_configure("pos", foreground="#1e8e3e")
         self.dtree.tag_configure("neg", foreground="#c5221f")
-        ttk.Label(day_tab, text="Days are UTC-3. Trading = how much the P&L changed that day (deposits / withdrawals left out) "
-                                "minus reward payouts that landed that day (positions at mid). "
-                                "Rewards earned / received are for Polymarket's day of that date (UTC; it pays "
-                                "just after midnight UTC, 21:00 here). Total = trading + rewards earned.",
+        ttk.Label(lower, text="Days are UTC-3 (São Paulo). Trading = how much the P&L changed that day (deposits / "
+                              "withdrawals left out) minus reward payouts that landed that day (positions at mid). "
+                              "Rewards received = what Polymarket sent for that date's rewards (its days are UTC; "
+                              "it pays just after midnight UTC, 21:00 here, so today's rewards show tonight). "
+                              "Total = trading + rewards received. Bot run time = hours the bot ran that day. "
+                              "The charts under the calendar follow its month.",
                   foreground="#5f6368", wraplength=1100, justify="left",
                   padding=(0, 6, 0, 4)).pack(anchor="w")
         enable_columns(self.dtree, "results_days", cols_path)
@@ -4100,10 +4284,9 @@ class ResultsTab:
         self.ttree.tag_configure("neg", foreground="#c5221f")
         self.ttree.tag_configure("gap", foreground="#5f6368")
         enable_columns(self.ttree, "results_money", cols_path)
-        ttk.Label(frame, text="Total = trading P&L (positions at mid) + rewards earned. Earned: what Polymarket "
-                              "counts for the session (a day's total split over the sessions that ran that day). "
-                              "Received: what it actually sent to the wallet (after midnight UTC). "
-                              "Reward/$/day = earned ÷ avg $ in orders and shares ÷ days run. "
+        ttk.Label(frame, text="Total = trading P&L (positions at mid) + rewards received: what Polymarket "
+                              "actually sent to the wallet (after midnight UTC), split over the sessions that "
+                              "earned it. Reward/$/day = received ÷ avg $ in orders and shares ÷ days run. "
                               "A session ends at Reset session.", foreground="#5f6368", wraplength=1100,
                   justify="left", padding=(0, 0, 0, 10)).pack(anchor="w")
         self.last = 0.0
@@ -4132,15 +4315,19 @@ class ResultsTab:
             for sm in sess:
                 if received is None:
                     sm["received"] = None
+            count_received(sess)
+            for sm in sess:
                 self.tree.insert("", "end", values=self.row(sm),
                                  tags=("pos" if sm["total"] > 0.004 else
                                        "neg" if sm["total"] < -0.004 else "",))
             tot = self.totals(sess)
             tot["received"] = None if received is None else sum(u for _, u in received)
+            count_received(sess, tot)
             self.tree.insert("", "end", values=self.row(tot, label=f"Total · {len(sess)} session"
                                                                    f"{'s' * (len(sess) != 1)}"),
                              tags=("total",))
             self.show_transfers(sess)
+            self.hist, self.data_dir = hist, os.path.join(prof.dir, "data")
             self.show_days(sess, received)
             if prof.key in self.card_lbls:
                 big, sub = self.card_lbls[prof.key]
@@ -4150,8 +4337,7 @@ class ResultsTab:
                 roi = f"{tot['roi']:+.2%}" if tot["roi"] is not None else "-"
                 ph = money(tot["per_h"], True) + "/h" if tot["per_h"] is not None else "-"
                 sub.config(text=f"ROI {roi}  ·  {ph}  ·  {human_duration(tot['secs'])} run\n"
-                                f"trading {money(tot['pnl'], True)}  ·  rewards earned "
-                                f"{money(tot['rewards'])}, received "
+                                f"trading {money(tot['pnl'], True)}  ·  rewards received "
                                 f"{money(tot['received']) if tot['received'] is not None else '-'}"
                                 f"  ·  {tot['fills']} fills  ·  "
                                 f"sessions won/lost {tot['won']}/{tot['lost']}")
@@ -4163,7 +4349,7 @@ class ResultsTab:
         m += step
         y, m = (y - 1, 12) if m < 1 else (y + 1, 1) if m > 12 else (y, m)
         self.month = (y, m)
-        self.draw_calendar()
+        self.draw_charts()
 
     def draw_calendar(self):
         c, rows = self.cal, self.day_rows
@@ -4189,55 +4375,243 @@ class ResultsTab:
                                   fill="black", font=(self.app.font, 9, "bold"))
         self.month_lbl.config(text=f"{datetime(y, m, 1):%B %Y}   {money(month_total, True)}")
 
+    def draw_charts(self):
+        for f, c in ((self.draw_calendar, self.cal), (self.draw_graph, self.graph), (self.draw_rvf, self.rvf),
+                     (self.draw_markets, self.mkt), (self.draw_scatter, self.scat), (self.draw_heat, self.heat)):
+            try:
+                f()
+            except Exception as e:                    # one chart's bad data must not blank the others
+                c.create_text(8, 40, anchor="nw", text=f"could not draw: {e!r}"[:120], fill="#c5221f",
+                              font=(self.app.font, 8))
+
+    def legend(self, c, chart, items, x, y, redraw):
+        """Legend entries, right-aligned from x: click one to hide / show its series (greyed while
+        hidden). items: [(key, label, color)]."""
+        hidden = self.hidden.get(chart, set())
+        for key, label, color in reversed(items):
+            off = key in hidden
+            tag = f"lg_{chart}_{key}"
+            t = c.create_text(x, y, text=label, anchor="e", fill="#bdc1c6" if off else "#3c4043",
+                              font=(self.app.font, 8, "overstrike" if off else "normal"), tags=(tag,))
+            x0 = c.bbox(t)[0] if c.bbox(t) else x - 7 * len(label)
+            c.create_rectangle(x0 - 12, y - 4, x0 - 4, y + 4, fill="#e8eaed" if off else color,
+                               outline="", tags=(tag,))
+            c.tag_bind(tag, "<Button-1>", lambda e, k=key: self.toggle(chart, k, redraw))
+            c.tag_bind(tag, "<Enter>", lambda e: c.config(cursor="hand2"))
+            c.tag_bind(tag, "<Leave>", lambda e: c.config(cursor=""))
+            x = x0 - 22
+
+    def toggle(self, chart, key, redraw):
+        self.hidden[chart] = toggle_hidden(self.hidden.get(chart, set()), key)
+        redraw()
+
+    def axes(self, c, w, h, lo, hi, L=52, R=12, T=30, B=26, fmt=None):
+        """Horizontal grid with $ labels; returns Y(v)."""
+        if hi - lo < 0.01:
+            lo, hi = lo - 1, hi + 1
+        Y = lambda v: T + (h - T - B) * (hi - v) / (hi - lo)
+        for k in range(5):
+            v = lo + (hi - lo) * k / 4
+            c.create_line(L, Y(v), w - R, Y(v), fill="#f1f3f4")
+            c.create_text(L - 6, Y(v), text=(fmt or (lambda v: money(v, True)))(v), anchor="e", fill="#5f6368",
+                          font=(self.app.font, 8))
+        if lo < 0 < hi:
+            c.create_line(L, Y(0), w - R, Y(0), fill="#9aa0a6", dash=(3, 2))
+        return Y
+
+    def size(self, c):
+        return max(200, int(c.cget("width"))), max(160, int(c.cget("height")))
+
     def draw_graph(self):
+        """Cumulative P&L, every day so far (not only the month)."""
         g = self.graph
         g.delete("all")
         pts = cumulative_pnl(self.day_rows)
-        w, h = max(200, g.winfo_width()), max(120, g.winfo_height())
-        L, R, T, B = 60, 16, 24, 28
-        g.create_text(L, 10, text="Cumulative P&L by day", anchor="w", font=(self.app.font, 10, "bold"))
+        w, h = self.size(g)
+        L, R, T, B = 52, 22, 30, 26
+        g.create_text(8, 10, text="Cumulative P&L", anchor="w", font=(self.app.font, 10, "bold"))
+        items = [("total", "with rewards received", "#1a73e8"), ("trading", "trading only", "#f29900")]
+        self.legend(g, "graph", items, w - R, 24, self.draw_graph)
         if not pts:
             g.create_text(w / 2, h / 2, text="no days yet", fill="#5f6368")
             return
-        vals = [0.0] + [v for _, a, b in pts for v in (a, b)]
-        lo, hi = min(vals), max(vals)
-        if hi - lo < 0.01:
-            lo, hi = lo - 1, hi + 1
+        hidden = self.hidden.get("graph", set())
+        show = [(2, "total"), (1, "trading")]
+        show = [(i, k) for i, k in show if k not in hidden]
+        vals = [0.0] + [p[i] for p in pts for i, _ in show]
+        Y = self.axes(g, w, h, min(vals), max(vals), L, R, T + 8, B)
         n = len(pts)
         X = lambda i: L + (w - L - R) * (i / (n - 1) if n > 1 else 0.5)
-        Y = lambda v: T + (h - T - B) * (hi - v) / (hi - lo)
-        for k in range(5):                                     # grid and $ labels
-            v = lo + (hi - lo) * k / 4
-            g.create_line(L, Y(v), w - R, Y(v), fill="#f1f3f4")
-            g.create_text(L - 6, Y(v), text=money(v, True), anchor="e", fill="#5f6368", font=(self.app.font, 8))
-        g.create_line(L, Y(0), w - R, Y(0), fill="#9aa0a6", dash=(3, 2))
-        step = max(1, n // 8)
+        step = max(1, n // 5)
         for i, (d, _, _) in enumerate(pts):
-            if i % step == 0 or i == n - 1:
+            if (i % step == 0 and n - 1 - i > step / 2) or i == n - 1:
                 g.create_text(X(i), h - B + 12, text=d[5:].replace("-", "/"), fill="#5f6368", font=(self.app.font, 8))
-        for idx, color, label in ((2, "#1a73e8", "with rewards earned"), (1, "#f29900", "trading only")):
+        colors = dict((k, col) for k, _, col in items)
+        for idx, key in show:
             xy = [c for i, p in enumerate(pts) for c in (X(i), Y(p[idx]))]
             if n == 1:
-                g.create_oval(xy[0] - 3, xy[1] - 3, xy[0] + 3, xy[1] + 3, fill=color, outline=color)
+                g.create_oval(xy[0] - 3, xy[1] - 3, xy[0] + 3, xy[1] + 3, fill=colors[key], outline=colors[key])
             else:
-                g.create_line(*xy, fill=color, width=2)
-        g.create_text(w - R, 10, text="— with rewards earned", anchor="e", fill="#1a73e8", font=(self.app.font, 9))
-        g.create_text(w - R - 150, 10, text="— trading only", anchor="e", fill="#f29900", font=(self.app.font, 9))
+                g.create_line(*xy, fill=colors[key], width=2)
+
+    def draw_rvf(self):
+        """Per day of the month: rewards received (green) vs trading P&L (red), and the net (dot)."""
+        c = self.rvf
+        c.delete("all")
+        w, h = self.size(c)
+        L, R, T, B = 52, 12, 38, 26
+        c.create_text(8, 10, text="Rewards vs fill losses by day", anchor="w", font=(self.app.font, 10, "bold"))
+        items = [("rec", "rewards received", "#1e8e3e"), ("trd", "trading P&L", "#d93025"), ("net", "net", "#202124")]
+        self.legend(c, "rvf", items, w - R, 24, self.draw_rvf)
+        pts = rewards_vs_fills(self.day_rows, *self.month)
+        if not pts:
+            c.create_text(w / 2, h / 2, text="no days this month", fill="#5f6368")
+            return
+        hidden = self.hidden.get("rvf", set())
+        vals = [0.0]
+        for _, rec, trd, net in pts:
+            vals += ([rec] if "rec" not in hidden else []) + ([trd] if "trd" not in hidden else []) \
+                + ([net] if "net" not in hidden else [])
+        Y = self.axes(c, w, h, min(vals), max(vals), L, R, T, B)
+        n = len(pts)
+        slot = (w - L - R) / n
+        bw = max(2.0, min(14.0, slot * 0.38))
+        step = max(1, n // 8)
+        for i, (d, rec, trd, net) in enumerate(pts):
+            x = L + slot * (i + 0.5)
+            if "rec" not in hidden:
+                c.create_rectangle(x - bw, Y(max(rec, 0)), x, Y(min(rec, 0)), fill="#1e8e3e", outline="")
+            if "trd" not in hidden:
+                c.create_rectangle(x, Y(max(trd, 0)), x + bw, Y(min(trd, 0)), fill="#d93025", outline="")
+            if "net" not in hidden:
+                c.create_oval(x - 3, Y(net) - 3, x + 3, Y(net) + 3, fill="#202124", outline="white")
+            if (i % step == 0 and n - 1 - i > step / 2) or i == n - 1:
+                c.create_text(x, h - B + 12, text=d[8:], fill="#5f6368", font=(self.app.font, 8))
+
+    def market_rows(self):
+        y, m = self.month
+        calib = self.hist.get("calib")
+        factor = calib[0] if calib else REWARD_FACTOR
+        rew = market_rewards(self.hist.get("rewards_markets"), self.hist.get("est_markets"), factor, y, m)
+        return market_pnl(self.hist.get("closed"), rew, y, m), factor
+
+    def draw_markets(self):
+        """P&L by market in the month: net = trading + rewards, the 15 best and 15 worst."""
+        c = self.mkt
+        c.delete("all")
+        w, h = self.size(c)
+        c.create_text(8, 10, text="P&L by market (month)", anchor="w", font=(self.app.font, 10, "bold"))
+        items = [("trd", "trading", "#d93025"), ("rew", "rewards", "#1e8e3e")]
+        self.legend(c, "mkt", items, w - 12, 24, self.draw_markets)
+        rows, _ = self.market_rows()
+        if not rows:
+            c.create_text(w / 2, h / 2, text="no closed trades or rewards this month", fill="#5f6368")
+            return
+        hidden = self.hidden.get("mkt", set())
+        net = lambda r: (r[1] if "trd" not in hidden else 0.0) + (r[2] if "rew" not in hidden else 0.0)
+        rows = sorted(rows, key=net, reverse=True)
+        T, B, L, R = 36, 14, 150, 60
+        span = max([abs(net(r)) for r in rows] + [0.01])
+        zero = L + (w - L - R) / 2
+        X = lambda v: zero + (w - L - R) / 2 * v / span
+        rh = (h - T - B) / len(rows)
+        fs = 8 if rh >= 11 else 7
+        c.create_line(zero, T - 2, zero, h - B, fill="#9aa0a6")
+        for i, r in enumerate(rows):
+            slug, trd, rew, est = r
+            v = net(r)
+            yy = T + rh * i
+            label = slug if len(slug) <= 24 else slug[:23] + "…"
+            c.create_text(L - 6, yy + rh / 2, text=label, anchor="e", fill="#3c4043", font=(self.app.font, fs))
+            c.create_rectangle(min(zero, X(v)), yy + 1, max(zero, X(v)), yy + max(2, rh - 2),
+                               fill="#1e8e3e" if v >= 0 else "#d93025", outline="")
+            c.create_text(w - R + 4, yy + rh / 2, text=money(v, True) + (" est" if est and "rew" not in hidden else ""),
+                          anchor="w", fill="#5f6368", font=(self.app.font, fs))
+        c.create_text(8, h - 4, anchor="sw", fill="#9aa0a6", font=(self.app.font, 7),
+                      text="rewards: Polymarket's per-market split; \"est\" = bot's calibrated estimate")
+
+    def draw_scatter(self):
+        """One dot per market: fills per hour quoted (x) vs rewards per hour quoted (y), dot size =
+        hours quoted, green / red by its net in the month."""
+        c = self.scat
+        c.delete("all")
+        w, h = self.size(c)
+        c.create_text(8, 10, text="Fills vs rewards per hour quoted", anchor="w", font=(self.app.font, 10, "bold"))
+        items = [("win", "net > 0", "#1e8e3e"), ("loss", "net < 0", "#d93025")]
+        self.legend(c, "scat", items, w - 12, 24, self.draw_scatter)
+        rows, factor = self.market_rows()
+        pts = scatter_points(read_markets_daily(self.data_dir, *self.month), rows, factor) if self.data_dir else []
+        hidden = self.hidden.get("scat", set())
+        pts = [p for p in pts if ("win" if p[4] >= 0 else "loss") not in hidden]
+        if not pts:
+            c.create_text(w / 2, h / 2, text="no market data yet this month\n(collected from v1.57 on)",
+                          fill="#5f6368", justify="center")
+            return
+        L, R, T, B = 52, 14, 36, 30
+        xmax = max(p[1] for p in pts) * 1.1 or 1.0
+        ymax = max(max(p[2] for p in pts) * 1.1, 0.01)
+        Y = self.axes(c, w, h, 0.0, ymax, L, R, T, B, fmt=lambda v: f"${v:.2f}")
+        X = lambda v: L + (w - L - R) * v / xmax
+        for k in range(5):
+            v = xmax * k / 4
+            c.create_text(X(v), h - B + 10, text=f"{v:.1f}", fill="#5f6368", font=(self.app.font, 8))
+        c.create_text((L + w - R) / 2, h - 6, text="fills per hour quoted", fill="#5f6368", font=(self.app.font, 8))
+        hmax = max(p[3] for p in pts)
+        for slug, fx, ry, hrs, net in sorted(pts, key=lambda p: -p[3]):
+            r = 3 + 9 * (hrs / hmax) ** 0.5
+            col = "#1e8e3e" if net >= 0 else "#d93025"
+            dot = c.create_oval(X(fx) - r, Y(ry) - r, X(fx) + r, Y(ry) + r, fill=col, outline="white")
+            tip = f"{slug}: {fx:.2f} fills/h, {money(ry)}/h rewards, {hrs:.1f} h, net {money(net, True)}"
+            c.tag_bind(dot, "<Enter>", lambda e, t=tip: self.tip(c, t))
+            c.tag_bind(dot, "<Leave>", lambda e: c.delete("tip"))
+
+    def tip(self, c, text):
+        c.delete("tip")
+        w, _ = self.size(c)
+        c.create_text(w - 12, 40, text=text, anchor="ne", fill="#202124", font=(self.app.font, 8), tags=("tip",),
+                      width=w - 70)
+
+    def draw_heat(self):
+        """Hour of day x weekday (UTC-3) of the month's trades, by when our buy filled: colour = fill
+        losses, number = trades."""
+        c = self.heat
+        c.delete("all")
+        w, h = self.size(c)
+        c.create_text(8, 10, text="Fill losses by hour (UTC-3)", anchor="w", font=(self.app.font, 10, "bold"))
+        cells = heat_cells(self.hist.get("closed"), *self.month)
+        L, T, R, B = 36, 30, 8, 22
+        cw, ch = (w - L - R) / 24, (h - T - B) / 7
+        worst = max([-v[0] for v in cells.values()] + [0.01])
+        for di, name in enumerate(("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")):
+            c.create_text(L - 4, T + ch * (di + 0.5), text=name, anchor="e", fill="#5f6368", font=(self.app.font, 8))
+            for hr in range(24):
+                loss, n = cells.get((di, hr), (0.0, 0))
+                x0, y0 = L + cw * hr, T + ch * di
+                fill = pnl_color(loss, worst) if n else "#f8f9fa"
+                c.create_rectangle(x0, y0, x0 + cw - 1, y0 + ch - 1, fill=fill, outline="")
+                if n:
+                    c.create_text(x0 + cw / 2, y0 + ch / 2, text=str(n), fill="#202124", font=(self.app.font, 7))
+        for hr in range(0, 24, 3):
+            c.create_text(L + cw * (hr + 0.5), h - B + 10, text=f"{hr:02d}", fill="#5f6368", font=(self.app.font, 8))
+        tot = sum(v[0] for v in cells.values())
+        c.create_text(w - 8, 10, anchor="e", fill="#5f6368", font=(self.app.font, 8),
+                      text=f"{sum(v[1] for v in cells.values())} trades, losses {money(tot, True)}")
 
     def show_days(self, sess, received):
         rows = daily_rows(sess, received)
         self.day_rows = rows
-        self.draw_calendar()
-        self.draw_graph()
-        tot = {k: sum(r[k] for r in rows) for k in ("trading", "earned", "received", "total", "fills", "buys",
-                                                    "transfers")}
+        self.draw_charts()
+        tot = {k: sum(r[k] for r in rows) for k in ("trading", "received", "total", "fills", "buys",
+                                                    "transfers", "run_secs")}
         for r in rows + [dict(tot, day=f"Total · {len(rows)} day{'s' * (len(rows) != 1)}", end_equity=None)]:
             is_tot = r["day"].startswith("Total")
             self.dtree.insert("", "end", tags=("total",) if is_tot else
                               ("pos",) if r["total"] > 0.004 else ("neg",) if r["total"] < -0.004 else (),
                               values=(r["day"] if is_tot else fmt_day(r["day"]), money(r["trading"], True),
-                                      money(r["earned"]), money(r["received"]) if received is not None else "-",
-                                      money(r["total"], True), f"{r['fills']} ({r['buys']})",
+                                      money(r["received"]) if received is not None else "-",
+                                      money(r["total"], True),
+                                      human_duration(r["run_secs"]) if r.get("run_secs") else "-",
+                                      f"{r['fills']} ({r['buys']})",
                                       money(r["transfers"], True) if abs(r["transfers"]) >= 0.01 else "-",
                                       money(r["end_equity"]) if r.get("end_equity") is not None else "-"))
         apply_sort(self.dtree)
@@ -4290,14 +4664,14 @@ class ResultsTab:
         rec = sm.get("received")
         dep = sm.get("deployed") or 0.0
         days = sm["secs"] / 86400
-        rpd = sm["rewards"] / dep / days if dep > 0 and sm["secs"] >= 600 else None
+        got = rec if isinstance(rec, (int, float)) else sm["rewards"]
+        rpd = got / dep / days if dep > 0 and sm["secs"] >= 600 else None
         buys = sm.get("buys") or 0
         return (label or fmt_time(sm["start"], "%d %b %Y %H:%M"),
                 human_duration(sm["secs"]), money(sm["start_equity"]),
                 money(sm["end_equity"]) if isinstance(sm.get("end_equity"), (int, float)) else "-",
                 money(sm["deposits"], True) if abs(sm.get("deposits") or 0) >= 0.01 else "-",
                 money(sm["pnl"], True),
-                "-" if sm.get("rewards_kind") == "-" else money(sm["rewards"]),
                 money(rec) if isinstance(rec, (int, float)) else "-",
                 money(sm["total"], True),
                 f"{sm['roi']:+.2%}" if sm.get("roi") is not None else "-",
