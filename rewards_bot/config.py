@@ -145,6 +145,59 @@ class Config:
     state_dir: Path = Path("state")
 
 
+def _on(v: str) -> bool:
+    return str(v).strip().lower() not in ("0", "false", "no", "off")
+
+
+# v1.62: the panel's Rules window, applied to a running bot (state/live_rules.json): env name ->
+# (Config field, how load() reads it). Keep in step with load() and control_panel.RULES.
+RULE_FIELDS = {
+    "BLOCK_EVENTS": ("block_events", _on), "EVENT_TERMS": ("event_terms", lambda v: str(v).strip()),
+    "BLOCK_AVOID": ("block_avoid", _on), "AVOID_TERMS": ("avoid_terms", lambda v: str(v).strip()),
+    "MIN_DAY_ROI": ("min_day_roi", float), "MAX_VOLUME_24H": ("max_volume_24h", float),
+    "MIN_AGE_H": ("min_age_h", float), "SCORE_BY_LOSS": ("score_by_loss", _on),
+    "FILL_RATIO": ("fill_ratio", float), "LOSS_PER_SHARE": ("loss_per_share", float),
+    "MIN_VOLUME_24H": ("min_volume_24h", float), "MIN_BOOK_DEPTH": ("min_book_depth", float),
+    "MIN_DAILY_RATE": ("min_daily_rate", float), "SCAN_MAX_SPREAD": ("scan_max_spread", float),
+    "SCAN_MIN_DAYS_TO_END": ("scan_min_days_to_end", float),
+    "SCAN_MAX_DAY_MOVE": ("scan_max_day_move", float), "MAX_SWING_1H": ("max_swing_1h", float),
+    "PUMP_PCT": ("pump_pct", float), "SCAN_EVERY_MIN": ("scan_every_min", float),
+    "PICK_HOLD_MIN": ("pick_hold_min", float), "LOOP_S": ("loop_s", float),
+    "MAX_MARKET_SHARE": ("max_market_share", float), "MAX_BUY_PRICE": ("max_buy_price", float),
+    "EXIT_DEPTH_MULT": ("exit_depth_mult", float), "MIN_BUY_PRICE": ("min_buy_price", float),
+    "EXIT_EDGE": ("exit_edge", float), "JUMP_THRESHOLD": ("jump_threshold", float),
+    "JUMP_WINDOW_S": ("jump_window_s", float), "JUMP_COOLDOWN_S": ("jump_cooldown_s", float),
+    "HOLD_DROP_PCT": ("hold_drop_pct", float), "HOLD_MAX_H": ("hold_max_s", lambda v: float(v) * 3600),
+    "HEDGE_MAX_SLIP": ("hedge_max_slip", float),
+    "HEDGE_COOLDOWN_MIN": ("hedge_cooldown_s", lambda v: float(v) * 60),
+    "POS_STOP_PAUSE_MIN": ("pos_stop_pause_s", lambda v: float(v) * 60),
+    "MIN_HOURS_TO_END": ("min_hours_to_end", float), "ORDER_TTL_S": ("order_ttl_s", float),
+    "FAST_CHECK_S": ("fast_check_s", lambda v: _fast(float(v))), "FILL_RISK": ("fill_risk", _on),
+    "FILL_RISK_MIN": ("fill_risk_window_s", lambda v: float(v) * 60),
+    "STREAM": ("stream", lambda v: str(v).lower() != "false"), "TICK_LOG": ("tick_log", _on),
+}
+
+
+def rule_values(env: dict) -> dict:
+    """Config field -> value for the rules in `env` (names RULE_FIELDS doesn't know are left out).
+    ValueError if a number isn't one."""
+    out = {}
+    for name, raw in env.items():
+        if name not in RULE_FIELDS or raw is None:
+            continue
+        field_name, parse = RULE_FIELDS[name]
+        if str(raw).strip() == "" and field_name not in ("event_terms", "avoid_terms"):
+            continue                           # nothing typed: keep what the bot has ("" terms = built-in list)
+        try:
+            v = parse(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"{name}={raw!r} is not a number")
+        if isinstance(v, float) and v < 0:
+            raise ValueError(f"{name} can't be negative")
+        out[field_name] = v
+    return out
+
+
 def load(markets_path: str = "markets.json") -> Config:
     if load_dotenv:
         load_dotenv()
