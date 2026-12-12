@@ -5347,6 +5347,11 @@ def main():
             ctypes.windll.shcore.SetProcessDpiAwareness(1)   # crisp text on HiDPI screens
         except Exception:
             pass
+        try:   # v1.62: the taskbar shows our icon, not Python's (when run from source with pythonw)
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PolyRewardsBot.Panel")
+        except Exception:
+            pass
     root = tk.Tk()
     App(root)
     root.mainloop()
