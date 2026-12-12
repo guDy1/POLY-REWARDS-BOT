@@ -7,7 +7,7 @@ import sys
 
 from PIL import Image, ImageDraw
 
-CHOSEN = "coin"          # which design the app uses (see DESIGNS)
+CHOSEN = "ladder"        # which design the app uses (see DESIGNS); picked Dec 12
 
 
 def _rounded(d, s, fill, r=0.22):
