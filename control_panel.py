@@ -25,6 +25,7 @@ Uses only the Python standard library (tkinter).
 import csv
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -343,6 +344,20 @@ def rules_env(rules):
             v = float(r.get("value")) if on or off is None else float(off)
             env[name] = f"{v / RULE_SCALE.get(kind, 1.0):g}"
     return env
+
+
+def send_live_rules(state_dir, rules):
+    """v1.62: hand saved rules to the running bot (state\\live_rules.json; the bot applies them on its
+    next look, within a second or so). Error text, or None."""
+    try:
+        os.makedirs(state_dir, exist_ok=True)
+        tmp = os.path.join(state_dir, "live_rules.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"at": time.time(), "env": rules_env(rules)}, f)
+        os.replace(tmp, os.path.join(state_dir, "live_rules.json"))
+    except OSError as e:
+        return str(e)
+    return None
 
 
 def check_rules(rules):
@@ -2085,7 +2100,7 @@ def describe(rec):
              "post_failed": "Order rejected", "rewards": "Rewards (Polymarket)",
              "exit_only": "Selling off", "dropped": "Dropped", "scan_error": "Scan error",
              "kill_switch": "KILL SWITCH", "kill_sell": "Kill: market sell",
-             "replaced": "Replaced (can't quote)", "settings_changed": "Settings changed", "settings_error": "Settings NOT applied",
+             "replaced": "Replaced (can't quote)", "settings_changed": "Settings changed", "rules_changed": "Rules changed", "settings_error": "Settings NOT applied",
              "position_stop": "POSITION STOP", "position_stop_sell": "Position stop: market sell",
              "hedge": "Hedge after fill", "hedge_sell": "Hedge: market sell", "kill_done": "Kill: done",
              "buy_filled_wait": "Buy filled, waiting", "fill_seen": "Fill (live feed)", "feed": "Live feed",
@@ -2554,9 +2569,15 @@ class Panel:
         except OSError as e:
             self.rules_lbl.config(text=f"Could not save: {e}", foreground=self.RED)
             return
-        running = self.mode in ("running", "paused", "stale", "external")
+        running = self.mode in ("running", "paused", "starting", "stale", "external")
+        if running and self.p.sizable:
+            err = send_live_rules(self.p.state_dir, rules)
+            if err:
+                self.rules_lbl.config(text=f"Saved, but not sent to the running bot: {err}",
+                                      foreground=self.RED)
+                return
         self.rules_lbl.config(foreground=self.GREEN, text="Saved." + (
-            " The running bot keeps its rules until you press Stop and then Start." if running
+            " The running bot uses the new rules right away (no Stop / Start needed)." if running
             else " They apply when you press Start."))
 
     def reset_rules(self):
@@ -4875,6 +4896,83 @@ class App:
         self.tabs.add(frame, text="  Results  ")
         self.results = ResultsTab(self, frame)
         self.tabs.bind("<<NotebookTabChanged>>", self.on_tab_changed)
+        self.tray = None
+        self.tray_q = queue.Queue()            # tray menu clicks (pystray's thread) -> Tk's thread
+        self.tray_told = False
+        self.set_window_icon()
+        self.start_tray()
+
+    # ----- v1.62: system-tray icon. Closing the window hides it there; the bots keep running. -----
+    def set_window_icon(self):
+        try:
+            from PIL import ImageTk
+            import app_icon
+            self._icons = [ImageTk.PhotoImage(app_icon.image(n)) for n in (16, 32, 64)]
+            self.root.iconphoto(True, *self._icons)
+        except Exception:
+            pass
+
+    def start_tray(self):
+        """The tray icon (Windows; pystray + Pillow). Without them the window closes as before."""
+        try:
+            import pystray
+            import app_icon
+        except Exception:
+            return
+        ask = self.tray_q.put
+        menu = pystray.Menu(
+            pystray.MenuItem("Open panel", lambda *_: ask("show"), default=True),
+            pystray.MenuItem("Quit", lambda *_: ask("quit")))
+        try:
+            self.tray = pystray.Icon("PolyRewardsBot", app_icon.image(64), "Polymarket Rewards Bot", menu)
+            self.tray.run_detached()
+        except Exception as e:
+            print("tray:", e)
+            self.tray = None
+            return
+        self.root.after(200, self.poll_tray)
+
+    def poll_tray(self):
+        try:
+            while True:
+                what = self.tray_q.get_nowait()
+                if what == "show":
+                    self.show_window()
+                elif what == "quit":
+                    self.show_window()
+                    self.quit_app()
+        except queue.Empty:
+            pass
+        except tk.TclError:
+            return                             # the window is gone
+        if self.tray is not None:
+            try:
+                live = [p.p.title for p in self.panels if p.mode in ("running", "paused", "starting")]
+                self.tray.title = ("Polymarket Rewards Bot: " + (" and ".join(live) + " running" if live
+                                                                 else "no bot running"))[:120]
+            except Exception:
+                pass
+            self.root.after(200, self.poll_tray)
+
+    def show_window(self):
+        self.root.deiconify()
+        self.root.lift()
+        try:
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    def stop_tray(self):
+        tray, self.tray = self.tray, None
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
+
+    def destroy(self):
+        self.stop_tray()
+        self.root.destroy()
 
     def open_rules(self):
         p = self.current_panel() or (self.panels[0] if self.panels else None)
@@ -5088,7 +5186,7 @@ class App:
                 messagebox.showerror("Update failed", str(err))
                 return done()
             subprocess.Popen([exe], cwd=BASE_DIR, env=own_process_env(), close_fds=True)
-            self.root.destroy()
+            self.destroy()
 
         threading.Thread(target=check, daemon=True).start()
 
@@ -5146,9 +5244,24 @@ class App:
             exe = w if os.path.exists(w) else exe
         subprocess.Popen([exe, os.path.join(BASE_DIR, "control_panel.py")], cwd=BASE_DIR,
                          creationflags=NO_WINDOW, close_fds=True)
-        self.root.destroy()
+        self.destroy()
 
     def on_close(self):
+        """The window's X: with the tray icon, hide to the tray (the bots and the panel keep running;
+        the tray menu's Quit really closes). Without it, ask as before."""
+        if self.tray is not None:
+            self.root.withdraw()
+            if not self.tray_told:
+                self.tray_told = True
+                try:
+                    self.tray.notify("Still running here. Click the icon to open the panel; "
+                                     "right-click > Quit to close it.", "Polymarket Rewards Bot")
+                except Exception:
+                    pass
+            return
+        self.quit_app()
+
+    def quit_app(self):
         running = [p for p in self.panels
                    if p.mode in ("running", "paused", "starting", "stale", "stopping")]
         if running:
@@ -5164,7 +5277,7 @@ class App:
             if ans is False:
                 for p in running:
                     p.stop()
-        self.root.destroy()
+        self.destroy()
 
 
 def ensure_markets_file():
@@ -5203,7 +5316,7 @@ def selftest():
     out = os.path.join(BASE_DIR, "selftest.txt")
     try:
         for mod in ("requests", "dotenv", "rewards_bot.bot", "rewards_bot.wallet",
-                    "updater", "eth_abi", "eth_account",
+                    "updater", "eth_abi", "eth_account", "app_icon", "pystray", "PIL.ImageTk",
                     "py_clob_client_v2"):
             importlib.import_module(mod)
         from py_clob_client_v2 import (ApiCreds, AssetType, BalanceAllowanceParams,  # noqa

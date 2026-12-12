@@ -22,6 +22,13 @@ def main():
     with open("build_version.txt", "w", encoding="utf-8") as f:
         f.write(f"{version}\n{sha}\n")
     sep = os.pathsep
+    icon = []
+    try:                                                # v1.62: the app icon (app_icon.py)
+        import app_icon
+        app_icon.write_ico("app_icon.ico")
+        icon = ["--icon", "app_icon.ico"]
+    except Exception as e:
+        print("no icon:", e)
     args = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile",
             "--windowed", "--name", "PolyRewardsBot",
             "--add-data", f"markets.json{sep}.",
@@ -35,6 +42,9 @@ def main():
             "--add-data", f"markets.json{sep}docker_src",
             "--add-data", f"rewards_bot{sep}docker_src/rewards_bot",
             "--hidden-import", "updater",
+            "--hidden-import", "app_icon",
+            "--hidden-import", "pystray._win32",
+            *icon,
             "--collect-submodules", "rewards_bot",
             "--collect-submodules", "py_clob_client_v2",
             "--collect-all", "eth_account",

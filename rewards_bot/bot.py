@@ -164,6 +164,8 @@ class Bot:
         self.resume_file = cfg.state_dir / "bot.resume"    # panel's Start after a stop-loss
         self.settings_file = cfg.state_dir / "live_settings.json"   # panel's Apply while running
         self.settings_mtime = None
+        self.rules_file = cfg.state_dir / "live_rules.json"         # v1.62: panel's Rules window, Save
+        self.rules_mtime = None
         self.status_file = cfg.state_dir / "bot_status.json"
         self.paused = False
         self.started_at = time.time()
@@ -1373,10 +1375,70 @@ class Bot:
             self.last_scan = 0.0               # pick and split the money again
 
     def settings_pending(self) -> bool:
+        for f, seen in ((self.settings_file, self.settings_mtime), (self.rules_file, self.rules_mtime)):
+            try:
+                if f.stat().st_mtime != seen:
+                    return True
+            except FileNotFoundError:
+                pass
+        return False
+
+    # Rules that decide which markets are picked: a change rescans right away.
+    PICK_FIELDS = frozenset({"block_events", "event_terms", "block_avoid", "avoid_terms", "min_day_roi",
+                             "max_volume_24h", "min_age_h", "score_by_loss", "fill_ratio", "loss_per_share",
+                             "min_volume_24h", "min_book_depth", "min_daily_rate", "scan_max_spread",
+                             "scan_min_days_to_end", "scan_max_day_move", "max_market_share",
+                             "max_buy_price", "min_buy_price", "exit_depth_mult", "min_hours_to_end"})
+
+    def check_live_rules(self):
+        """v1.62: the Rules window saved while running (state/live_rules.json, {"env": {...}}): the
+        new rules apply from this cycle, without Stop / Start."""
         try:
-            return self.settings_file.stat().st_mtime != self.settings_mtime
+            mt = self.rules_file.stat().st_mtime
         except FileNotFoundError:
-            return False
+            return
+        if mt == self.rules_mtime:
+            return
+        self.rules_mtime = mt
+        try:
+            new = json.loads(self.rules_file.read_text(encoding="utf-8"))
+            values = config_mod.rule_values(new.get("env") or {})
+        except (OSError, ValueError, AttributeError) as e:
+            self.log.event("settings_error", error=f"rules not applied: {e}"[:200])
+            return
+        c = self.cfg
+        changed = {}
+        for k, v in values.items():
+            old = getattr(c, k)
+            if old != v:
+                changed[k] = (old, v)
+                setattr(c, k, v)
+        if not changed:
+            return
+        for k in ("max_buy_price", "min_buy_price", "exit_edge"):
+            if k in changed:
+                setattr(self.settings, k, getattr(c, k))
+        if {"jump_threshold", "jump_window_s", "jump_cooldown_s"} & set(changed):
+            for g in self.guards.values():
+                g.threshold, g.window_s, g.cooldown_s = c.jump_threshold, c.jump_window_s, c.jump_cooldown_s
+        if {"stream", "tick_log"} & set(changed) and not c.dry_run:
+            if self.feed is not None:          # start the feed again with the new choice
+                try:
+                    self.feed.stop()
+                except Exception:
+                    pass
+                self.feed = None
+                scanner.FEED = None
+            self.start_feed()
+        if c.auto_markets and self.PICK_FIELDS & set(changed):
+            self.last_scan = 0.0               # pick the markets again with the new rules
+        def txt(v):
+            if isinstance(v, str):
+                return (v[:40] + "...") if len(v) > 40 else (v or "built-in list")
+            return f"{v:g}" if isinstance(v, float) else str(v)
+        self.log.event("rules_changed", **{k: f"{txt(a)} -> {txt(b)}" for k, (a, b) in changed.items()},
+                       note="Rules window, applied while running")
+        self.write_status("paused" if self.paused else "running")
 
     def check_live_settings(self):
         """Settings changed in the panel while running (Apply): bankroll, stop-loss, position stop
@@ -2253,7 +2315,7 @@ class Bot:
             raise SystemExit("Bot is stopped by the stop-loss. Press Start in the panel to start again.")
         # Live after a stop-loss without the panel's Start: no buys, only selling what is held
         # (the bot stops by itself once nothing is held).
-        for f in (self.stop_file, self.kill_file, self.settings_file):   # leftovers must not act now
+        for f in (self.stop_file, self.kill_file, self.settings_file, self.rules_file):   # leftovers must not act now
             try:
                 f.unlink()
             except FileNotFoundError:
@@ -2274,6 +2336,7 @@ class Bot:
                     self.run_kill_file()
                     break
                 self.check_live_settings()
+                self.check_live_rules()
                 if self.stop_file.exists():
                     self.log.event("stop_requested", note="stop file found")
                     break
