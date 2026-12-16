@@ -122,7 +122,7 @@ def test_markets_totals_and_position_key():
 
 def test_big_drop_is_held_instead_of_market_sold(tmp_path):
     """v1.43: a hedge due with the bid 20%+ under entry keeps the shares until HOLD_MAX_H."""
-    b = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path, hedge_after_s=180))
+    b = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path, hedge_after_s=180, passive_exit_s=0))
     info = pm.MarketInfo("c1", "p256", "", "y", "n", 0.01, 5, 20, 3.5, 50, True, None)
     b.infos = {"c1": info}
     b.entry["y"] = 0.15
@@ -140,7 +140,7 @@ def test_big_drop_is_held_instead_of_market_sold(tmp_path):
 
 
 def test_small_drop_is_still_hedged(tmp_path):
-    b = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path, hedge_after_s=180))
+    b = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path, hedge_after_s=180, passive_exit_s=0))
     info = pm.MarketInfo("c1", "m", "", "y", "n", 0.01, 5, 20, 3.5, 50, True, None)
     b.infos = {"c1": info}
     b.entry["y"] = 0.15
@@ -150,7 +150,7 @@ def test_small_drop_is_still_hedged(tmp_path):
 
 
 def test_big_drop_hold_result_is_tracked(tmp_path):
-    b = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path, hedge_after_s=180))
+    b = bot_mod.Bot(config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path, hedge_after_s=180, passive_exit_s=0))
     info = pm.MarketInfo("c1", "p256", "", "y", "n", 0.01, 5, 20, 3.5, 50, True, None)
     b.infos = {"c1": info}
     b.entry["y"] = 0.15

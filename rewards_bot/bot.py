@@ -144,6 +144,7 @@ class Bot:
         self.reward_seen: dict[str, str] = {}         # day -> last rewards answer logged (log changes only)
         self.payouts: dict[str, float] = {}           # payout tx -> USDC, sent to the wallet this session
         self.hold_logged: set[str] = set()            # tokens kept by the big-drop hold (logged once)
+        self.passive_exit: dict[str, float] = {}      # v1.63: token -> when its sell went to the best ask
         self.fill_danger: dict = {}      # v1.61: (cid, token) -> biggest sell of the last hour
         self.fill_pred: dict = {}        # cid -> predicted fill loss $/day of the bids placed
         self.fill_skipped: dict = {}     # cid -> a bid was pulled by the rule this cycle
@@ -1531,6 +1532,7 @@ class Bot:
         before = dict(self.held_since)
         for token in [t for t in self.held_since if pos.get(t, 0.0) < 0.01]:
             self.held_since.pop(token)
+            self.passive_exit.pop(token, None)
         for token in [t for t, ts in self.fill_time.items() if pos.get(t, 0.0) < 0.01 and now - ts > 600]:
             self.fill_time.pop(token)          # the positions feed can lag a fill by a minute or so
         holds = self.state.data.get("holds") or {}
@@ -1591,6 +1593,7 @@ class Bot:
                     # 20%+ from entry the price comes back about half way: selling at market lost
                     # 8-20c a share vs 2-11c holding, and holding did worse only 10-25% of the time.
                     # Keep the shares (the resting exit sell stays); sell at market after HOLD_MAX_H.
+                    self.passive_exit.pop(token, None)   # the hold keeps its entry + edge sell
                     self.pos_stop_until[cid] = max(self.pos_stop_until.get(cid, 0), since + self.cfg.hold_max_s)
                     self.save_cooldowns()
                     holds = self.state.data.setdefault("holds", {})
@@ -1610,6 +1613,21 @@ class Bot:
                                             f"market until the resting sell fills, or "
                                             f"{self.cfg.hold_max_s / 3600:g} h; no buys here meanwhile")
                     continue
+                pw = getattr(self.cfg, "passive_exit_s", 0) or 0
+                if pw > 0:
+                    # v1.63: offer the shares at the best ask (no entry floor) for a while before the
+                    # market sell. Dec 8-15: fills dip ~4c and mostly come back; the 17 market sells at
+                    # the end of a big-drop hold landed 16c under the mid in total on thin books.
+                    started = self.passive_exit.get(token)
+                    if started is None:
+                        self.passive_exit[token] = started = now
+                        self.log.event("passive_exit", market=info.slug, token=name, size=round(size, 4),
+                                       entry=round(entry, 4) if entry else None, bid=round(bid, 4),
+                                       held_min=round((now - since) / 60, 1),
+                                       note=f"time is up: offering at the best ask for {pw / 60:g} min, "
+                                            "then selling at market")
+                    if now - started < pw:
+                        continue
                 self.hold_logged.discard(token)
                 self.pos_stop_fired[token] = now
                 # like a position stop: no new buys in this market for 30 min (on Dec 3 the bot
@@ -2018,7 +2036,8 @@ class Bot:
             self.settings.fill_budget = self.cfg.size_by_pool and cid in self.budgets
             self.settings.max_market_usd = max(0.0, min(cap - held_cost, available))
             wanted = desired_quotes(book, params, info.tick, yes_pos, no_pos, self.settings, info.min_order,
-                                    yes_entry=self.entry.get(info.yes_token), no_entry=self.entry.get(info.no_token))
+                                    yes_entry=None if info.yes_token in self.passive_exit else self.entry.get(info.yes_token),
+                                    no_entry=None if info.no_token in self.passive_exit else self.entry.get(info.no_token))
             depth_note = ""
             if self.cfg.exit_depth_mult > 0:
                 floor = max(math.ceil(info.min_size * self.settings.size_mult), math.ceil(info.min_order))

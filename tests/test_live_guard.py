@@ -562,6 +562,7 @@ def test_hedge_sells_at_market_after_the_wait(tmp_path, monkeypatch):
     client = KillClient()
     b = _held_bot(tmp_path, monkeypatch, "", client)
     b.cfg.hedge_after_s = 180
+    b.cfg.passive_exit_s = 0
     book = {"isr": Book(bids=[(0.70, 50)], asks=[(0.73, 50)])}       # NO bid 0.27
     pos = {"N1": 20.0}
     b.check_hedges(pos, book)                      # first seen: wait
