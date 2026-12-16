@@ -213,12 +213,30 @@ def recent_trades(condition_id: str, since: float, max_pages: int = 10) -> list[
 
 
 def price_history(token_id: str, start: float, end: float | None = None) -> list[tuple[float, float]]:
-    """(time, price) points of a token's mid from `start` (CLOB prices-history, 1-minute fidelity)."""
+    """(time, price) points of a token's mid from `start`, 1-minute buckets.
+
+    v1.63: Polymarket retired CLOB /prices-history (HTTP 410 since about Dec 11); the data API's
+    /v2/prices-history replaces it (token_id / start / end / bucket_seconds, rows {timestamp, price},
+    cursor paging). Until this fix the scanner's swing / pump filters let every market through and the
+    bot's swing / pump pauses saw nothing for the first hour after a pick."""
     end = end or time.time()
-    d = _get(f"{CLOB}/prices-history", {"market": token_id, "startTs": int(start), "endTs": int(end),
-                                         "fidelity": 1}, tries=2)
-    return [(float(p["t"]), float(p["p"])) for p in (d or {}).get("history") or []
-            if p.get("t") is not None and p.get("p") is not None]
+    out, cursor = [], None
+    for _ in range(5):
+        params = {"token_id": token_id, "start": int(start), "end": int(end), "bucket_seconds": 60}
+        if cursor:
+            params["cursor"] = cursor
+        d = _get(f"{DATA}/v2/prices-history", params, tries=2) or {}
+        rows = d.get("data") if isinstance(d, dict) else d
+        for p in rows or []:
+            t, v = p.get("timestamp", p.get("t")), p.get("price", p.get("p"))
+            if t is not None and v is not None:
+                out.append((float(t), float(v)))
+        pg = (d.get("pagination") if isinstance(d, dict) else None) or {}
+        cursor = pg.get("next_cursor")
+        if not rows or not pg.get("has_more") or not cursor:
+            break
+    out.sort()
+    return out
 
 
 def pump(points, now: float | None = None, window_s: float = 3600, min_move: float = 0.03) -> tuple:

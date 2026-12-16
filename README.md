@@ -304,11 +304,15 @@ real maker fills over 7 days (24 h window, exits at entry + 1c), every stop lowe
 -18c instead of -26c) but not the worst case (-42c), because prices that crash usually gap past the stop. Most dips
 against a maker bounce back, and the stop sells them at the low.
 
-**Hedge after a fill** (default 3 min): a filled token is first offered for sale at entry + 1c or better. If it is
-still held after the **Hedge after** time (off, 1, 3, 5 minutes or any number), the bot cancels that market's orders and
-sells it at the best bid ("Hedge after fill" and "Hedge: market sell" in the Event log). In a backtest of the same
-4,509 fills, holding averaged -0.52c a share (worst 1% -26c), selling at market right away -0.34c (worst 1% -12c), and
-resting at +1c for a minute then selling -0.30c (worst 1% -13c). The backtest ignores book depth. Set it with
+**Hedge after a fill** (default 60 min since v1.63, was 3 min): a filled token is first offered for sale at entry + 1c or
+better. If it is still held after the **Hedge after** time, the bot first offers it at the best ask with no entry floor for
+**Passive exit** minutes (`PASSIVE_EXIT_MIN`, default 30, Rules window; "passive_exit" in the Event log), then cancels that
+market's orders and sells it at the best bid ("Hedge after fill" and "Hedge: market sell"). The box takes any number:
+`60`, `90 min`, `2h`, up to 7 days, or off; the list offers off / 3 / 15 / 30 / 60 / 120 / 360 min. A saved "3 min" (the old
+default) moves to 60 min once. Why (live Dec 8-15, 70 buy fills, `research/live-week2`): the price falls ~4c a share in the
+first minute after a fill and is back to about +0.9c by 6 h, so the 3-minute hedge sold at the bottom (16 hedges -$25.50 vs
+9 resting exit sells +$18.13); a replay of the fills puts a 60-minute timer at about +$12 per week. The big-drop hold's
+6 h market sells landed 16c under the mid in total on thin books, hence the passive step. Set it with
 `HEDGE_AFTER_MIN` (0 = off) or the box, which also works while the bot runs.
 
 **Live feed (websocket, v1.27).** The bot follows Polymarket's websocket feeds while it runs (`STREAM=false` turns
@@ -387,3 +391,11 @@ The share estimate is rough: it only sees aggregated price levels, so it likely 
 
 Trading on prediction markets carries financial risk. This project is experimental and comes with no guarantees.
 Check that using Polymarket is allowed where you run the bot.
+
+
+### v1.63 (Dec 16)
+- Price history now comes from the data API (`/v2/prices-history`). Polymarket retired CLOB's `/prices-history`
+  (HTTP 410), which had silently turned off the scanner's 1 h swing / pump filters and blinded the bot's swing / pump
+  pauses for the first hour after each pick (452 `history_error` events Dec 12-16).
+- Hedge after 60 min by default, a 30-minute passive exit at the best ask before any market sell, and a Hedge after box
+  that takes any number.

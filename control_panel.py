@@ -78,7 +78,7 @@ except ValueError:
     LOCAL_TZ = timezone(timedelta(hours=-3))
 DEFAULT_STOP = "10%"
 DEFAULT_MARKETS = "4"
-DEFAULT_HEDGE = "3 min"
+DEFAULT_HEDGE = "60 min"
 DEFAULT_BACK = "1 tick"     # v1.61 (was off: Dec 3-10 replay -$9 off vs about +$9 at 1 tick)
 
 
@@ -93,15 +93,26 @@ def back_ticks(txt):
     return int(v)
 
 
+HEDGE_CHOICES = ["off", "3 min", "15 min", "30 min", "60 min", "120 min", "360 min"]
+HEDGE_MAX_MIN = 7 * 24 * 60      # v1.63: any typed number up to 7 days (was 1440)
+
+
 def hedge_minutes(txt):
-    """The Hedge after box in minutes: "off" -> 0, "3 min" / "3" -> 3 (ValueError otherwise)."""
-    t = str(txt or "").strip().lower().replace("minutes", "").replace("min", "").strip()
+    """The Hedge after box in minutes: "off" -> 0, "3 min" / "3" / "2.5" -> minutes, "2h" / "2 hours" ->
+    120 (ValueError otherwise). v1.63: any number of minutes up to 7 days."""
+    t = str(txt or "").strip().lower().replace(",", ".")
     if t in ("off", "no", "0", ""):
         return 0.0
-    v = float(t.replace(",", "."))
-    if not 0 < v <= 1440:
-        raise ValueError("1 to 1440 minutes")
-    return v
+    mult = 1.0
+    for unit, m in (("hours", 60.0), ("hour", 60.0), ("hrs", 60.0), ("hr", 60.0), ("h", 60.0),
+                    ("minutes", 1.0), ("minute", 1.0), ("mins", 1.0), ("min", 1.0), ("m", 1.0)):
+        if t.endswith(unit):
+            t, mult = t[: -len(unit)].strip(), m
+            break
+    v = float(t) * mult
+    if not 0 < v <= HEDGE_MAX_MIN:
+        raise ValueError(f"1 to {HEDGE_MAX_MIN} minutes")
+    return round(v, 4)
 
 
 def stop_loss_usd(spec, bankroll):
@@ -281,6 +292,8 @@ RULES = [
     ("HOLD_MAX_H", "Risk", "  ... but sell at market once held for", "num", 6, True, None, "hours"),
     ("HEDGE_MAX_SLIP", "Risk", "A hedge sells at most this under the best bid", "cents", 2, True, None,
      "cents (the rest keeps its resting sell; Dec 9: a sweep averaged 3c under the bid)"),
+    ("PASSIVE_EXIT_MIN", "Risk", "Before a hedge or a hold's end sells at market, offer the shares at the best ask for",
+     "num", 30, True, 0, "minutes (v1.63: Dec 8-15, 17 timeout sells landed 16c under the mid in total)"),
     ("HEDGE_COOLDOWN_MIN", "Risk", "No new buys in a market after a hedge", "num", 30, True, 0, "minutes"),
     ("POS_STOP_PAUSE_MIN", "Risk", "No new buys in a market after a position stop", "num", 30, True, 0,
      "minutes"),
@@ -2232,8 +2245,8 @@ class Panel:
                      "per fill: off, 5c or 30%"),
                     ("Max markets:", self.markets_var, ["2", "3", "4", "5", "6", "8"],
                      "best $/day per $ gets most"),
-                    ("Hedge after:", self.hedge_var, ["off", "1 min", "3 min", "5 min"],
-                     "sell a fill at market if not sold"),
+                    ("Hedge after:", self.hedge_var, HEDGE_CHOICES,
+                     "type any minutes (or 2h): then sell at market"),
                     ("Back off:", self.back_var, ["off", "1 tick", "2 ticks"],
                      "behind best bid: fewer fills")]):
                 r = row + 1 + i
@@ -3958,7 +3971,9 @@ class Panel:
                 "stop_loss": str(d.get("stop_loss") or DEFAULT_STOP),
                 "position_stop": str(d.get("position_stop") or POSITION_STOP_OFF),
                 "max_markets": str(d.get("max_markets") or DEFAULT_MARKETS),
-                "hedge": str(d.get("hedge") or DEFAULT_HEDGE),
+                # v1.63: a saved "3 min" (the old default) moves to 60 min once
+                "hedge": DEFAULT_HEDGE if not d.get("v163") and str(d.get("hedge") or "3 min") == "3 min"
+                else str(d.get("hedge") or DEFAULT_HEDGE),
                 # v1.61: saved "off" from before is moved to 1 tick once (marker written on the next save)
                 "back": DEFAULT_BACK if not d.get("v161") and str(d.get("back") or "off") == "off"
                 else str(d.get("back") or DEFAULT_BACK),
@@ -3974,7 +3989,7 @@ class Panel:
                            "max_markets": self.markets_var.get().strip(),
                            "hedge": self.hedge_var.get().strip(),
                            "back": self.back_var.get().strip(),
-                           "run_for": self.duration.get(), "v161": True}, f)
+                           "run_for": self.duration.get(), "v161": True, "v163": True}, f)
         except OSError:
             pass
 
@@ -4012,7 +4027,7 @@ class Panel:
         try:
             hedge_minutes(self.hedge_var.get())
         except ValueError:
-            return "Hedge after: type off or a number of minutes, like 3."
+            return "Hedge after: type off or any number of minutes, like 60 (or 2h)."
         try:
             back_ticks(self.back_var.get())
         except ValueError:

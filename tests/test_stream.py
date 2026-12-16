@@ -147,6 +147,7 @@ def test_a_tick_move_requotes_and_a_jump_pulls(tmp_path, monkeypatch):
 def test_hedge_time_wakes_the_bot(tmp_path, monkeypatch):
     b = _bot_with_feed(tmp_path, monkeypatch)
     b.cfg.hedge_after_s = 180
+    b.cfg.passive_exit_s = 0
     b.last_step = time.time() - 10
     b.fill_time["N1"] = time.time() - 100
     assert b.feed_check() is False
@@ -159,6 +160,7 @@ def test_hedge_timer_starts_at_the_fill(tmp_path, monkeypatch):
     b = _bot_with_feed(tmp_path, monkeypatch)
     client = b.client
     b.cfg.hedge_after_s = 180
+    b.cfg.passive_exit_s = 0
     b.fill_time["N1"] = time.time() - 181               # feed saw the fill 3 min ago
     b.check_hedges({"N1": 20.0}, {"isr": Book(bids=[(0.70, 50)], asks=[(0.73, 50)])})
     assert client.sold == [("N1", None, 20.0, "SELL")]  # first time the positions feed shows it

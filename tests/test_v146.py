@@ -17,7 +17,7 @@ def events(tmp_path, kind):
 
 
 def make(tmp_path, **kw):
-    cfg = config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path, hedge_after_s=180, **kw)
+    cfg = config_mod.Config(dry_run=True, auto_markets=False, state_dir=tmp_path, hedge_after_s=180, passive_exit_s=0, **kw)
     b = bot_mod.Bot(cfg)
     info = pm.MarketInfo("c1", "amazon", "", "y", "n", 0.01, 5, 20, 3.5, 50, True, None)
     b.infos = {"c1": info}
