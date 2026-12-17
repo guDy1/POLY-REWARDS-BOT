@@ -399,3 +399,8 @@ Check that using Polymarket is allowed where you run the bot.
   pauses for the first hour after each pick (452 `history_error` events Dec 12-16).
 - Hedge after 60 min by default, a 30-minute passive exit at the best ask before any market sell, and a Hedge after box
   that takes any number.
+
+### v1.64 (Dec 17)
+- Box-office markets (`box office`, `weekend gross`, `opening weekend`) are on the built-in avoid list. Dec 16: a Hunger Games
+  weekend box-office YES bought at 0.27 swung 0.15-0.65 and was sold at 0.07 (-$8.60, most of the day's loss). A Rules list
+  saved unchanged from the old built-in one picks up the new terms; a list edited by hand is kept as it is.
