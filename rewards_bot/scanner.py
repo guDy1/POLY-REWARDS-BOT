@@ -40,7 +40,12 @@ AVOID_TERMS = [
     # "... on December 7": one-day event markets jump to 0 or 1 during that day
     r"\bon[- ](jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sep(tember)?|"
     r"oct(ober)?|nov(ember)?|dec(ember)?)[- ]\d{1,2}\b",
+    # v1.64: box office (Dec 16: Hunger Games 5th-weekend YES bought 0.27, swung 0.15-0.65, sold 0.07, -$8.60)
+    r"box[- ]office", r"weekend[- ]gross", r"opening[- ]weekend",
 ]
+# Terms added to the built-in lists after release, by list: a saved list equal to the built-in one
+# minus these is an untouched default and follows the new built-in list.
+ADDED_TERMS = {"AVOID_TERMS": [r"box[- ]office", r"weekend[- ]gross", r"opening[- ]weekend"]}
 
 # Short-lived event markets: esports / sports matches, stages and tournaments, results like "3-0",
 # and "today / tonight / this weekend". A G2 "go 3-0 in stage 3 of the PGL Major" market resolved

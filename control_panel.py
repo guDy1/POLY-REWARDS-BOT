@@ -332,9 +332,18 @@ def load_rules(folder):
     """The Rules window's choices (defaults for anything not saved)."""
     out = rule_defaults()
     saved = read_json(rules_path(folder))
+    from rewards_bot import scanner
     for env, rec in saved.items():
         if env in out and isinstance(rec, dict):
             out[env].update({k: rec[k] for k in ("on", "value") if k in rec})
+    for env, added in getattr(scanner, "ADDED_TERMS", {}).items():
+        # v1.64: a saved list that is the old built-in one (the Rules window saves every rule) gets the
+        # new built-in terms too; a list edited by hand is left as it is
+        if env in out and isinstance(saved.get(env), dict):
+            lines = [x.strip() for x in str(out[env].get("value") or "").splitlines() if x.strip()]
+            old = [t for t in getattr(scanner, env) if t not in added]
+            if lines == old:
+                out[env]["value"] = "\n".join(getattr(scanner, env))
     return out
 
 
