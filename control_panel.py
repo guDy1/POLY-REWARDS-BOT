@@ -4852,6 +4852,183 @@ class ResultsTab:
                 str(sm.get("markets", 0)))
 
 
+WATCH_DIR = os.path.join(BASE_DIR, "watch")
+
+
+def watch_rows(variants):
+    """The Watch window's table: (label, today's rules, strict rules) from watch/summary.json."""
+    def cell(v, key, fmt, empty="-"):
+        x = v.get(key)
+        return fmt(x) if isinstance(x, (int, float)) else empty
+    usd = lambda x: money(x, True)
+    rows = [("Hours watched", "hours", lambda x: f"{x:.1f}", "-"),
+            ("Market-hours with buys out", "quoted_h", lambda x: f"{x:.1f}", "-"),
+            ("Estimated rewards", "rewards", usd, "-"),
+            ("Buys that would have filled", "buys", str, "-"),
+            ("Result of closed fills", "closed_pnl", usd, "-"),
+            ("Shares still held, at today's price", "held_pnl", usd, "-"),
+            ("Net", "net", usd, "-"),
+            ("Net per market-hour", "net_per_h", lambda x: f"{'+' if x >= 0 else '-'}${abs(x):.3f}", "after 1 h"),
+            ("Net per day", "net_per_day", usd, "after 24 h")]
+    out = [(label, *(cell(v, key, fmt, empty) for v in variants)) for label, key, fmt, empty in rows]
+    out.append(("In markets now", *(str(len(v.get("quoting") or [])) for v in variants)))
+    return out
+
+
+def watch_env(profile, bankroll, base=None):
+    """The watch process's environment: the live tab's rules, a typed amount, never live. The wallet's keys
+    are blanked (watch.py does the same before it reads .env)."""
+    env = own_process_env(base)
+    env.update(profile.settings())
+    env.update(MODE="", DRY_RUN="true", BANKROLL=f"{bankroll:g}", WATCH_BANKROLL=f"{bankroll:g}", STOP_LOSS="",
+               WATCH_DIR=WATCH_DIR, PYTHONUNBUFFERED="1", PRIVATE_KEY="", FUNDER_ADDRESS="", CLOB_API_KEY="",
+               CLOB_SECRET="", CLOB_PASSPHRASE="")
+    env.pop("RUN_FOR_S", None)
+    return env
+
+
+class WatchWindow:
+    """v1.65: watch mode (rewards_bot/watch.py). Starts and stops it, and shows what today's rules and the
+    strict ones would have earned. It runs apart from the live bot and never places an order."""
+
+    def __init__(self, app):
+        self.app = app
+        self.root = app.root
+        self.proc = None
+        self.asked_stop = 0.0
+        self.started_at = 0.0
+        self.win = win = tk.Toplevel(self.root)
+        win.title("Watch mode - no orders")
+        win.geometry("760x500")
+        f = ttk.Frame(win, padding=(18, 14, 18, 14))
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="Watch mode follows the real markets and pretends to quote. It never places an order and "
+                          "doesn't use your wallet. A pretend buy fills when a real trade reaches its price. Rewards "
+                          "are estimates. Let it run for 1 to 2 weeks before trusting the numbers.",
+                  wraplength=715, justify="left", foreground=Panel.GREY).pack(anchor="w")
+        bar = ttk.Frame(f)
+        bar.pack(fill="x", pady=(12, 8))
+        self.btn = ttk.Button(bar, text="Start watching", command=self.toggle)
+        self.btn.pack(side="left")
+        ttk.Label(bar, text="Pretend bankroll $").pack(side="left", padx=(16, 4))
+        self.bank_var = tk.StringVar(value=f"{self.default_bankroll():g}")
+        self.bank = ttk.Entry(bar, textvariable=self.bank_var, width=8)
+        self.bank.pack(side="left")
+        self.over_btn = ttk.Button(bar, text="Start over…", command=self.start_over)
+        self.over_btn.pack(side="right")
+        self.state_lbl = ttk.Label(f, text="", font=(app.font, 10, "bold"))
+        self.state_lbl.pack(anchor="w", pady=(0, 6))
+        self.table = ttk.Treeview(f, columns=("what", "today", "strict"), show="headings", height=10,
+                                  selectmode="none")
+        for col, text, width, anchor in (("what", "", 260, "w"), ("today", "Today's rules", 200, "e"),
+                                         ("strict", "Strict: ROI 100%+, 72 h+ old", 230, "e")):
+            self.table.heading(col, text=text, anchor=anchor)
+            self.table.column(col, width=width, anchor=anchor)
+        self.table.pack(fill="both", expand=True)
+        self.refresh()
+
+    # ----- state -----
+    @staticmethod
+    def summary():
+        return read_json(os.path.join(WATCH_DIR, "summary.json"))
+
+    def default_bankroll(self):
+        """What it ran with last time, else the live bot's last bankroll, else $25."""
+        live = read_json(self.app.panels[0].p.status_file) if self.app.panels else {}
+        for v in (self.summary().get("bankroll"), live.get("bankroll")):
+            if isinstance(v, (int, float)) and v >= 10:
+                return round(v, 2)
+        return 25.0
+
+    def mode(self):
+        """running / starting / stopping / stopped / died, from our process and summary.json."""
+        s = self.summary()
+        fresh = s.get("state") == "running" and time.time() - (s.get("updated") or 0) < 180 \
+            and pid_alive(s.get("pid"))
+        if self.proc is not None and self.proc.poll() is not None:
+            self.proc = None
+        if fresh or self.proc is not None:
+            if time.time() - self.asked_stop < 60:
+                return "stopping"
+            return "running" if fresh and (s.get("updated") or 0) >= self.started_at else "starting"
+        return "died" if s.get("state") == "running" else "stopped"
+
+    # ----- buttons -----
+    def toggle(self):
+        if self.mode() in ("running", "starting", "stopping"):
+            touch(os.path.join(WATCH_DIR, "watch.stop"))
+            self.asked_stop = time.time()
+            self.refresh(again=False)
+            return
+        try:
+            bank = float(self.bank_var.get().strip().lstrip("$").replace(",", "."))
+            if not 10 <= bank <= 1_000_000:          # also refuses nan
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Watch mode", "Pretend bankroll: type an amount of $10 or more.", parent=self.win)
+            return
+        self.start(bank)
+
+    def start(self, bank):
+        os.makedirs(WATCH_DIR, exist_ok=True)
+        remove(os.path.join(WATCH_DIR, "watch.stop"))
+        ensure_markets_file()
+        args = [sys.executable, "--run-watch"] if FROZEN else [bot_python(), "-u", "-m", "rewards_bot.watch"]
+        try:
+            with open(os.path.join(WATCH_DIR, "watch.log"), "a", encoding="utf-8") as log:
+                self.proc = subprocess.Popen(args, cwd=BASE_DIR, env=watch_env(self.app.panels[0].p, bank),
+                                             stdout=subprocess.DEVNULL if FROZEN else log, stderr=subprocess.STDOUT,
+                                             stdin=subprocess.DEVNULL, creationflags=NO_WINDOW, close_fds=True)
+        except OSError as e:
+            messagebox.showerror("Could not start watch mode", repr(e), parent=self.win)
+            return
+        self.started_at, self.asked_stop = time.time(), 0.0
+        self.refresh(again=False)
+
+    def start_over(self):
+        """New numbers from zero; the old ones are moved to watch/old-<time>, not deleted."""
+        if self.mode() in ("running", "starting", "stopping"):
+            return
+        names = [n for n in ("today", "strict", "summary.json") if os.path.exists(os.path.join(WATCH_DIR, n))]
+        if not names or not messagebox.askyesno(
+                "Start over", "Set the numbers back to zero? The old files are kept in the watch folder.",
+                parent=self.win):
+            return
+        dest = os.path.join(WATCH_DIR, f"old-{datetime.now():%Y%m%d-%H%M%S}")
+        try:
+            os.makedirs(dest)
+            for n in names:
+                os.replace(os.path.join(WATCH_DIR, n), os.path.join(dest, n))
+        except OSError as e:
+            messagebox.showerror("Start over", repr(e), parent=self.win)
+        self.refresh(again=False)
+
+    # ----- the picture -----
+    def refresh(self, again=True):
+        if not self.win.winfo_exists():
+            return
+        s, mode = self.summary(), self.mode()
+        busy = mode in ("running", "starting", "stopping")
+        text, color = {"running": ("Watching", Panel.GREEN), "starting": ("Starting…", Panel.GREY),
+                       "stopping": ("Stopping…", Panel.GREY), "stopped": ("Not watching", Panel.GREY),
+                       "died": ("Stopped unexpectedly: press Start watching to go on (watch\\watch.log)", Panel.RED),
+                       }[mode]
+        variants = s.get("variants") or []
+        err = next((v["error"] for v in variants if v.get("error")), "")
+        if mode == "running" and err:
+            text, color = f"Watching, last cycle had an error: {err[:90]}", Panel.RED
+        self.state_lbl.config(text=text, foreground=color)
+        self.btn.config(text="Stop" if busy else "Start watching")
+        self.btn.state(["disabled"] if mode == "stopping" else ["!disabled"])
+        for w in (self.bank, self.over_btn):
+            w.state(["disabled"] if busy else ["!disabled"])
+        self.table.delete(*self.table.get_children())
+        for row in watch_rows(variants if len(variants) == 2 else [{}, {}]):
+            self.table.insert("", "end", values=row)
+        if again:
+            self.root.after(3000, self.refresh)
+
+
 class App:
     """The window: one big tab per bot (PROFILES), each a full Panel, plus Update."""
     DOTS = {"running": "●", "paused": "❚❚", "starting": "●", "setup": "●", "stopping": "■",
@@ -4888,6 +5065,9 @@ class App:
         self.update_btn.pack(side="right")
         self.rules_btn = ttk.Button(bar, text="Rules", command=self.open_rules)
         self.rules_btn.pack(side="right", padx=(0, 8))
+        self.watch_win = None
+        self.watch_btn = ttk.Button(bar, text="Watch…", command=self.open_watch)
+        self.watch_btn.pack(side="right", padx=(0, 8))
         # These act on the open bot tab.
         self.log_btn = ttk.Button(bar, text="Open log",
                                   command=lambda: self.on_panel(lambda p: p.open_file(p.p.log)))
@@ -5002,6 +5182,14 @@ class App:
         p = self.current_panel() or (self.panels[0] if self.panels else None)
         if p is not None:
             p.open_rules()
+
+    def open_watch(self):
+        """v1.65: the Watch window (one at a time)."""
+        if self.watch_win is not None and self.watch_win.win.winfo_exists():
+            self.watch_win.win.deiconify()
+            self.watch_win.win.lift()
+            return
+        self.watch_win = WatchWindow(self)
 
     def current_panel(self):
         try:
@@ -5333,13 +5521,24 @@ def run_bot():
     bot_mod.main(["kill" if os.environ.get("KILL_SWITCH") == "1" else "run"])
 
 
+def run_watch():
+    """`PolyRewardsBot.exe --run-watch`: watch mode, logging to watch/watch.log."""
+    os.chdir(BASE_DIR)
+    ensure_markets_file()
+    os.makedirs(WATCH_DIR, exist_ok=True)
+    os.environ.setdefault("WATCH_DIR", WATCH_DIR)
+    sys.stdout = sys.stderr = open(os.path.join(WATCH_DIR, "watch.log"), "a", encoding="utf-8", buffering=1)
+    from rewards_bot import watch
+    watch.main()
+
+
 def selftest():
     """`--selftest`: check the exe can import everything the bot loads lazily (used by the build)."""
     import importlib
     import traceback
     out = os.path.join(BASE_DIR, "selftest.txt")
     try:
-        for mod in ("requests", "dotenv", "rewards_bot.bot", "rewards_bot.wallet",
+        for mod in ("requests", "dotenv", "rewards_bot.bot", "rewards_bot.wallet", "rewards_bot.watch",
                     "updater", "eth_abi", "eth_account", "app_icon", "pystray", "PIL.ImageTk",
                     "py_clob_client_v2"):
             importlib.import_module(mod)
@@ -5355,6 +5554,9 @@ def selftest():
 def main():
     if "--run-bot" in sys.argv[1:]:
         run_bot()
+        return
+    if "--run-watch" in sys.argv[1:]:
+        run_watch()
         return
     if "--selftest" in sys.argv[1:]:
         selftest()
