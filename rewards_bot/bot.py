@@ -179,6 +179,11 @@ class Bot:
         self.fill_px: dict[str, tuple] = {}     # token -> (when, side, price) of our last known fill
         self.markouts: list[tuple] = []          # (due, token, slug, outcome, price, after_s): bid/ask after a fill
         self.buy_hold: dict[str, dict] = {}    # cid -> {since, pos}: a buy filled, wait for it to show
+        # v1.65: token -> {base, size, usd, ts}: buys filled that the positions feed doesn't show yet
+        self.pending_buys: dict[str, dict] = {}
+        self.prev_pos: dict[str, float] = {}   # shares per token one cycle before last_pos
+        self.stop_since: float | None = None   # when the P&L first read past the stop-loss limit
+        self.hedge_wait: set[str] = set()      # tokens whose market sell waits for a bid (logged once)
         self.held = None              # live: shares per token at the last cycle (fill detection)
         self.held_entry = {}
         self.sig_checked = False      # deposit wallet: signature format checked on Polygon
@@ -425,6 +430,9 @@ class Bot:
                 matched.append({"id": oid})
                 if rec.get("token") and rec.get("price"):
                     self.fill_px[rec["token"]] = (now, "BUY", rec["price"])
+                    p = self.pending_buys.get(rec["token"])
+                    if rec.get("size") and (p is None or now - p["ts"] > 60):   # else: seen on the live feed
+                        self.note_pending_buy(rec["token"], rec["size"], rec["price"], now, self.prev_pos)
         if matched and cid not in self.buy_hold:
             self.buy_hold[cid] = {"since": now, "pos": snap}
             self.log.event("buy_filled_wait", market=info.slug,
@@ -722,6 +730,46 @@ class Bot:
                 val += r["value"] if r["value"] > 0 else r["size"] * r["price"]
         return val
 
+    PENDING_BUY_S = 180.0      # a filled buy the positions feed still doesn't show counts this long
+    STOP_CONFIRM_S = 15.0      # the P&L must stay past the stop-loss limit this long
+
+    def note_pending_buy(self, token: str, size: float, price: float, now: float, base: dict[str, float]):
+        """v1.65: a buy of ours filled. The cash is gone at once, the shares show up in the positions
+        feed seconds later; until then they count at what they cost (see pending_value)."""
+        p = self.pending_buys.setdefault(token, {"base": base.get(token, 0.0), "size": 0.0, "usd": 0.0, "ts": now})
+        p["size"] += float(size)
+        p["usd"] += float(size) * float(price)
+        p["ts"] = now
+
+    def pending_value(self, pos: dict[str, float], now: float | None = None) -> float:
+        """Cost of the bought shares the positions feed doesn't show yet."""
+        now = now or time.time()
+        val = 0.0
+        for token, p in list(self.pending_buys.items()):
+            shown = max(0.0, pos.get(token, 0.0) - p["base"])
+            missing = p["size"] - shown
+            if missing < 0.01 or now - p["ts"] > self.PENDING_BUY_S:
+                self.pending_buys.pop(token)
+                continue
+            val += missing * p["usd"] / p["size"]
+        return val
+
+    def stop_loss_waits(self, drawdown: float, eq: float, now: float | None = None) -> bool:
+        """v1.65: True while a P&L past the stop-loss limit is not confirmed yet. All 5 stops from Dec 3
+        to Dec 18 fired seconds after a buy, on one reading with the cash gone and the shares not
+        there yet. No new buys while waiting."""
+        now = now or time.time()
+        d = self.state.data
+        past = drawdown - float(d.get("stop_floor") or 0.0) <= -self.cfg.max_loss
+        if not past or self.state.stopped or d.get("stop_restart"):
+            self.stop_since = None
+            return False
+        if self.stop_since is None:
+            self.stop_since = now
+            self.log.event("stop_loss_confirming", equity=round(eq, 4), pnl=round(drawdown, 4),
+                           note=f"past the limit: no new buys, stopping if it still is in {self.STOP_CONFIRM_S:g} s")
+        return now - self.stop_since < self.STOP_CONFIRM_S
+
     def note_live_fills(self, pos: dict[str, float], mids: dict[str, float]):
         """Live: log a "fill" whenever the shares held in one of our markets change, so the panel's
         Fills tab and the event log show real fills. Buys are priced from the change in
@@ -862,7 +910,7 @@ class Bot:
                 self.log.event("position_stop", market=info.slug, token=name, size=round(size, 4),
                                entry=round(entry, 4), bid=round(bid, 4), stop=round(stop, 4),
                                loss=round((bid - entry) * size, 2), rule=self.cfg.position_stop)
-                if self.client is not None:
+                if self.can_sell():
                     row = {"token_id": token, "condition_id": cid, "slug": info.slug, "outcome": name,
                            "size": size, "price": bid}
                     self.kill_sell(row, {cid: info.protocol}, event="position_stop_sell")
@@ -1522,6 +1570,14 @@ class Bot:
                        note="applied while running")
         self.write_status("paused" if self.paused else "running")
 
+    simulated = False          # watch mode (watch.py): market sells go to its own simulated kill_sell
+
+    def can_sell(self) -> bool:
+        return self.client is not None or self.simulated
+
+    def read_book(self, info: pm.MarketInfo) -> Book:
+        return Book.from_raw(pm.order_book(info.yes_token))
+
     def check_hedges(self, pos: dict[str, float], books: dict):
         """Hedge rule (HEDGE_AFTER_MIN): shares from a fill are offered at entry + 1c first; if they
         are still held after that many minutes, sell them at market (same as buying the other
@@ -1533,6 +1589,7 @@ class Bot:
         for token in [t for t in self.held_since if pos.get(t, 0.0) < 0.01]:
             self.held_since.pop(token)
             self.passive_exit.pop(token, None)
+            self.hedge_wait.discard(token)
         for token in [t for t, ts in self.fill_time.items() if pos.get(t, 0.0) < 0.01 and now - ts > 600]:
             self.fill_time.pop(token)          # the positions feed can lag a fill by a minute or so
         holds = self.state.data.get("holds") or {}
@@ -1563,7 +1620,7 @@ class Bot:
                                    entry=round(entry, 4), bid=round(bid, 4),
                                    note="under the 5-share order minimum: sold at the bid once it "
                                         "paid entry + the exit edge")
-                    if self.client is not None:
+                    if self.can_sell():
                         row = {"token_id": token, "condition_id": cid, "slug": info.slug, "outcome": name,
                                "size": size, "price": bid}
                         self.kill_sell(row, {cid: info.protocol}, event="exit_sell")
@@ -1628,6 +1685,18 @@ class Bot:
                                             "then selling at market")
                     if now - started < pw:
                         continue
+                if walk is not None and walk[1] < 0.01:
+                    # v1.65: no bid at the floor or better: a sell now can't fill. Keep the resting sell and
+                    # look again every cycle (Dec 18: Moon Sweepers, best bid 0.001 under a 0.01 floor,
+                    # was cancelled and re-sent about 40 times in 80 minutes).
+                    if token not in self.hedge_wait:
+                        self.hedge_wait.add(token)
+                        self.log.event("hedge_waiting", market=info.slug, token=name, size=round(size, 4),
+                                       bid=round(bid, 4), floor=floor,
+                                       note="no buyer at the lowest price we may sell at: the resting sell stays, "
+                                            "selling at market once there is one")
+                    continue
+                self.hedge_wait.discard(token)
                 self.hold_logged.discard(token)
                 self.pos_stop_fired[token] = now
                 # like a position stop: no new buys in this market for 30 min (on Dec 3 the bot
@@ -1644,7 +1713,7 @@ class Bot:
                                note=f"not sold at entry + 1c in time: selling at market, not under {floor:g} "
                                     "(the rest keeps its resting sell); "
                                     f"no buys here for {self.cfg.hedge_cooldown_s / 60:g} min")
-                if self.client is not None:
+                if self.can_sell():
                     row = {"token_id": token, "condition_id": cid, "slug": info.slug, "outcome": name,
                            "size": size, "price": bid}
                     self.kill_sell(row, {cid: info.protocol}, event="hedge_sell", floor=floor)
@@ -1861,6 +1930,8 @@ class Bot:
                 self.fill_px[f["token"]] = (now, f["side"], float(f["price"]))
             if f.get("side") == "BUY":
                 self.fill_time[f["token"]] = f.get("ts", now)
+                if f.get("size") and f.get("price"):
+                    self.note_pending_buy(f["token"], f["size"], f["price"], now, self.last_pos)
                 if cid not in self.buy_hold:
                     self.buy_hold[cid] = {"since": now, "pos": {t: self.last_pos.get(t, 0.0)
                                                                  for t in (info.yes_token, info.no_token)}}
@@ -1904,13 +1975,13 @@ class Bot:
                             list(self.infos), extra=self.watch_extra)
         cash = self.cash()
         pos = self.positions()
-        self.last_pos = dict(pos)
+        self.prev_pos, self.last_pos = self.last_pos, dict(pos)
         available = min(cash, self.cfg.bankroll) - self.cfg.reserve
         mids: dict[str, float] = {}
         books: dict[str, Book] = {}
         for cid, info in self.infos.items():
             try:
-                books[cid] = Book.from_raw(pm.order_book(info.yes_token))
+                books[cid] = self.read_book(info)
                 if books[cid].mid is not None:
                     mids[cid] = books[cid].mid
             except Exception as e:
@@ -1939,7 +2010,7 @@ class Bot:
 
         # Stop-loss on marked equity. Reward payouts land in the wallet as cash; they are taken
         # out here so they don't give the stop-loss extra room (Dec 4: $6.34 room of a $2.50 limit).
-        eq = self.equity(cash, pos, mids)
+        eq = self.equity(cash, pos, mids) + self.pending_value(pos)
         if not self.cfg.dry_run:
             if "start_equity" not in self.state.data:
                 self.state.data.update(start_equity=eq, started=now_iso())
@@ -1949,7 +2020,7 @@ class Bot:
             self.log.row("equity.csv", {"ts": now_iso(), "cash": round(cash, 4), "equity": round(eq, 4),
                                         "pnl": round(drawdown, 4)})
             drawdown -= sum(self.payouts.values())
-            if self.stop_loss_check(drawdown, eq, pos):
+            if not self.stop_loss_waits(drawdown, eq) and self.stop_loss_check(drawdown, eq, pos):
                 return
 
         self.position_actions(pos, books)
@@ -2046,7 +2117,7 @@ class Bot:
                 wanted = [q for q in wanted if not (q.side == "SELL"
                                                     and f"{info.slug}|{q.token}" in self.no_hedge)]
             if sell_only or cid in self.exiting or self.pos_stop_until.get(cid, 0) > time.time() or self.state.stopped \
-                    or self.is_blocked(info):
+                    or self.stop_since is not None or self.is_blocked(info):
                 # sell-only: also after a position stop, after the stop-loss, and in a market blocked by hand
                 wanted = [q for q in wanted if q.side == "SELL"]
             if self.no_buy_until:              # v1.60: buys cancelled by hand stay off for a while

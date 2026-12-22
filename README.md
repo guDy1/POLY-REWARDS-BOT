@@ -387,6 +387,19 @@ Scale up only if rewards earned minus fill losses is positive and real rewards a
 (about 51% on Dec 3, one day of data).
 The share estimate is rough: it only sees aggregated price levels, so it likely overstates our share.
 
+### Watch mode (v1.65)
+**Watch…** in the panel's top bar runs the bot on the real markets without placing any order. It uses public data only: no
+wallet, no keys, and it runs apart from the live bot. Two copies run side by side, "today's rules" (whatever Rules and the
+boxes say) and "strict" (the same, plus 1-day ROI 100%+ and markets at least 72 h old), each with its own pretend bankroll.
+
+- A pretend order fills when a public trade reaches its price while it was up, for at most that trade's size. Market
+  sells (hedge, position stop) walk the real order book.
+- Rewards are the bot's estimate x 0.9, what Polymarket really paid of it on Dec 3-18. They are an estimate, not money.
+- The bankroll stays the same whatever the copies win or lose, and the account stop-loss doesn't apply.
+- It keeps running when the panel closes, not when the PC restarts: press Start watching again and the numbers go on. New
+  rules count from the next Start watching; **Start over…** sets the numbers to zero (old files stay in `watch\old-...`).
+- Files: `watch\summary.json`, `watch\today\` and `watch\strict\`. From source: `python -m rewards_bot.watch`.
+
 ## Disclaimer
 
 Trading on prediction markets carries financial risk. This project is experimental and comes with no guarantees.
@@ -404,3 +417,12 @@ Check that using Polymarket is allowed where you run the bot.
 - Box-office markets (`box office`, `weekend gross`, `opening weekend`) are on the built-in avoid list. Dec 16: a Hunger Games
   weekend box-office YES bought at 0.27 swung 0.15-0.65 and was sold at 0.07 (-$8.60, most of the day's loss). A Rules list
   saved unchanged from the old built-in one picks up the new terms; a list edited by hand is kept as it is.
+
+### v1.65 (Dec 22)
+- **False stop-losses fixed.** All 5 stops from Dec 3 to Dec 18 fired seconds after a buy: the cash was gone, but Polymarket's
+  positions feed didn't show the shares yet, so the purchase counted as a loss (Dec 18: -$21.89 read, -$14.06 real, limit
+  $20.43). A buy that just filled now counts at cost until its shares show up (3 min at most), and the P&L has to stay past
+  the limit for 15 s before the bot stops. No new buys while it waits (`stop_loss_confirming` in the event log).
+- **Watch mode**, see above.
+- **Hedge:** when nobody bids at the lowest price the bot may sell at, it keeps the resting sell and waits
+  (`hedge_waiting`) instead of cancelling and re-sending a market sell that can't fill (Dec 18: about 40 times in 80 min).

@@ -8,6 +8,7 @@ venv
 state
 state_*
 live
+watch
 paper
 paper-500
 update_backup

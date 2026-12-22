@@ -244,4 +244,5 @@ PolyRewardsBot.exe*
 # Docker (docker-compose.yml; docker/ is unpacked by the exe)
 /docker/
 /live/
+/watch/
 app_icon.ico
